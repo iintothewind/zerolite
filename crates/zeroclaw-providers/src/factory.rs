@@ -314,6 +314,20 @@ pub fn apply_compat_options(
     if !opts.extra_headers.is_empty() {
         b = b.extra_headers(opts.extra_headers.clone());
     }
+    if let Some(name) = opts.session_header.as_deref() {
+        match reqwest::header::HeaderName::from_bytes(name.as_bytes()) {
+            Ok(header) => b = b.session_header(header),
+            Err(_) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"header": name})),
+                    "Skipping invalid session_header name"
+                );
+            }
+        }
+    }
     if opts.api_path.is_some() {
         b = b.api_path(opts.api_path.clone());
     }

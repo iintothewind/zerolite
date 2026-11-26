@@ -706,6 +706,9 @@ pub struct ModelProviderRuntimeOptions {
     pub provider_timeout_secs: Option<u64>,
     /// Extra HTTP headers to include in model_provider API requests.
     pub extra_headers: std::collections::HashMap<String, String>,
+    /// Header name carrying the per-conversation affinity digest on compatible
+    /// chat-completions requests. Propagated from `ModelProviderConfig::session_header`.
+    pub session_header: Option<String>,
     /// Custom API path suffix for OpenAI-compatible model_providers
     /// (e.g. "/v2/generate" instead of the default "/chat/completions").
     pub api_path: Option<String>,
@@ -793,6 +796,7 @@ impl Default for ModelProviderRuntimeOptions {
             reasoning_levels: Vec::new(),
             provider_timeout_secs: None,
             extra_headers: std::collections::HashMap::new(),
+            session_header: None,
             api_path: None,
             provider_max_tokens: None,
             merge_system_into_user: false,
@@ -870,6 +874,7 @@ pub fn model_provider_runtime_options_from_model_provider_entry(
             .unwrap_or_default(),
         provider_timeout_secs: Some(entry.and_then(|e| e.timeout_secs).unwrap_or(120)),
         extra_headers: entry.map(|e| e.extra_headers.clone()).unwrap_or_default(),
+        session_header: entry.and_then(|e| e.session_header.clone()),
         api_path: None,
         provider_max_tokens: entry.and_then(|e| e.max_tokens),
         merge_system_into_user,
@@ -967,6 +972,9 @@ pub fn options_for_provider_ref(
             // alias's cache opt-ins (there is no entry to turn them off on).
             options.cache_ttl = None;
             options.cache_passthrough = false;
+            // `session_header` is a per-entry opt-in; a bare family has no
+            // entry.
+            options.session_header = None;
             // `multimodal` is deliberately NOT reset: it is the root
             // `[multimodal]` section, identical for every alias, so a bare
             // family ref inherits the same operator policy rather than

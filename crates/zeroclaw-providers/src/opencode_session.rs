@@ -44,6 +44,14 @@
 //! party who knows ZeroClaw's session-key format brute-forcing a low-entropy
 //! key space. Defeating that would require a per-install salt, which would cost
 //! the cross-restart affinity this is for; it is deliberately out of scope here.
+//!
+//! # Operator-configured header
+//!
+//! The OpenAI-compatible provider also emits the same digest under an
+//! operator-configured header name (`session_header` on a provider entry, e.g.
+//! LiteLLM's `x-litellm-session-id`) through [`conversation_token`], without
+//! the OpenCode host gate. [`pinned_header`] lets an `extra_headers` entry of
+//! that name win over the derived value.
 
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
@@ -102,9 +110,19 @@ pub fn is_opencode_target(base_url: &str) -> bool {
 /// affinity header at all.
 #[must_use]
 pub fn operator_pinned_session(extra_headers: &std::collections::HashMap<String, String>) -> bool {
-    extra_headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case(OPENCODE_SESSION_HEADER)
-            && reqwest::header::HeaderValue::from_str(value).is_ok()
+    pinned_header(extra_headers, OPENCODE_SESSION_HEADER)
+}
+
+/// True when `extra_headers` pins a value for header `name` that will
+/// actually reach the wire (an invalid value is skipped by the client
+/// builders and does not count).
+#[must_use]
+pub fn pinned_header(
+    extra_headers: &std::collections::HashMap<String, String>,
+    name: &str,
+) -> bool {
+    extra_headers.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case(name) && reqwest::header::HeaderValue::from_str(value).is_ok()
     })
 }
 
@@ -189,15 +207,22 @@ pub fn session_token(base_url: &str) -> Option<String> {
     if !is_opencode_target(base_url) {
         return None;
     }
+    Some(conversation_token())
+}
+
+/// Affinity token for the calling conversation, with no destination gate.
+/// Same call-site rule as [`session_token`]: resolve before `spawn!`.
+#[must_use]
+pub fn conversation_token() -> String {
     let scope = zeroclaw_api::TOOL_LOOP_SESSION_KEY
         .try_with(Clone::clone)
         .ok()
         .flatten()
         .filter(|key| !key.trim().is_empty());
-    Some(match scope {
+    match scope {
         Some(key) => digest_scope(&key),
         None => process_token().to_string(),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -488,5 +513,56 @@ mod tests {
     fn digest_is_domain_separated() {
         // A scope that reproduces the tag's bytes must not collide with it.
         assert_ne!(digest_scope(""), digest_scope(AFFINITY_DOMAIN));
+    }
+
+    #[tokio::test]
+    async fn conversation_token_is_stable_per_scope_and_ignores_the_destination() {
+        let (first, again, relay) = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            .scope(Some("conv-a".to_string()), async {
+                (
+                    conversation_token(),
+                    conversation_token(),
+                    session_token("https://opencode.ai/zen/v1").expect("token"),
+                )
+            })
+            .await;
+        let other = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            .scope(Some("conv-b".to_string()), async { conversation_token() })
+            .await;
+
+        assert_eq!(first, again);
+        assert_eq!(first.len(), 32);
+        assert!(first.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert!(!first.contains("conv-a"));
+        assert_ne!(first, other);
+        assert_eq!(
+            first, relay,
+            "configured header carries the OpenCode digest"
+        );
+    }
+
+    #[test]
+    fn conversation_token_without_scope_is_the_process_token() {
+        assert_eq!(conversation_token(), conversation_token());
+        assert_eq!(conversation_token(), process_token());
+    }
+
+    #[test]
+    fn pinned_header_matches_any_name_case_insensitively() {
+        let pins = |name: &str, value: &str| {
+            std::collections::HashMap::from([(name.to_string(), value.to_string())])
+        };
+        assert!(pinned_header(
+            &pins("X-LiteLLM-Session-Id", "v"),
+            "x-litellm-session-id"
+        ));
+        assert!(!pinned_header(
+            &pins("x-litellm-session-id", "bad\nvalue"),
+            "x-litellm-session-id"
+        ));
+        assert!(!pinned_header(
+            &pins("x-other", "v"),
+            "x-litellm-session-id"
+        ));
     }
 }

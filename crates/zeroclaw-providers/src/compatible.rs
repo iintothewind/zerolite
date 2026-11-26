@@ -41,6 +41,24 @@ fn exact_request_replay_active() -> bool {
     EXACT_REQUEST_REPLAY.try_with(|_| ()).is_ok()
 }
 
+/// Affinity headers for one request, resolved in the caller's task.
+struct SessionHeaders {
+    opencode: Option<String>,
+    configured: Option<(reqwest::header::HeaderName, String)>,
+}
+
+impl SessionHeaders {
+    fn apply(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(value) = &self.opencode {
+            req = req.header(OPENCODE_SESSION_HEADER, value.as_str());
+        }
+        if let Some((name, value)) = &self.configured {
+            req = req.header(name.clone(), value.as_str());
+        }
+        req
+    }
+}
+
 /// A model_provider that speaks the OpenAI-compatible chat completions API.
 /// Used by: Venice, Vercel AI Gateway, Cloudflare AI Gateway, Moonshot,
 /// Synthetic, `OpenCode` Zen, `OpenCode` Go, `Z.AI`, `GLM`, `MiniMax`, Bedrock, Qianfan, Groq, Mistral, `xAI`, etc.
@@ -76,6 +94,8 @@ pub struct OpenAiCompatibleModelProvider {
     timeout_secs: u64,
     /// Extra HTTP headers to include in all API requests.
     extra_headers: std::collections::HashMap<String, String>,
+    /// Operator-configured affinity header name (`session_header`).
+    session_header: Option<reqwest::header::HeaderName>,
     /// Optional reasoning effort for GPT-5/Codex-compatible backends.
     reasoning_effort: Option<String>,
     /// When true, forward the configured reasoning effort to any model,
@@ -550,6 +570,7 @@ pub struct OpenAiCompatibleBuilder {
     native_tool_calling_override: Option<bool>,
     timeout_secs: Option<u64>,
     extra_headers: std::collections::HashMap<String, String>,
+    session_header: Option<reqwest::header::HeaderName>,
     reasoning_effort: Option<String>,
     /// Set to `true` by
     /// [`OpenAiCompatibleBuilder::with_reasoning_effort_passthrough`].
@@ -709,6 +730,13 @@ impl OpenAiCompatibleBuilder {
     /// Set extra HTTP headers to include in all API requests.
     pub fn extra_headers(mut self, headers: std::collections::HashMap<String, String>) -> Self {
         self.extra_headers = headers;
+        self
+    }
+
+    /// Send the per-conversation affinity digest under `name` on every
+    /// chat-completions request.
+    pub fn session_header(mut self, name: reqwest::header::HeaderName) -> Self {
+        self.session_header = Some(name);
         self
     }
 
@@ -938,6 +966,7 @@ impl OpenAiCompatibleBuilder {
             merge_system_into_user,
             timeout_secs: self.timeout_secs.unwrap_or(120),
             extra_headers: self.extra_headers,
+            session_header: self.session_header,
             reasoning_effort: self.reasoning_effort,
             reasoning_effort_passthrough: self.reasoning_effort_passthrough,
             reasoning_levels: self.reasoning_levels,
@@ -1032,6 +1061,7 @@ impl OpenAiCompatibleModelProvider {
             native_tool_calling_override: None,
             timeout_secs: None,
             extra_headers: std::collections::HashMap::new(),
+            session_header: None,
             reasoning_effort: None,
             reasoning_effort_passthrough: false,
             reasoning_levels: Vec::new(),
@@ -1128,12 +1158,18 @@ impl OpenAiCompatibleModelProvider {
         let has_user_agent = self.user_agent.is_some();
         let has_extra_headers = !self.extra_headers.is_empty();
         let has_tls_cert = self.tls_ca_cert_pem.is_some();
-        // An OpenCode client needs its own redirect policy, which the shared
-        // cached client below does not carry.
+        // An OpenCode client, or one carrying a configured session header,
+        // needs its own redirect policy, which the shared cached client below
+        // does not carry.
         let endpoint = self.chat_completions_url();
         let targets_opencode = crate::opencode_session::is_opencode_target(&endpoint);
 
-        if has_user_agent || has_extra_headers || has_tls_cert || targets_opencode {
+        if has_user_agent
+            || has_extra_headers
+            || has_tls_cert
+            || targets_opencode
+            || self.session_header.is_some()
+        {
             let mut headers = HeaderMap::new();
             if let Some(ua) = self.user_agent.as_deref()
                 && let Ok(value) = HeaderValue::from_str(ua)
@@ -1167,7 +1203,7 @@ impl OpenAiCompatibleModelProvider {
                 .timeout(std::time::Duration::from_secs(timeout))
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .default_headers(headers);
-            let builder = crate::opencode_session::restrict_redirects(builder, &endpoint);
+            let builder = self.restrict_redirects(builder, &endpoint);
             let builder = self.add_tls_cert_to_builder(builder);
             let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
                 builder,
@@ -1242,7 +1278,7 @@ impl OpenAiCompatibleModelProvider {
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .read_timeout(super::stream_idle_timeout(self.timeout_secs).duration())
                 .default_headers(headers);
-            let builder = crate::opencode_session::restrict_redirects(builder, &endpoint);
+            let builder = self.restrict_redirects(builder, &endpoint);
             let builder = self.add_tls_cert_to_builder(builder);
             let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
                 builder,
@@ -1265,7 +1301,7 @@ impl OpenAiCompatibleModelProvider {
         let builder = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .read_timeout(super::stream_idle_timeout(self.timeout_secs).duration());
-        let builder = crate::opencode_session::restrict_redirects(builder, &endpoint);
+        let builder = self.restrict_redirects(builder, &endpoint);
         let builder =
             zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "provider.compatible");
         builder.build().unwrap_or_else(|error| {
@@ -1278,6 +1314,20 @@ impl OpenAiCompatibleModelProvider {
             );
             Client::new()
         })
+    }
+
+    /// Same-host-only redirects for any client whose requests may carry an
+    /// affinity header; otherwise the OpenCode rule.
+    fn restrict_redirects(
+        &self,
+        builder: reqwest::ClientBuilder,
+        endpoint: &str,
+    ) -> reqwest::ClientBuilder {
+        if self.session_header.is_some() {
+            builder.redirect(crate::opencode_session::redirect_policy())
+        } else {
+            crate::opencode_session::restrict_redirects(builder, endpoint)
+        }
     }
 
     fn models_url(&self) -> String {
@@ -1752,7 +1802,7 @@ impl OpenAiCompatibleModelProvider {
 
         let url = self.chat_completions_url();
         let response = match self
-            .apply_opencode_session_header(self.apply_auth_header(
+            .apply_session_headers(self.apply_auth_header(
                 self.http_client().post(&url).json(&request),
                 credential.as_deref(),
             )?)
@@ -3378,20 +3428,42 @@ impl OpenAiCompatibleModelProvider {
         crate::opencode_session::session_token(&self.chat_completions_url())
     }
 
-    /// Attach the OpenCode affinity header, for request paths that build in the
+    /// Configured affinity header and its value for the calling conversation,
+    /// or `None` when no `session_header` is set or `extra_headers` pins a
+    /// valid value for the same name (that pin is already a client default
+    /// header and wins).
+    ///
+    /// Same task-local placement rule as `opencode_session_value`.
+    fn configured_session_header(&self) -> Option<(reqwest::header::HeaderName, String)> {
+        let name = self.session_header.as_ref()?;
+        if crate::opencode_session::pinned_header(&self.extra_headers, name.as_str()) {
+            return None;
+        }
+        Some((name.clone(), crate::opencode_session::conversation_token()))
+    }
+
+    /// Every affinity header this provider sends, resolved for the calling
+    /// conversation. A configured name equal to the OpenCode header carries
+    /// the same value, so it is sent once.
+    fn session_headers(&self) -> SessionHeaders {
+        let opencode = self.opencode_session_value();
+        let configured = self
+            .configured_session_header()
+            .filter(|(name, _)| opencode.is_none() || name.as_str() != OPENCODE_SESSION_HEADER);
+        SessionHeaders {
+            opencode,
+            configured,
+        }
+    }
+
+    /// Attach the affinity headers, for request paths that build in the
     /// caller's task.
     ///
     /// Streaming paths must not use this: they build inside
     /// `zeroclaw_spawn::spawn!`, where the conversation task-local is no longer
-    /// readable. Those resolve `opencode_session_value` before the spawn.
-    fn apply_opencode_session_header(
-        &self,
-        req: reqwest::RequestBuilder,
-    ) -> reqwest::RequestBuilder {
-        match self.opencode_session_value() {
-            Some(session) => req.header(OPENCODE_SESSION_HEADER, session),
-            None => req,
-        }
+    /// readable. Those resolve `session_headers` before the spawn.
+    fn apply_session_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        self.session_headers().apply(req)
     }
 
     fn convert_tool_specs(
@@ -4754,7 +4826,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         let url = self.chat_completions_url();
 
         let response = match self
-            .apply_opencode_session_header(self.apply_auth_header(
+            .apply_session_headers(self.apply_auth_header(
                 self.http_client().post(&url).json(&request),
                 credential.as_deref(),
             )?)
@@ -4855,7 +4927,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         let url = self.chat_completions_url();
         let response = loop {
             let response = match self
-                .apply_opencode_session_header(self.apply_auth_header(
+                .apply_session_headers(self.apply_auth_header(
                     self.http_client().post(&url).json(&payload),
                     credential.as_deref(),
                 )?)
@@ -5002,7 +5074,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         let url = self.chat_completions_url();
         let response = loop {
             let response = match self
-                .apply_opencode_session_header(self.apply_auth_header(
+                .apply_session_headers(self.apply_auth_header(
                     self.http_client().post(&url).json(&payload),
                     credential.as_deref(),
                 )?)
@@ -5131,7 +5203,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         // Resolved here, not in the spawned task: `spawn!` propagates the
         // tracing span but not task-locals, so the conversation scope is
         // unreadable past this point.
-        let opencode_session = self.opencode_session_value();
+        let session_headers = self.session_headers();
         let messages_owned: Vec<ChatMessage> = request.messages.to_vec();
         let tools_owned: Option<Vec<zeroclaw_api::tool::ToolSpec>> =
             request.tools.map(<[zeroclaw_api::tool::ToolSpec]>::to_vec);
@@ -5291,9 +5363,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     }
                 };
                 req_builder = req_builder.header("Accept", "text/event-stream");
-                if let Some(session) = opencode_session.as_deref() {
-                    req_builder = req_builder.header(OPENCODE_SESSION_HEADER, session);
-                }
+                req_builder = session_headers.apply(req_builder);
 
                 let response = match req_builder.send().await {
                     Ok(r) => r,
@@ -5390,7 +5460,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         // Resolved here, not in the spawned task: `spawn!` propagates the
         // tracing span but not task-locals, so the conversation scope is
         // unreadable past this point.
-        let opencode_session = self.opencode_session_value();
+        let session_headers = self.session_headers();
         let system_prompt_owned: Option<String> = system_prompt.map(str::to_string);
         let message_owned = message.to_string();
         let model = model.to_string();
@@ -5508,9 +5578,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
             // Set accept header for streaming
             req_builder = req_builder.header("Accept", "text/event-stream");
-            if let Some(session) = opencode_session.as_deref() {
-                req_builder = req_builder.header(OPENCODE_SESSION_HEADER, session);
-            }
+            req_builder = session_headers.apply(req_builder);
 
             // Send request
             let response = match req_builder.send().await {
@@ -5569,7 +5637,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         // Resolved here, not in the spawned task: `spawn!` propagates the
         // tracing span but not task-locals, so the conversation scope is
         // unreadable past this point.
-        let opencode_session = self.opencode_session_value();
+        let session_headers = self.session_headers();
         let messages_owned: Vec<ChatMessage> = messages.to_vec();
         let model = model.to_string();
         let count_tokens = options.count_tokens;
@@ -5657,9 +5725,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 }
             };
             req_builder = req_builder.header("Accept", "text/event-stream");
-            if let Some(session) = opencode_session.as_deref() {
-                req_builder = req_builder.header(OPENCODE_SESSION_HEADER, session);
-            }
+            req_builder = session_headers.apply(req_builder);
 
             let response = match req_builder.send().await {
                 Ok(r) => r,
@@ -11297,9 +11363,7 @@ mod tests {
     /// without sending anything.
     fn built_opencode_request(provider: &OpenAiCompatibleModelProvider) -> reqwest::Request {
         provider
-            .apply_opencode_session_header(
-                reqwest::Client::new().post(provider.chat_completions_url()),
-            )
+            .apply_session_headers(reqwest::Client::new().post(provider.chat_completions_url()))
             .build()
             .expect("request must build")
     }
@@ -11437,6 +11501,343 @@ mod tests {
         let other = opencode_provider("https://api.openai.com/v1");
         assert!(!has_policy(other.http_client()));
         assert!(!has_policy(other.streaming_http_client()));
+    }
+
+    type CapturedHeaders = std::sync::Arc<std::sync::Mutex<Vec<(String, HeaderMap)>>>;
+
+    /// Chat-completions and model-listing mock on an IP-literal address that
+    /// records each request's path and headers.
+    async fn mock_header_capture() -> (String, CapturedHeaders, tokio::task::JoinHandle<()>) {
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::{get, post},
+        };
+        use tokio::net::TcpListener;
+
+        let captured: CapturedHeaders = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let chat_capture = std::sync::Arc::clone(&captured);
+        let models_capture = std::sync::Arc::clone(&captured);
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(
+                    move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                        let captured = std::sync::Arc::clone(&chat_capture);
+                        async move {
+                            captured
+                                .lock()
+                                .unwrap()
+                                .push(("/chat/completions".to_string(), headers));
+                            if body.get("stream").and_then(serde_json::Value::as_bool) == Some(true)
+                            {
+                                return (
+                                StatusCode::OK,
+                                [("content-type", "text/event-stream")],
+                                concat!(
+                                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                                    "data: [DONE]\n\n"
+                                ),
+                            )
+                                .into_response();
+                            }
+                            Json(serde_json::json!({
+                                "choices": [{"message": {"content": "ok"}}]
+                            }))
+                            .into_response()
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/models",
+                get(move |headers: HeaderMap| {
+                    let captured = std::sync::Arc::clone(&models_capture);
+                    async move {
+                        captured
+                            .lock()
+                            .unwrap()
+                            .push(("/models".to_string(), headers));
+                        Json(serde_json::json!({"data": []}))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), captured, server)
+    }
+
+    const AFFINITY_HEADER: &str = "x-litellm-session-id";
+
+    fn affinity_builder(
+        base_url: &str,
+        extra_headers: std::collections::HashMap<String, String>,
+    ) -> OpenAiCompatibleBuilder {
+        OpenAiCompatibleModelProvider::builder("litellm")
+            .display_name("custom")
+            .base_url(base_url)
+            .credential(Some("test-key"))
+            .auth_style(AuthStyle::Bearer)
+            .extra_headers(extra_headers)
+    }
+
+    fn affinity_provider(
+        base_url: &str,
+        extra_headers: std::collections::HashMap<String, String>,
+    ) -> OpenAiCompatibleModelProvider {
+        affinity_builder(base_url, extra_headers)
+            .session_header(reqwest::header::HeaderName::from_static(AFFINITY_HEADER))
+            .build()
+    }
+
+    /// The single affinity header value on one captured request; panics when
+    /// the header is sent more than once.
+    fn affinity_value(headers: &HeaderMap) -> Option<String> {
+        let values: Vec<_> = headers.get_all(AFFINITY_HEADER).iter().collect();
+        assert!(
+            values.len() <= 1,
+            "affinity header sent {} times",
+            values.len()
+        );
+        values
+            .first()
+            .map(|value| value.to_str().expect("ascii header").to_string())
+    }
+
+    async fn in_conversation<F: Future>(key: &str, future: F) -> F::Output {
+        zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            .scope(Some(key.to_string()), future)
+            .await
+    }
+
+    #[tokio::test]
+    async fn session_header_reaches_every_chat_completions_path() {
+        use futures_util::StreamExt as _;
+
+        let (base_url, captured, server) = mock_header_capture().await;
+        let provider = affinity_provider(&base_url, std::collections::HashMap::new());
+        let messages = vec![ChatMessage::system("be brief"), ChatMessage::user("hello")];
+        let tool_json = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "echo",
+                "description": "Echo a value",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        })];
+        let tools = vec![zeroclaw_api::tool::ToolSpec::new(
+            "echo",
+            "Echo a value",
+            serde_json::json!({"type": "object", "properties": {}}),
+        )];
+        let stream_options = || StreamOptions {
+            enabled: true,
+            count_tokens: false,
+        };
+
+        in_conversation("conv-a", async {
+            provider
+                .chat_with_history(&messages, "test-model", None)
+                .await
+                .expect("chat_with_history");
+            provider
+                .chat_with_system(Some("be brief"), "hello", "test-model", None)
+                .await
+                .expect("chat_with_system");
+            provider
+                .chat_with_tools(&messages, &tool_json, "test-model", None)
+                .await
+                .expect("chat_with_tools");
+            provider
+                .chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: Some(&tools),
+                        thinking: None,
+                    },
+                    "test-model",
+                    None,
+                )
+                .await
+                .expect("chat");
+            let streamed = provider
+                .stream_chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    "test-model",
+                    None,
+                    stream_options(),
+                )
+                .collect::<Vec<_>>()
+                .await;
+            assert!(streamed.iter().all(Result::is_ok), "stream_chat");
+            let streamed = provider
+                .stream_chat_with_system(
+                    Some("be brief"),
+                    "hello",
+                    "test-model",
+                    None,
+                    stream_options(),
+                )
+                .collect::<Vec<_>>()
+                .await;
+            assert!(
+                streamed.iter().all(Result::is_ok),
+                "stream_chat_with_system"
+            );
+            let streamed = provider
+                .stream_chat_with_history(&messages, "test-model", None, stream_options())
+                .collect::<Vec<_>>()
+                .await;
+            assert!(
+                streamed.iter().all(Result::is_ok),
+                "stream_chat_with_history"
+            );
+        })
+        .await;
+        server.abort();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 7, "one request per chat-completions path");
+        let values: Vec<String> = requests
+            .iter()
+            .map(|(path, headers)| {
+                assert_eq!(path, "/chat/completions");
+                affinity_value(headers).expect("every chat-completions path carries the header")
+            })
+            .collect();
+        assert!(values.iter().all(|value| value == &values[0]));
+        assert_eq!(values[0].len(), 32);
+        assert!(
+            values[0]
+                .chars()
+                .all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+        );
+        assert!(!values[0].contains("conv-a"));
+    }
+
+    #[tokio::test]
+    async fn session_header_is_distinct_across_conversations() {
+        let (base_url, captured, server) = mock_header_capture().await;
+        let provider = affinity_provider(&base_url, std::collections::HashMap::new());
+        for key in ["conv-a", "conv-b", "conv-a"] {
+            in_conversation(key, async {
+                provider
+                    .chat_with_system(None, "hello", "test-model", None)
+                    .await
+                    .expect("chat_with_system");
+            })
+            .await;
+        }
+        server.abort();
+
+        let values: Vec<String> = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, headers)| affinity_value(headers).expect("header present"))
+            .collect();
+        assert_eq!(values.len(), 3);
+        assert_ne!(
+            values[0], values[1],
+            "conversations must not share a backend pin"
+        );
+        assert_eq!(values[0], values[2], "one conversation keeps one pin");
+    }
+
+    #[tokio::test]
+    async fn session_header_is_absent_when_unset() {
+        let (base_url, captured, server) = mock_header_capture().await;
+        let provider = affinity_builder(&base_url, std::collections::HashMap::new()).build();
+        in_conversation("conv-a", async {
+            provider
+                .chat_with_system(None, "hello", "test-model", None)
+                .await
+                .expect("chat_with_system");
+        })
+        .await;
+        server.abort();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(affinity_value(&requests[0].1), None);
+    }
+
+    #[tokio::test]
+    async fn extra_headers_pin_of_session_header_wins() {
+        use futures_util::StreamExt as _;
+
+        let (base_url, captured, server) = mock_header_capture().await;
+        let provider = affinity_provider(
+            &base_url,
+            std::collections::HashMap::from([(
+                "X-LiteLLM-Session-Id".to_string(),
+                "pinned".to_string(),
+            )]),
+        );
+        in_conversation("conv-a", async {
+            provider
+                .chat_with_system(None, "hello", "test-model", None)
+                .await
+                .expect("chat_with_system");
+            let streamed = provider
+                .stream_chat(
+                    ProviderChatRequest {
+                        messages: &[ChatMessage::user("hello")],
+                        tools: None,
+                        thinking: None,
+                    },
+                    "test-model",
+                    None,
+                    StreamOptions {
+                        enabled: true,
+                        count_tokens: false,
+                    },
+                )
+                .collect::<Vec<_>>()
+                .await;
+            assert!(streamed.iter().all(Result::is_ok));
+        })
+        .await;
+        server.abort();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for (_, headers) in requests.iter() {
+            assert_eq!(affinity_value(headers).as_deref(), Some("pinned"));
+        }
+    }
+
+    #[tokio::test]
+    async fn model_listing_does_not_carry_session_header() {
+        let (base_url, captured, server) = mock_header_capture().await;
+        let provider = affinity_provider(&base_url, std::collections::HashMap::new());
+        in_conversation("conv-a", async {
+            let _ = provider.list_models().await;
+        })
+        .await;
+        server.abort();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "/models");
+        assert_eq!(affinity_value(&requests[0].1), None);
+    }
+
+    #[test]
+    fn session_header_clients_carry_the_cross_host_redirect_policy() {
+        let has_policy = |client: Client| format!("{client:?}").contains("redirect_policy");
+        let provider = affinity_provider("http://127.0.0.1:1", std::collections::HashMap::new());
+        assert!(has_policy(provider.http_client()));
+        assert!(has_policy(provider.streaming_http_client()));
     }
 
     #[test]

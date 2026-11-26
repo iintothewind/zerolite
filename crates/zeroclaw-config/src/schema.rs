@@ -1020,6 +1020,11 @@ pub struct ModelProviderConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub extra_headers: HashMap<String, String>,
+    /// Header name under which OpenAI-compatible chat-completions requests carry a per-conversation session id, for gateways that pin a conversation to one backend (e.g. LiteLLM session affinity: `session_header = "x-litellm-session-id"`). The value is a 128-bit hex SHA-256 digest of the conversation's session key, stable across turns and daemon restarts and different between conversations; the raw key is never sent. Unset (default): no header. An `extra_headers` entry of the same name wins. Model listing and warmup requests do not carry it. Ignored by `wire_api = "responses"` and by non-OpenAI-compatible families. Must be a valid HTTP header name other than `authorization`, `content-type`, or `host`.
+    #[tab(Connection)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[credential_class = "public_value"]
+    pub session_header: Option<String>,
     /// Wire protocol flavor: `responses` for OpenAI's Responses API (`POST /v1/responses`), `chat_completions` for the legacy chat wire and most OpenAI-compatible gateways. New OpenAI provider slots default to `responses`; other families default to chat-completions (or ignore the field). Only override if you're forcing an unusual combination.
     #[tab(Advanced)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -25426,6 +25431,29 @@ impl Config {
                 })?;
                 if !matches!(parsed.scheme(), "http" | "https") {
                     anyhow::bail!("providers.models.{profile_name}.uri must use http/https");
+                }
+            }
+
+            if let Some(name) = profile.session_header.as_deref() {
+                let path = format!("providers.models.{profile_name}.session_header");
+                match reqwest::header::HeaderName::from_bytes(name.as_bytes()) {
+                    Err(_) => validation_bail!(
+                        InvalidFormat,
+                        path,
+                        "providers.models.{profile_name}.session_header = {name:?} is not a valid HTTP header name"
+                    ),
+                    Ok(header)
+                        if header == reqwest::header::AUTHORIZATION
+                            || header == reqwest::header::CONTENT_TYPE
+                            || header == reqwest::header::HOST =>
+                    {
+                        validation_bail!(
+                            InvalidFormat,
+                            path,
+                            "providers.models.{profile_name}.session_header = {name:?} must not be authorization, content-type, or host"
+                        )
+                    }
+                    Ok(_) => {}
                 }
             }
 
@@ -53758,6 +53786,77 @@ group_policy = "all"
                 .as_str(),
             "custom.kimi-k2-5"
         );
+    }
+
+    fn session_header_fixture(session_header_line: &str) -> String {
+        format!(
+            r#"
+            [providers.models.custom.default]
+            api_key = "k"
+            model = "qwen3.6-plus"
+            uri = "http://163.192.2.202:42610/v1"
+            wire_api = "chat_completions"
+            {session_header_line}
+
+            [risk_profiles.default]
+            level = "supervised"
+
+            [agents.default]
+            enabled = true
+            model_provider = "custom.default"
+            risk_profile = "default"
+        "#
+        )
+    }
+
+    #[test]
+    async fn session_header_parses_and_round_trips() {
+        let cfg: Config = toml::from_str(&session_header_fixture(
+            r#"session_header = "x-litellm-session-id""#,
+        ))
+        .unwrap();
+        assert_eq!(
+            cfg.providers
+                .models
+                .find("custom", "default")
+                .unwrap()
+                .session_header
+                .as_deref(),
+            Some("x-litellm-session-id")
+        );
+        cfg.validate().expect("valid session_header must validate");
+        assert!(
+            toml::to_string(&cfg)
+                .unwrap()
+                .contains(r#"session_header = "x-litellm-session-id""#)
+        );
+
+        let unset: Config = toml::from_str(&session_header_fixture("")).unwrap();
+        assert_eq!(
+            unset
+                .providers
+                .models
+                .find("custom", "default")
+                .unwrap()
+                .session_header,
+            None
+        );
+        assert!(!toml::to_string(&unset).unwrap().contains("session_header"));
+    }
+
+    #[test]
+    async fn session_header_rejects_invalid_and_reserved_names() {
+        for name in ["bad header", "", "Authorization", "content-type", "Host"] {
+            let cfg: Config = toml::from_str(&session_header_fixture(&format!(
+                "session_header = {name:?}"
+            )))
+            .unwrap();
+            let err = cfg
+                .validate()
+                .expect_err("invalid session_header must be rejected")
+                .to_string();
+            assert!(err.contains("session_header"), "{name:?}: {err}");
+        }
     }
 
     #[test]
