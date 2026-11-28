@@ -294,6 +294,330 @@ pub(crate) fn announce_budget_warning(
     });
 }
 
+/// One streamed provider call's inputs; the [`TurnCtx`]-free subset that
+/// [`stream_with_chat_recovery`] needs, so one-shot callers can stream too.
+pub(crate) struct StreamCallSpec<'a> {
+    pub(crate) provider: &'a dyn ModelProvider,
+    pub(crate) provider_name: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) dispatch_model: &'a str,
+    pub(crate) temperature: Option<f64>,
+    pub(crate) cancellation_token: Option<&'a tokio_util::sync::CancellationToken>,
+    pub(crate) on_delta: Option<&'a tokio::sync::mpsc::Sender<super::events::DraftEvent>>,
+    pub(crate) event_tx: Option<&'a tokio::sync::mpsc::Sender<zeroclaw_api::agent::TurnEvent>>,
+    pub(crate) strict_tool_parsing: bool,
+    pub(crate) draft_reasoning: StreamReasoningMode,
+    pub(crate) policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    pub(crate) guard_tools: Option<&'a [ToolSpec]>,
+    pub(crate) image_recovery_messages: Option<&'a [ChatMessage]>,
+    /// Zero-based loop iteration for log attributes; `None` outside the loop
+    /// (max-iteration summary).
+    pub(crate) iteration: Option<usize>,
+    pub(crate) turn_id: &'a str,
+}
+
+pub(crate) struct StreamedCall {
+    pub(crate) result: Result<ChatResponse>,
+    pub(crate) live_deltas: bool,
+    pub(crate) protocol_suppressed: bool,
+    pub(crate) visible_text: String,
+    pub(crate) recovered_image_request: bool,
+}
+
+impl StreamedCall {
+    fn failed(error: anyhow::Error) -> Self {
+        Self {
+            result: Err(error),
+            live_deltas: false,
+            protocol_suppressed: false,
+            visible_text: String::new(),
+            recovered_image_request: false,
+        }
+    }
+}
+
+/// Consume the provider stream inside `scope`; on a recoverable stream failure
+/// fall back to one non-streaming `chat` in the same scope (shared attempt
+/// ledger). The caller owns `scope`: it marks logical success and takes the
+/// accounting.
+///
+/// The future is boxed as `dyn Future + Send` so callers nested deep in other
+/// futures (the max-iteration summary inside delegated turns) do not hit the
+/// compiler's recursion limit proving the concrete future `Send`/`Sync`.
+pub(crate) fn stream_with_chat_recovery<'a>(
+    scope: &'a zeroclaw_providers::dispatch::AccountedChatScope,
+    spec: StreamCallSpec<'a>,
+    request: ChatRequest<'a>,
+) -> std::pin::Pin<Box<dyn Future<Output = StreamedCall> + Send + 'a>> {
+    Box::pin(consume_stream_with_recovery(scope, spec, request))
+}
+
+async fn consume_stream_with_recovery(
+    scope: &zeroclaw_providers::dispatch::AccountedChatScope,
+    spec: StreamCallSpec<'_>,
+    request: ChatRequest<'_>,
+) -> StreamedCall {
+    let prepared_messages = request.messages;
+    let request_tools = request.tools;
+    let log_iteration = spec.iteration.map(|i| i + 1);
+    scope
+        .scope(Box::pin(with_exact_dispatch_route(
+            // A provider leaf reports its `Attributable::alias` as the
+            // accounting identity: the bare `[providers.models.<type>.
+            // <alias>]` key, not a config reference. Everything downstream
+            // keys on the reference — the usage frame, the terminal
+            // snapshot, and the limits resolver, which cannot split the
+            // family off a bare alias and therefore falls back to the 32k
+            // unconfigured-window stub. Name the route here exactly as the
+            // non-streaming path does. Inner Reliable/router frames
+            // (each candidate's own `<type>.<alias>`) still win over this
+            // one, so a fallback keeps its own identity and capacity.
+            spec.provider_name.to_string(),
+            spec.model.to_string(),
+            zeroclaw_providers::reliable::scope_provider_fallback(Box::pin(async {
+                match consume_provider_streaming_response_with_policy(
+                    spec.provider,
+                    request,
+                    spec.dispatch_model,
+                    spec.temperature,
+                    spec.cancellation_token,
+                    spec.on_delta,
+                    spec.event_tx,
+                    spec.strict_tool_parsing,
+                    spec.draft_reasoning,
+                    spec.policy,
+                    spec.guard_tools,
+                )
+                .await
+                {
+                    Ok(streamed) => {
+                        let reasoning_content = (!streamed.reasoning_content.is_empty())
+                            .then_some(streamed.reasoning_content);
+                        StreamedCall {
+                            result: Ok(ChatResponse {
+                                text: Some(streamed.response_text),
+                                tool_calls: streamed.tool_calls,
+                                usage: streamed.usage,
+                                reasoning_content,
+                            }),
+                            live_deltas: streamed.forwarded_live_deltas,
+                            protocol_suppressed: streamed.suppressed_protocol,
+                            visible_text: streamed.forwarded_visible_text,
+                            recovered_image_request: false,
+                        }
+                    }
+                    Err(stream_err)
+                        if stream_err
+                            .downcast_ref::<super::stream_consume::SingleToolRoundViolation>()
+                            .is_some()
+                            || stream_err
+                                .downcast_ref::<StreamPreExecutedToolsWithoutFinalResponse>()
+                                .is_some()
+                            || is_tool_loop_cancelled(&stream_err)
+                            || stream_err
+                                .downcast_ref::<StreamInterruptedAfterOutput>()
+                                .is_some() =>
+                    {
+                        if let Some(usage) = stream_err
+                            .downcast_ref::<super::stream_consume::SingleToolRoundViolation>()
+                            .and_then(|error| error.usage.clone())
+                            .or_else(|| {
+                                stream_err
+                                    .downcast_ref::<StreamPreExecutedToolsWithoutFinalResponse>()
+                                    .and_then(|error| error.usage.clone())
+                            })
+                            .or_else(|| {
+                                stream_err
+                                    .downcast_ref::<StreamInterruptedAfterOutput>()
+                                    .and_then(|error| error.usage.clone())
+                            })
+                            .or_else(|| {
+                                stream_err
+                                    .downcast_ref::<StreamCancelledAfterOutput>()
+                                    .and_then(|error| error.usage.clone())
+                            })
+                            .or_else(|| {
+                                stream_err
+                                    .downcast_ref::<StreamCancelledWithUsage>()
+                                    .and_then(|error| error.usage.clone())
+                            })
+                            .or_else(|| {
+                                stream_err
+                                    .downcast_ref::<StreamProviderFailure>()
+                                    .and_then(StreamProviderFailure::usage)
+                            })
+                        {
+                            scope.record_stream_interruption_usage(usage);
+                        }
+                        StreamedCall::failed(stream_err)
+                    }
+                    Err(stream_err) => {
+                        let streamed_refusal = stream_err.chain().find_map(|cause| {
+                            if let Some(zeroclaw_api::model_provider::StreamError::ModelRefusal(
+                                refusal,
+                            )) =
+                                cause.downcast_ref::<zeroclaw_api::model_provider::StreamError>()
+                            {
+                                Some((**refusal).clone())
+                            } else {
+                                cause
+                                    .downcast_ref::<zeroclaw_api::model_provider::ModelRefusalError>()
+                                    .cloned()
+                            }
+                        });
+                        if let Some(usage) = streamed_refusal
+                            .as_ref()
+                            .and_then(|refusal| refusal.usage.as_deref().cloned())
+                        {
+                            scope.record_stream_interruption_usage(usage);
+                        } else if let Some(usage) = stream_err
+                            .downcast_ref::<StreamSemanticEmptyCompletion>()
+                            .and_then(|error| error.usage.clone())
+                        {
+                            scope.record_stream_semantic_rejection_usage(usage);
+                        } else if let Some(usage) = stream_err
+                            .downcast_ref::<StreamProviderFailure>()
+                            .and_then(StreamProviderFailure::usage)
+                        {
+                            scope.record_stream_interruption_usage(usage);
+                        }
+                        if stream_err
+                            .downcast_ref::<StreamSemanticEmptyCompletion>()
+                            .is_some()
+                        {
+                            scope.mark_stream_recovery_semantic_empty();
+                        }
+                        scope.record_stream_recovery_failure(&stream_err);
+                        let terminal_stream_error = stream_err
+                            .downcast_ref::<StreamProviderFailure>()
+                            .is_some_and(StreamProviderFailure::is_terminal);
+                        if terminal_stream_error {
+                            ::zeroclaw_log::record!(
+                                WARN,
+                                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                                    .with_category(::zeroclaw_log::EventCategory::Provider)
+                                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                    .with_attrs(::serde_json::json!({
+                                        "model": spec.model,
+                                        "iteration": log_iteration,
+                                        "error": scrub_credentials(&stream_err.to_string()),
+                                        "trace_id": spec.turn_id,
+                                    })),
+                                "llm_stream_terminal: provider stream error is terminal, not falling back to non-streaming chat"
+                            );
+                            return StreamedCall::failed(stream_err);
+                        }
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                                .with_category(::zeroclaw_log::EventCategory::Provider)
+                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "model": spec.model,
+                                    "iteration": log_iteration,
+                                    "error": scrub_credentials(&stream_err.to_string()),
+                                    "trace_id": spec.turn_id,
+                                })),
+                            "llm_stream_fallback: provider stream failed, falling back to non-streaming chat"
+                        );
+                        scope.clear_provisional_provider_route();
+                        let image_recovery_candidate = is_image_recovery_candidate_error(&stream_err)
+                            && spec.image_recovery_messages.is_some()
+                            && stream_err
+                                .downcast_ref::<StreamProviderFailure>()
+                                .is_none_or(StreamProviderFailure::replay_safe);
+                        let recover_images = image_recovery_candidate
+                            && spec
+                                .provider
+                                .supports_exact_request_replay(request, spec.dispatch_model);
+                        let recovery_messages = if recover_images {
+                            zeroclaw_providers::reliable::permit_exact_image_recovery();
+                            spec.image_recovery_messages.unwrap_or(prepared_messages)
+                        } else {
+                            prepared_messages
+                        };
+                        let dispatcher = ProviderDispatch::from_ref(spec.provider);
+                        let recovery_request = ChatRequest {
+                            messages: recovery_messages,
+                            tools: request_tools,
+                            thinking: request.thinking,
+                        };
+                        let recovery = with_exact_dispatch_route(
+                            spec.provider_name.to_string(),
+                            spec.model.to_string(),
+                            async {
+                                match streamed_refusal {
+                                    Some(refusal) => {
+                                        dispatcher
+                                            .chat_after_stream_refusal_with_tool_round_policy(
+                                                recovery_request,
+                                                spec.dispatch_model,
+                                                spec.temperature,
+                                                refusal,
+                                                spec.policy,
+                                            )
+                                            .await
+                                    }
+                                    None => {
+                                        dispatcher
+                                            .chat_with_tool_round_policy(
+                                                recovery_request,
+                                                spec.dispatch_model,
+                                                spec.temperature,
+                                                spec.policy,
+                                            )
+                                            .await
+                                    }
+                                }
+                            },
+                        );
+                        let recovery_result = if recover_images {
+                            zeroclaw_providers::compatible::scope_exact_request_replay(async {
+                                if let Some(token) = spec.cancellation_token {
+                                    tokio::select! {
+                                        biased;
+                                        () = token.cancelled() => Err(ToolLoopCancelled.into()),
+                                        result = recovery => result,
+                                    }
+                                } else {
+                                    recovery.await
+                                }
+                            })
+                            .await
+                        } else if let Some(token) = spec.cancellation_token {
+                            tokio::select! {
+                                biased;
+                                () = token.cancelled() => Err(ToolLoopCancelled.into()),
+                                result = recovery => result,
+                            }
+                        } else {
+                            recovery.await
+                        };
+                        let result = if recover_images {
+                            match recovery_result {
+                                Ok(response) if !response.is_semantically_empty_terminal() => {
+                                    Ok(response)
+                                }
+                                Err(error) if is_tool_loop_cancelled(&error) => Err(error),
+                                _ => Err(stream_err),
+                            }
+                        } else {
+                            recovery_result
+                        };
+                        StreamedCall {
+                            result,
+                            live_deltas: false,
+                            protocol_suppressed: false,
+                            visible_text: String::new(),
+                            recovered_image_request: recover_images,
+                        }
+                    }
+                }
+            })),
+        )))
+        .await
+}
+
 /// One provider call: streaming via `consume_provider_streaming_response`
 /// with non-streaming fallback, or plain non-streaming chat with optional
 /// per-step timeout and cancel select. See [`ProviderCallOutcome`] for the
@@ -324,269 +648,42 @@ pub(crate) async fn call_provider(
         // permitted non-stream recovery therefore shares the same Reliable
         // attempt ledger instead of opening a second scope.
         let scope = zeroclaw_providers::dispatch::AccountedChatScope::new();
-        let (result, live_deltas, protocol_suppressed, visible_text, recovered_image_request) = scope
-            .scope(Box::pin(with_exact_dispatch_route(
-                // A provider leaf reports its `Attributable::alias` as the
-                // accounting identity: the bare `[providers.models.<type>.
-                // <alias>]` key, not a config reference. Everything downstream
-                // keys on the reference — the usage frame, the terminal
-                // snapshot, and the limits resolver, which cannot split the
-                // family off a bare alias and therefore falls back to the 32k
-                // unconfigured-window stub. Name the route here exactly as the
-                // non-streaming path below does. Inner Reliable/router frames
-                // (each candidate's own `<type>.<alias>`) still win over this
-                // one, so a fallback keeps its own identity and capacity.
-                active_model_provider_name.to_string(),
-                active_model.to_string(),
-                zeroclaw_providers::reliable::scope_provider_fallback(Box::pin(async {
-                    match consume_provider_streaming_response_with_policy(
-                        active_model_provider,
-                        original_request,
-                        active_dispatch_model,
-                        ctx.temperature,
-                        ctx.cancellation_token,
-                        ctx.on_delta,
-                        ctx.event_tx,
-                        ctx.strict_tool_parsing,
-                        ctx.draft_reasoning,
-                        policy,
-                        guard_tools,
-                    )
-                    .await
-                    {
-                        Ok(streamed) => {
-                            let reasoning_content = (!streamed.reasoning_content.is_empty())
-                                .then_some(streamed.reasoning_content);
-                            (
-                                Ok(ChatResponse {
-                                    text: Some(streamed.response_text),
-                                    tool_calls: streamed.tool_calls,
-                                    usage: streamed.usage,
-                                    reasoning_content,
-                                }),
-                                streamed.forwarded_live_deltas,
-                                streamed.suppressed_protocol,
-                                streamed.forwarded_visible_text,
-                                false,
-                            )
-                        }
-                        Err(stream_err)
-                            if stream_err
-                                .downcast_ref::<super::stream_consume::SingleToolRoundViolation>()
-                                .is_some()
-                                || stream_err
-                                .downcast_ref::<StreamPreExecutedToolsWithoutFinalResponse>()
-                                .is_some()
-                                || is_tool_loop_cancelled(&stream_err)
-                                || stream_err
-                                    .downcast_ref::<StreamInterruptedAfterOutput>()
-                                    .is_some()
-                                =>
-                        {
-                            if let Some(usage) = stream_err
-                                .downcast_ref::<super::stream_consume::SingleToolRoundViolation>()
-                                .and_then(|error| error.usage.clone())
-                                .or_else(|| {
-                                    stream_err
-                                .downcast_ref::<StreamPreExecutedToolsWithoutFinalResponse>()
-                                .and_then(|error| error.usage.clone())
-                                })
-                                .or_else(|| {
-                                    stream_err
-                                        .downcast_ref::<StreamInterruptedAfterOutput>()
-                                        .and_then(|error| error.usage.clone())
-                                })
-                                .or_else(|| {
-                                    stream_err
-                                        .downcast_ref::<StreamCancelledAfterOutput>()
-                                        .and_then(|error| error.usage.clone())
-                                })
-                                .or_else(|| {
-                                    stream_err
-                                        .downcast_ref::<StreamCancelledWithUsage>()
-                                        .and_then(|error| error.usage.clone())
-                                })
-                                .or_else(|| {
-                                    stream_err
-                                        .downcast_ref::<StreamProviderFailure>()
-                                        .and_then(StreamProviderFailure::usage)
-                                })
-                            {
-                                scope.record_stream_interruption_usage(usage);
-                            }
-                            (Err(stream_err), false, false, String::new(), false)
-                        }
-                        Err(stream_err) => {
-                            let streamed_refusal = stream_err.chain().find_map(|cause| {
-                                if let Some(
-                                    zeroclaw_api::model_provider::StreamError::ModelRefusal(refusal),
-                                ) = cause.downcast_ref::<zeroclaw_api::model_provider::StreamError>()
-                                {
-                                    Some((**refusal).clone())
-                                } else {
-                                    cause
-                                        .downcast_ref::<
-                                            zeroclaw_api::model_provider::ModelRefusalError,
-                                        >()
-                                        .cloned()
-                                }
-                            });
-                            if let Some(usage) = streamed_refusal
-                                .as_ref()
-                                .and_then(|refusal| refusal.usage.as_deref().cloned())
-                            {
-                                scope.record_stream_interruption_usage(usage);
-                            } else if let Some(usage) = stream_err
-                                .downcast_ref::<StreamSemanticEmptyCompletion>()
-                                .and_then(|error| error.usage.clone())
-                            {
-                                scope.record_stream_semantic_rejection_usage(usage);
-                            } else if let Some(usage) = stream_err
-                                .downcast_ref::<StreamProviderFailure>()
-                                .and_then(StreamProviderFailure::usage)
-                            {
-                                scope.record_stream_interruption_usage(usage);
-                            }
-                            if stream_err
-                                .downcast_ref::<StreamSemanticEmptyCompletion>()
-                                .is_some()
-                            {
-                                scope.mark_stream_recovery_semantic_empty();
-                            }
-                            scope.record_stream_recovery_failure(&stream_err);
-                            let terminal_stream_error = stream_err
-                                .downcast_ref::<StreamProviderFailure>()
-                                .is_some_and(StreamProviderFailure::is_terminal);
-                            if terminal_stream_error {
-                                ::zeroclaw_log::record!(
-                                    WARN,
-                                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                                        .with_category(::zeroclaw_log::EventCategory::Provider)
-                                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                                        .with_attrs(::serde_json::json!({
-                                            "model": active_model,
-                                            "iteration": iteration + 1,
-                                            "error": scrub_credentials(&stream_err.to_string()),
-                                            "trace_id": ctx.turn_id,
-                                        })),
-                                    "llm_stream_terminal: provider stream error is terminal, not falling back to non-streaming chat"
-                                );
-                                (Err(stream_err), false, false, String::new(), false)
-                            } else {
-                                ::zeroclaw_log::record!(
-                                    WARN,
-                                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                                        .with_category(::zeroclaw_log::EventCategory::Provider)
-                                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                                        .with_attrs(::serde_json::json!({
-                                            "model": active_model,
-                                            "iteration": iteration + 1,
-                                            "error": scrub_credentials(&stream_err.to_string()),
-                                            "trace_id": ctx.turn_id,
-                                        })),
-                                    "llm_stream_fallback: provider stream failed, falling back to non-streaming chat"
-                                );
-                                scope.clear_provisional_provider_route();
-                                let image_recovery_candidate = is_image_recovery_candidate_error(&stream_err)
-                                    && image_recovery_messages.is_some()
-                                    && stream_err
-                                        .downcast_ref::<StreamProviderFailure>()
-                                        .is_none_or(StreamProviderFailure::replay_safe);
-                                let recover_images = image_recovery_candidate
-                                    && active_model_provider.supports_exact_request_replay(
-                                        original_request,
-                                        active_dispatch_model,
-                                    );
-                                let recovery_messages = if recover_images {
-                                    zeroclaw_providers::reliable::permit_exact_image_recovery();
-                                    image_recovery_messages.unwrap_or(prepared_messages)
-                                } else {
-                                    prepared_messages
-                                };
-                                let dispatcher = ProviderDispatch::from_ref(active_model_provider);
-                                let request = ChatRequest {
-                                    messages: recovery_messages,
-                                    tools: request_tools,
-                                    thinking: original_request.thinking,
-                                };
-                                let recovery = with_exact_dispatch_route(
-                                    active_model_provider_name.to_string(),
-                                    active_model.to_string(),
-                                    async {
-                                        match streamed_refusal {
-                                            Some(refusal) => {
-                                                dispatcher
-                                                    .chat_after_stream_refusal_with_tool_round_policy(
-                                                        request,
-                                                        active_dispatch_model,
-                                                        ctx.temperature,
-                                                        refusal,
-                                                        policy,
-                                                    )
-                                                    .await
-                                            }
-                                            None => {
-                                                dispatcher
-                                                    .chat_with_tool_round_policy(
-                                                        request,
-                                                        active_dispatch_model,
-                                                        ctx.temperature,
-                                                        policy,
-                                                    )
-                                                    .await
-                                            }
-                                        }
-                                    },
-                                );
-                                let recovery_result = if recover_images {
-                                    zeroclaw_providers::compatible::scope_exact_request_replay(
-                                        async {
-                                            if let Some(token) = ctx.cancellation_token {
-                                                tokio::select! {
-                                                    biased;
-                                                    () = token.cancelled() => Err(ToolLoopCancelled.into()),
-                                                    result = recovery => result,
-                                                }
-                                            } else {
-                                                recovery.await
-                                            }
-                                        },
-                                    )
-                                    .await
-                                } else if let Some(token) = ctx.cancellation_token {
-                                    tokio::select! {
-                                        biased;
-                                        () = token.cancelled() => Err(ToolLoopCancelled.into()),
-                                        result = recovery => result,
-                                    }
-                                } else {
-                                    recovery.await
-                                };
-                                let result = if recover_images {
-                                    match recovery_result {
-                                        Ok(response)
-                                            if !response.is_semantically_empty_terminal() =>
-                                        {
-                                            Ok(response)
-                                        }
-                                        Err(error) if is_tool_loop_cancelled(&error) => Err(error),
-                                        _ => Err(stream_err),
-                                    }
-                                } else {
-                                    recovery_result
-                                };
-                                (
-                                    result,
-                                    false,
-                                    false,
-                                    String::new(),
-                                    recover_images,
-                                )
-                            }
-                        }
-                    }
-                })))))
-            .await;
+        let spec = StreamCallSpec {
+            provider: active_model_provider,
+            provider_name: active_model_provider_name,
+            model: active_model,
+            dispatch_model: active_dispatch_model,
+            temperature: ctx.temperature,
+            cancellation_token: ctx.cancellation_token,
+            on_delta: ctx.on_delta,
+            event_tx: ctx.event_tx,
+            strict_tool_parsing: ctx.strict_tool_parsing,
+            draft_reasoning: ctx.draft_reasoning,
+            policy,
+            guard_tools,
+            image_recovery_messages,
+            iteration: Some(iteration),
+            turn_id: ctx.turn_id,
+        };
+        let streamed = stream_with_chat_recovery(&scope, spec, original_request);
+        // `step_timeout_secs` bounds every LLM inference step, streamed ones
+        // included. No outer cancel select here: the consumer handles
+        // cancellation itself and returns the partial text for persistence.
+        let StreamedCall {
+            result,
+            live_deltas,
+            protocol_suppressed,
+            visible_text,
+            recovered_image_request,
+        } = match ctx.pacing.step_timeout_secs {
+            Some(step_secs) if step_secs > 0 => {
+                match tokio::time::timeout(Duration::from_secs(step_secs), streamed).await {
+                    Ok(call) => call,
+                    Err(_) => StreamedCall::failed(step_timeout_stop(step_secs).into()),
+                }
+            }
+            _ => streamed.await,
+        };
         if result.is_ok() {
             scope.mark_logical_success();
         }
@@ -1425,6 +1522,78 @@ mod streaming_fallback_tests {
         assert_eq!(started.elapsed(), Duration::from_secs(10));
         assert!(!outcome.image_recovery_succeeded);
         assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    }
+
+    struct PendingStreamProvider;
+
+    impl Attributable for PendingStreamProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+        fn alias(&self) -> &str {
+            "pending-stream"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for PendingStreamProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> Result<String> {
+            anyhow::bail!("unused")
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn stream_chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+            _options: StreamOptions,
+        ) -> BoxStream<'static, StreamResult<StreamEvent>> {
+            Box::pin(futures_util::stream::pending())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streaming_call_honors_step_timeout() {
+        let observer = NoopObserver;
+        let pacing = PacingConfig {
+            step_timeout_secs: Some(1),
+            ..Default::default()
+        };
+        let ctx = recovery_test_ctx(&observer, &pacing);
+        let messages = [ChatMessage::user("hi")];
+        let outcome = call_provider(
+            &ctx,
+            &PendingStreamProvider,
+            "test-provider",
+            "test-model",
+            "test-model",
+            ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+            },
+            None,
+            true,
+            ToolRoundPolicy::Batch,
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        let error = outcome
+            .chat_result
+            .expect_err("a stalled stream must time out");
+        assert!(error.to_string().contains("step_timeout_secs"), "{error:#}");
     }
 
     struct EmptyStreamThenTextProvider {

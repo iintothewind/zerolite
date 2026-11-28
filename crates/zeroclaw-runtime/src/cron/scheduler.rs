@@ -2835,42 +2835,49 @@ mod tests {
                         message.get("role").and_then(serde_json::Value::as_str) == Some("tool")
                     })
                 });
-                let fail_this_request =
-                    fail_first_for_handler.swap(false, std::sync::atomic::Ordering::SeqCst);
+                let streaming = crate::test_support::is_stream_request(&body);
+                // The first attempt fails as a whole: its streamed request and
+                // the non-streaming recovery both get the malformed body, so
+                // the run fails and the scheduler retry is what recovers it.
+                let fail_this_request = if streaming {
+                    fail_first_for_handler.load(std::sync::atomic::Ordering::SeqCst)
+                } else {
+                    fail_first_for_handler.swap(false, std::sync::atomic::Ordering::SeqCst)
+                };
                 async move {
                     if fail_this_request {
                         return (StatusCode::OK, "not-json").into_response();
                     }
-                    if has_tool_result {
-                        return Json(serde_json::json!({
+                    let completion = if has_tool_result {
+                        serde_json::json!({
                             "choices": [{"message": {"content": "done"}}]
-                        }))
-                        .into_response();
-                    }
-                    let shell_command = if cfg!(windows) {
-                        "type .cron-workspace-marker"
+                        })
                     } else {
-                        "cat .cron-workspace-marker"
+                        let shell_command = if cfg!(windows) {
+                            "type .cron-workspace-marker"
+                        } else {
+                            "cat .cron-workspace-marker"
+                        };
+                        serde_json::json!({
+                            "choices": [{
+                                "message": {
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "call-shell",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "shell",
+                                            "arguments": serde_json::json!({
+                                                "command": shell_command
+                                            })
+                                            .to_string()
+                                        }
+                                    }]
+                                }
+                            }]
+                        })
                     };
-                    Json(serde_json::json!({
-                        "choices": [{
-                            "message": {
-                                "content": null,
-                                "tool_calls": [{
-                                    "id": "call-shell",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "shell",
-                                        "arguments": serde_json::json!({
-                                            "command": shell_command
-                                        })
-                                        .to_string()
-                                    }
-                                }]
-                            }
-                        }]
-                    }))
-                    .into_response()
+                    crate::test_support::chat_completion_response(&body, completion)
                 }
             }),
         );

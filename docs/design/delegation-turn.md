@@ -45,6 +45,18 @@
   by its `[SOP: ` prefix. Observed cause: after a reload the summary prompt
   rendered as a user bubble and split one turn into a tool group and a
   detached answer.
+- **R7 — A long, active generation is never cut by a total request
+  timeout.** Every turn consumes the provider stream when the provider
+  streams, whether or not it has a live sink (subagents, cron, peer and
+  single-shot turns have none), and so does the max-iteration /
+  execution-tree summary (`ModelQueryTransport::BufferedStream`). A stream
+  has only an idle timeout (`max(300 s, timeout_secs)`); non-streaming
+  `chat` carries `timeout_secs` (default 120 s) as a total deadline and
+  remains only the recovery path after a recoverable stream failure. The
+  per-step `pacing.step_timeout_secs` bounds streamed steps too. Observed
+  cause: a 45k-token prefill plus a few thousand reasoning tokens took
+  longer than 120 s, so the summary and every `spawn_subagent` iteration
+  failed three times on `timed out`.
 
 ## Where upstream conflicts
 
@@ -57,6 +69,7 @@
 | 5 | Semantic-empty is empty/whitespace/think-only text; exhaustion fails the turn (#9421) | A lone `.` is semantic-empty too; exhaustion gets one bounded continuation nudge per empty streak (≤3 per turn) before the explicit failure | R5 |
 | 6 | Summary prompt and parser feedback are plain `user` messages; a live SOP step context is stored as an operator row | Summary prompt and parser feedback ride the `[Tool results]` prompt carrier; a live SOP step context is stored as a `runtime` row and stays a turn boundary | R6 |
 | 7 | The repeated tool-failure correction (#11507) is appended as a `system` row mid-turn | It rides the `[Tool results]` prompt carrier; the closing message stays an assistant row (owner decision 2026-11-12) | R6 |
+| 8 | Turns without a live sink, and the max-iteration summary, use one non-streaming `chat` call | They consume the provider stream into a buffer and fall back to `chat` only on a recoverable stream failure; `step_timeout_secs` also bounds streamed steps | R7 |
 
 ## Merge notes
 
@@ -66,7 +79,7 @@
   pending peer turn and confirm it is still there and bounded.
 - **Upstream runtime/turn refactors are semantic changes here even when
   they are framed as cleanups.** If a refactor moves turn ownership, it
-  must preserve R1–R6 or be reported as new semantics.
+  must preserve R1–R7 or be reported as new semantics.
 - **Code anchors:** `crates/zeroclaw-runtime/src/agent/` (turn, delegate
   settlement, peer inbox), `crates/zeroclaw-tools/src/` (peer send);
   R5: `zeroclaw-api/src/model_provider.rs::is_semantically_empty_text`,
@@ -91,6 +104,19 @@
   `repeated_failure_correction_rides_the_tool_results_carrier`,
   `repeated_failure_correction_is_machinery_and_not_a_turn_boundary`
   (zeroclaw-runtime).
+- **R7 code anchors:** the `should_consume_provider_stream` gate in
+  `agent/turn/mod.rs` (no sink condition);
+  `agent/turn/provider_call.rs::stream_with_chat_recovery` and the
+  `step_timeout_secs` arm of `call_provider`'s streaming branch;
+  `agent/turn/execution.rs::ModelQueryTransport` and its
+  `BufferedStream` use in `agent/turn/max_iter.rs`.
+- **R7 tests:** `run_model_query_buffered_stream_outlives_provider_total_timeout`,
+  `run_model_query_buffered_stream_falls_back_to_chat_and_meters_it`,
+  `graceful_summary_consumes_provider_stream_and_emits_once`,
+  `streaming_call_honors_step_timeout`,
+  `run_tool_call_loop_consumes_provider_stream_without_sinks`
+  (zeroclaw-runtime). Local OpenAI-compatible fixtures answer
+  `"stream": true` through `test_support::chat_completion_sse`.
 
 ## Sources
 

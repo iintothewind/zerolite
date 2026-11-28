@@ -51236,7 +51236,7 @@ This is an example JSON object for profile settings."#;
 
     #[tokio::test]
     async fn media_pipeline_preserves_image_bytes_when_vision_route_configured() {
-        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::matchers::{body_partial_json, body_string_contains, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let channel_impl = Arc::new(RecordingChannel::default());
@@ -51252,16 +51252,16 @@ This is an example JSON object for profile settings."#;
             .and(body_string_contains(
                 "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1Pe",
             ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "choices": [
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": "vision saw bytes"
-                        }
-                    }
-                ]
-            })))
+            // The turn consumes the provider stream, so the vision route is
+            // asked for, and answers with, an SSE stream.
+            .and(body_partial_json(serde_json::json!({"stream": true})))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"vision saw bytes\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                "text/event-stream",
+            ))
             .expect(1)
             .mount_as_scoped(&vision_server)
             .await;

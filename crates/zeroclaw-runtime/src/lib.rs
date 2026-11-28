@@ -50,6 +50,8 @@ pub mod service;
 pub mod skills;
 pub mod sop;
 pub mod subagent;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod tools;
 pub mod trust;
 pub mod tunnel;

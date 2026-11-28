@@ -2813,8 +2813,10 @@ async fn run_tool_call_loop_impl<'a>(
         let active_provider_supports_streaming = active_model_provider.supports_streaming();
         let active_provider_supports_streaming_tool_events =
             active_model_provider.supports_streaming_tool_events();
-        let should_consume_provider_stream = (on_delta.is_some() || event_tx.is_some())
-            && active_provider_supports_streaming
+        // Sink-less turns (subagents, one-shot runs) stream too: a buffered
+        // stream has only an idle timeout, while non-streaming `chat` carries
+        // the provider's total request timeout and cuts long generations.
+        let should_consume_provider_stream = active_provider_supports_streaming
             && (request_tools.is_none() || active_provider_supports_streaming_tool_events);
         if ::zeroclaw_log::debug_enabled() {
             ::zeroclaw_log::record!(

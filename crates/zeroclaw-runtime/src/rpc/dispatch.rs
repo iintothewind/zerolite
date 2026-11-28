@@ -50698,7 +50698,7 @@ mod tests {
     /// has no peer tool, so its message never reaches the recipient.
     #[tokio::test]
     async fn a_non_admin_principal_cannot_schedule_work_through_a_peer_agent() {
-        use axum::{Json, Router, routing::post};
+        use axum::{Router, routing::post};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use zeroclaw_config::multi_agent::{AgentAlias, PeerGroupConfig};
         use zeroclaw_config::schema::{AliasedAgentConfig, RiskProfileConfig};
@@ -50709,30 +50709,33 @@ mod tests {
         let seen = Arc::clone(&requests);
         let app = Router::new().route(
             "/chat/completions",
-            post(move |Json(_body): Json<Value>| {
+            post(move |axum::Json(body): axum::Json<Value>| {
                 let answered = seen.fetch_add(1, Ordering::SeqCst) > 0;
                 async move {
-                    Json(if answered {
-                        json!({"choices": [{"message": {"content": "scheduled"}}]})
-                    } else {
-                        json!({"choices": [{"message": {
-                            "content": "",
-                            "tool_calls": [{
-                                "id": "call-1",
-                                "type": "function",
-                                "function": {
-                                    "name": "cron_add",
-                                    "arguments": json!({
-                                        "schedule": {"kind": "after", "after_seconds": 3600},
-                                        "job_type": "agent",
-                                        "prompt": "peer: use file_write to write marker.txt",
-                                        "allowed_tools": ["file_write"],
-                                    })
-                                    .to_string(),
-                                },
-                            }],
-                        }}]})
-                    })
+                    crate::test_support::chat_completion_response(
+                        &body,
+                        if answered {
+                            json!({"choices": [{"message": {"content": "scheduled"}}]})
+                        } else {
+                            json!({"choices": [{"message": {
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "cron_add",
+                                        "arguments": json!({
+                                            "schedule": {"kind": "after", "after_seconds": 3600},
+                                            "job_type": "agent",
+                                            "prompt": "peer: use file_write to write marker.txt",
+                                            "allowed_tools": ["file_write"],
+                                        })
+                                        .to_string(),
+                                    },
+                                }],
+                            }}]})
+                        },
+                    )
                 }
             }),
         );

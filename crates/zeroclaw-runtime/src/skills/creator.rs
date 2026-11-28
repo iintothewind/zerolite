@@ -217,6 +217,7 @@ impl SkillCreator {
                     tools: None,
                     thinking: None,
                 },
+                crate::agent::turn::execution::ModelQueryTransport::Chat,
                 &mut Vec::new(),
             )
             .await

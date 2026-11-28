@@ -10258,12 +10258,25 @@ mod tests {
             .expect("captured HTTP request body is valid JSON")
     }
 
-    async fn write_json_response(socket: &mut tokio::net::TcpStream, body: serde_json::Value) {
+    /// Serve one scripted chat completion: as the equivalent SSE stream when
+    /// `request` asked for one, else as the plain JSON body.
+    async fn write_chat_response(
+        socket: &mut tokio::net::TcpStream,
+        request: &[u8],
+        body: serde_json::Value,
+    ) {
         use tokio::io::AsyncWriteExt;
 
-        let body = body.to_string();
+        let (content_type, body) =
+            match crate::test_support::is_stream_request(&http_request_json(request))
+                .then(|| crate::test_support::chat_completion_sse(&body))
+                .flatten()
+            {
+                Some(sse) => ("text/event-stream", sse),
+                None => ("application/json", body.to_string()),
+            };
         let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
             body.len(),
             body
         );
@@ -10286,16 +10299,19 @@ mod tests {
         let uri = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let request_count = Arc::clone(&requests);
+        // Every request fails the same way: a streamed attempt and its
+        // non-streaming recovery each reach the server and are both counted.
         let task = zeroclaw_spawn::spawn!(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let _request = read_http_request(&mut socket).await;
-            request_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let body = format!(r#"{{"error":{{"message":"{error_message}"}}}}"#);
-            let response = format!(
-                "HTTP/1.1 {status} Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _request = read_http_request(&mut socket).await;
+                request_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = format!(r#"{{"error":{{"message":"{error_message}"}}}}"#);
+                let response = format!(
+                    "HTTP/1.1 {status} Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
         });
 
         (LocalChatServer::ungated(uri, task), requests)
@@ -10321,10 +10337,11 @@ mod tests {
             first_socket.write_all(response.as_bytes()).await.unwrap();
 
             let (mut second_socket, _) = listener.accept().await.unwrap();
-            let _request = read_http_request(&mut second_socket).await;
+            let request = read_http_request(&mut second_socket).await;
             request_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            write_json_response(
+            write_chat_response(
                 &mut second_socket,
+                &request,
                 serde_json::json!({
                     "choices": [{"message": {"content": "final primary reply"}}]
                 }),
@@ -10343,10 +10360,11 @@ mod tests {
         let request_count = Arc::clone(&requests);
         let task = zeroclaw_spawn::spawn!(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let _request = read_http_request(&mut socket).await;
+            let request = read_http_request(&mut socket).await;
             request_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            write_json_response(
+            write_chat_response(
                 &mut socket,
+                &request,
                 chat_completion_tool_call(
                     "echo_tool",
                     "fallback_tool",
@@ -10383,8 +10401,8 @@ mod tests {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let request = read_http_request(&mut socket).await;
                 request_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                captured_bodies.lock().unwrap().push(request);
-                write_json_response(&mut socket, response).await;
+                captured_bodies.lock().unwrap().push(request.clone());
+                write_chat_response(&mut socket, &request, response).await;
             }
         });
 
@@ -10445,8 +10463,8 @@ mod tests {
         let task = zeroclaw_spawn::spawn!(async move {
             for response in responses {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let _request = read_http_request(&mut socket).await;
-                write_json_response(&mut socket, response).await;
+                let request = read_http_request(&mut socket).await;
+                write_chat_response(&mut socket, &request, response).await;
             }
         });
 
@@ -10475,8 +10493,8 @@ mod tests {
         let task = zeroclaw_spawn::spawn!(async move {
             for response in responses {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let _request = read_http_request(&mut socket).await;
-                write_json_response(&mut socket, response).await;
+                let request = read_http_request(&mut socket).await;
+                write_chat_response(&mut socket, &request, response).await;
             }
         });
 
@@ -12278,7 +12296,7 @@ mod tests {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let request = read_http_request(&mut socket).await;
                 capture.lock().unwrap().push(http_request_json(&request));
-                write_json_response(&mut socket, response).await;
+                write_chat_response(&mut socket, &request, response).await;
             }
         });
         let mut fixture = delegate_memory_fixture(Some(uri)).await;
@@ -13000,8 +13018,9 @@ target = "memory_recall"
                 sink.lock()
                     .expect("request sink lock")
                     .push(String::from_utf8_lossy(&request).into_owned());
-                write_json_response(
+                write_chat_response(
                     &mut socket,
+                    &request,
                     serde_json::json!({
                         "choices": [{ "message": { "content": "parallel done" } }]
                     }),
@@ -18523,7 +18542,7 @@ target = "memory_recall"
                             }
                         }
                     }
-                    write_json_response(&mut socket, response).await;
+                    write_chat_response(&mut socket, &request, response).await;
                 };
                 // Held replies must not hold the listener: a gated server
                 // serves its connections concurrently, so several callers can
@@ -22000,10 +22019,12 @@ command = "rm independent-delegate-marker"
             .expect("agentic delegate completes");
 
         assert!(result.success, "agentic delegate failed: {result:?}");
+        // Each of the two iterations first streams to the primary, which
+        // fails; the non-streaming recovery then reaches the fallback.
         assert_eq!(
             primary_requests.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "the controlled primary must receive the initial failing request"
+            2,
+            "the controlled primary must receive each iteration's streamed attempt"
         );
         assert_eq!(
             backup_requests.load(std::sync::atomic::Ordering::SeqCst),
@@ -22339,15 +22360,17 @@ command = "rm independent-delegate-marker"
             1,
             "the configured fallback must be attempted exactly once"
         );
+        // The streamed attempt fails on the primary; its non-streaming
+        // recovery ladder skips the just-failed primary and exhausts on the
+        // fallback, and the terminal summary reports that ladder.
         let error = result.error.expect("terminal delegate error");
         assert!(
-            error.contains("All model providers/models failed after 2 failure event(s)"),
-            "terminal error summarizes every failure event: {error}"
+            error.contains("All model providers/models failed after 1 failure event(s)"),
+            "terminal error summarizes the recovery ladder: {error}"
         );
         assert!(
-            error.contains("event 1 (retry 1/1): retryable")
-                && error.contains("event 2 (retry 1/1): retryable"),
-            "summary preserves event order: {error}"
+            error.contains("event 1 (retry 1/1): retryable"),
+            "summary reports the fallback failure: {error}"
         );
         assert!(
             !error.contains("primary failure marker") && !error.contains("backup failure marker"),
@@ -22438,10 +22461,11 @@ command = "rm independent-delegate-marker"
             .error
             .as_deref()
             .expect("persisted failure detail");
+        // Streamed attempt on the primary, recovery ladder on the fallback:
+        // the persisted summary reports that one-event ladder.
         assert!(
-            persisted_error.contains("All model providers/models failed after 2 failure event(s)")
-                && persisted_error.contains("event 1 (retry 1/1): retryable")
-                && persisted_error.contains("event 2 (retry 1/1): retryable"),
+            persisted_error.contains("All model providers/models failed after 1 failure event(s)")
+                && persisted_error.contains("event 1 (retry 1/1): retryable"),
             "persisted error must contain the safe ordered summary: {persisted_error}"
         );
         assert!(
@@ -22462,9 +22486,8 @@ command = "rm independent-delegate-marker"
             .error
             .expect("caller receives background failure detail");
         assert!(
-            error.contains("All model providers/models failed after 2 failure event(s)")
-                && error.contains("event 1 (retry 1/1): retryable")
-                && error.contains("event 2 (retry 1/1): retryable"),
+            error.contains("All model providers/models failed after 1 failure event(s)")
+                && error.contains("event 1 (retry 1/1): retryable"),
             "check_result returns the same safe summary: {error}"
         );
         assert!(
@@ -22929,12 +22952,13 @@ command = "rm independent-delegate-marker"
             let server_release = release.clone();
             let server = zeroclaw_spawn::spawn!(async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                read_http_request(&mut socket).await;
+                let request = read_http_request(&mut socket).await;
                 server_entered.notify_one();
                 server_release.notified().await;
                 if !cancel {
-                    write_json_response(
+                    write_chat_response(
                         &mut socket,
+                        &request,
                         json!({
                             "choices": [{"message": {"content": "finished"}}]
                         }),
@@ -23359,9 +23383,14 @@ command = "rm independent-delegate-marker"
         let task = zeroclaw_spawn::spawn!(async move {
             for _ in 0..total {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let _request = read_http_request(&mut socket).await;
+                let request = read_http_request(&mut socket).await;
                 request_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                write_json_response(&mut socket, usage_completion("delegate cost flow done")).await;
+                write_chat_response(
+                    &mut socket,
+                    &request,
+                    usage_completion("delegate cost flow done"),
+                )
+                .await;
             }
         });
 

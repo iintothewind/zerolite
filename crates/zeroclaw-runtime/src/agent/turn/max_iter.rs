@@ -391,9 +391,18 @@ pub(crate) async fn finish_after_max_iterations(
             // was the one tool-loop provider call that skipped the budget check and
             // recorded no cost; through the seam it now fails closed when the turn's
             // budget is exhausted and its token usage is charged like any in-loop
-            // call. Metering is a no-op when the turn is unscoped.
+            // call. Metering is a no-op when the turn is unscoped. The stream is
+            // consumed into a buffer: a long summary over a large prefill must not
+            // hit the provider's total non-streaming request timeout.
             access
-                .run_model_query(summary_request, &mut summary_attempts)
+                .run_model_query(
+                    summary_request,
+                    crate::agent::turn::execution::ModelQueryTransport::BufferedStream {
+                        cancellation_token,
+                        turn_id,
+                    },
+                    &mut summary_attempts,
+                )
                 .await
         };
         match pacing.step_timeout_secs {
@@ -547,9 +556,9 @@ pub(crate) async fn finish_after_max_iterations(
     };
     let segment = format!("{display_text}\n\n{stop_reason}");
     // This summary is the turn's only visible output on the max-iteration
-    // exit path, and it comes from a fresh non-streaming call — there is no
-    // live delta a client could have already received, so unlike the normal
-    // final-response path this emit needs no live-vs-post-hoc guard. Only the
+    // exit path, and it comes from a buffered call (the stream, if any, is
+    // consumed with no live sinks) — no delta reached a client, so unlike the
+    // normal final-response path this emit needs no live-vs-post-hoc guard. Only the
     // newly-produced segment goes out; `accumulated_display_text` holds
     // narration earlier iterations already streamed, and resending it here
     // would duplicate it in the client.
@@ -709,6 +718,98 @@ mod graceful_summary_metering_tests {
             None,
         )
         .await
+    }
+
+    /// Streams the summary; non-streaming `chat` must never be reached.
+    struct StreamingSummaryProvider {
+        stream_calls: Arc<AtomicUsize>,
+        chat_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for StreamingSummaryProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("unused")
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.chat_calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("non-streaming chat must not serve the summary")
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn stream_chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+            _options: zeroclaw_providers::traits::StreamOptions,
+        ) -> futures_util::stream::BoxStream<
+            'static,
+            zeroclaw_providers::traits::StreamResult<zeroclaw_api::model_provider::StreamEvent>,
+        > {
+            use zeroclaw_api::model_provider::{StreamChunk, StreamEvent};
+            self.stream_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(futures_util::stream::iter(vec![
+                Ok(StreamEvent::TextDelta(StreamChunk::delta(
+                    "streamed summary",
+                ))),
+                Ok(StreamEvent::Final),
+            ]))
+        }
+    }
+
+    impl Attributable for StreamingSummaryProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+        fn alias(&self) -> &str {
+            "streaming-summary-provider"
+        }
+    }
+
+    #[tokio::test]
+    async fn graceful_summary_consumes_provider_stream_and_emits_once() {
+        let stream_calls = Arc::new(AtomicUsize::new(0));
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let provider = StreamingSummaryProvider {
+            stream_calls: Arc::clone(&stream_calls),
+            chat_calls: Arc::clone(&chat_calls),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+
+        let out = run_summary_with_events(&provider, String::new(), Some(&tx), None)
+            .await
+            .expect("graceful summary should succeed");
+
+        assert!(
+            out.contains("streamed summary"),
+            "unexpected summary: {out}"
+        );
+        assert_eq!(stream_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
+        let chunks: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                TurnEvent::Chunk { delta } => Some(delta),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chunks.len(), 1, "expected one post-hoc chunk: {chunks:?}");
+        assert!(chunks[0].contains("streamed summary"), "{chunks:?}");
     }
 
     async fn run_summary(provider: &dyn ModelProvider) -> anyhow::Result<String> {

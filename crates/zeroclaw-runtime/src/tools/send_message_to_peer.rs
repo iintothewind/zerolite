@@ -1568,15 +1568,18 @@ mod tests {
         }
         async fn capture_chat(
             State(state): State<RequestState>,
-            Json(_body): Json<serde_json::Value>,
-        ) -> Json<serde_json::Value> {
+            Json(body): Json<serde_json::Value>,
+        ) -> axum::response::Response {
             *state.count.lock() += 1;
             state.entered.notify_one();
             state.release.notified().await;
-            Json(serde_json::json!({
-                "choices": [{"message": {"content": "peer turn complete"}}],
-                "usage": {"prompt_tokens": 1_000, "completion_tokens": 200}
-            }))
+            crate::test_support::chat_completion_response(
+                &body,
+                serde_json::json!({
+                    "choices": [{"message": {"content": "peer turn complete"}}],
+                    "usage": {"prompt_tokens": 1_000, "completion_tokens": 200}
+                }),
+            )
         }
 
         let request_count = Arc::new(Mutex::new(0));

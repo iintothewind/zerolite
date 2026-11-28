@@ -2,8 +2,12 @@
 
 use std::sync::{Arc, Mutex};
 
-use zeroclaw_api::model_provider::{ChatRequest, ChatResponse, SemanticEmptyTerminalCompletion};
-use zeroclaw_config::schema::{MultimodalConfig, PacingConfig, ResolvedContextLimits};
+use zeroclaw_api::model_provider::{
+    ChatRequest, ChatResponse, SemanticEmptyTerminalCompletion, ToolRoundPolicy,
+};
+use zeroclaw_config::schema::{
+    MultimodalConfig, PacingConfig, ResolvedContextLimits, StreamReasoningMode,
+};
 use zeroclaw_providers::dispatch::{AccountedAttempt, with_exact_dispatch_route};
 use zeroclaw_providers::{ModelProvider, ProviderDispatch, multimodal};
 
@@ -73,10 +77,26 @@ fn extend_rejected_summaries(out: &mut Vec<SettledAttemptSummary>, attempts: &[A
     }
 }
 
+/// How `run_model_query` reaches the provider.
+#[derive(Clone, Copy)]
+pub enum ModelQueryTransport<'a> {
+    /// One non-streaming `chat` call; the provider's total request timeout
+    /// applies.
+    Chat,
+    /// Consume the provider stream without live sinks when the provider
+    /// streams (idle timeout only), falling back to `chat` on a recoverable
+    /// stream failure.
+    BufferedStream {
+        cancellation_token: Option<&'a tokio_util::sync::CancellationToken>,
+        turn_id: &'a str,
+    },
+}
+
 impl ResolvedModelAccess<'_> {
     pub async fn run_model_query(
         &self,
         request: ChatRequest<'_>,
+        transport: ModelQueryTransport<'_>,
         settled_out: &mut Vec<SettledAttemptSummary>,
     ) -> anyhow::Result<ChatResponse> {
         // Fail closed before spending a provider call when the enclosing turn's
@@ -104,19 +124,52 @@ impl ResolvedModelAccess<'_> {
             tools,
             thinking,
         };
-        let dispatcher = ProviderDispatch::from_ref(self.model_provider);
         let scope = zeroclaw_providers::dispatch::AccountedChatScope::new();
-        let result = scope
-            // The route identity records the model that actually serves this
-            // request, while the dispatch call keeps the provider-facing
-            // selector: a routed provider may need `hint:<name>` even though
-            // `model` already records the resolved model behind that hint.
-            .scope(with_exact_dispatch_route(
-                self.provider_name.to_string(),
-                self.model.to_string(),
-                dispatcher.chat(request, self.dispatch_model, self.temperature),
-            ))
-            .await;
+        let result = match transport {
+            ModelQueryTransport::BufferedStream {
+                cancellation_token,
+                turn_id,
+            } if self.model_provider.supports_streaming() => {
+                crate::agent::turn::provider_call::stream_with_chat_recovery(
+                    &scope,
+                    crate::agent::turn::provider_call::StreamCallSpec {
+                        provider: self.model_provider,
+                        provider_name: self.provider_name,
+                        model: self.model,
+                        dispatch_model: self.dispatch_model,
+                        temperature: self.temperature,
+                        cancellation_token,
+                        on_delta: None,
+                        event_tx: None,
+                        strict_tool_parsing: false,
+                        draft_reasoning: StreamReasoningMode::Off,
+                        policy: ToolRoundPolicy::Batch,
+                        guard_tools: None,
+                        image_recovery_messages: None,
+                        iteration: None,
+                        turn_id,
+                    },
+                    request,
+                )
+                .await
+                .result
+            }
+            _ => {
+                let dispatcher = ProviderDispatch::from_ref(self.model_provider);
+                scope
+                    // The route identity records the model that actually serves
+                    // this request, while the dispatch call keeps the
+                    // provider-facing selector: a routed provider may need
+                    // `hint:<name>` even though `model` already records the
+                    // resolved model behind that hint.
+                    .scope(with_exact_dispatch_route(
+                        self.provider_name.to_string(),
+                        self.model.to_string(),
+                        dispatcher.chat(request, self.dispatch_model, self.temperature),
+                    ))
+                    .await
+            }
+        };
         if result.is_ok() {
             scope.mark_logical_success();
         }
@@ -327,7 +380,7 @@ impl<'a> ResolvedAgentExecution<'a> {
 
 #[cfg(test)]
 mod run_model_query_tests {
-    use super::ResolvedModelAccess;
+    use super::{ModelQueryTransport, ResolvedModelAccess};
     use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
     use async_trait::async_trait;
     use std::sync::{
@@ -508,6 +561,7 @@ mod run_model_query_tests {
                     tools: None,
                     thinking: None,
                 },
+                ModelQueryTransport::Chat,
                 &mut Vec::new(),
             )
             .await
@@ -534,6 +588,7 @@ mod run_model_query_tests {
                             tools: None,
                             thinking: None,
                         },
+                        ModelQueryTransport::Chat,
                         &mut Vec::new(),
                     )
                     .await
@@ -582,6 +637,7 @@ mod run_model_query_tests {
                         tools: None,
                         thinking: None,
                     },
+                    ModelQueryTransport::Chat,
                     &mut summaries,
                 )
                 .await
@@ -643,6 +699,7 @@ mod run_model_query_tests {
                         tools: None,
                         thinking: None,
                     },
+                    ModelQueryTransport::Chat,
                     &mut summaries,
                 )
                 .await
@@ -713,6 +770,7 @@ mod run_model_query_tests {
                             tools: None,
                             thinking: None,
                         },
+                        ModelQueryTransport::Chat,
                         &mut summaries,
                     )
                     .await
@@ -779,6 +837,7 @@ mod run_model_query_tests {
                                 tools: None,
                                 thinking: None,
                             },
+                            ModelQueryTransport::Chat,
                             &mut Vec::new(),
                         )
                         .await
@@ -831,6 +890,7 @@ mod run_model_query_tests {
                             tools: None,
                             thinking: None,
                         },
+                        ModelQueryTransport::Chat,
                         &mut Vec::new(),
                     )
                     .await
@@ -843,5 +903,208 @@ mod run_model_query_tests {
         assert_eq!(recorded.input_tokens, 80);
         assert_eq!(recorded.output_tokens, 5);
         assert_eq!(recorded.last_input_tokens, 80);
+    }
+
+    /// Reproduces the max-iteration summary timeout: the provider's total
+    /// request timeout cuts a slow non-streaming reply, while the same
+    /// provider's stream, active throughout, outlives it.
+    #[tokio::test]
+    async fn run_model_query_buffered_stream_outlives_provider_total_timeout() {
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+        use futures_util::StreamExt;
+        use std::time::Duration;
+        use zeroclaw_providers::compatible::{AuthStyle, OpenAiCompatibleModelProvider};
+
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                if body.get("stream").and_then(serde_json::Value::as_bool) == Some(true) {
+                    let parts = futures_util::stream::iter(["a", "b", "c", "d"]).then(
+                        |part| async move {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            Ok::<_, std::convert::Infallible>(format!(
+                                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{part}\"}}}}]}}\n\n"
+                            ))
+                        },
+                    );
+                    let done = futures_util::stream::once(async {
+                        Ok::<_, std::convert::Infallible>("data: [DONE]\n\n".to_string())
+                    });
+                    return (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        axum::body::Body::from_stream(parts.chain(done)),
+                    )
+                        .into_response();
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Json(serde_json::json!({"choices": [{"message": {"content": "late"}}]}))
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let provider = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("custom")
+            .base_url(&format!("http://{addr}"))
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .timeout_secs(1)
+            .build();
+        let access = ResolvedModelAccess {
+            model_provider: &provider,
+            provider_name: "custom",
+            model: "test-model",
+            dispatch_model: "test-model",
+            temperature: None,
+        };
+        let messages = [ChatMessage::user("hi")];
+        let request = ChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking: None,
+        };
+
+        let error = access
+            .run_model_query(request, ModelQueryTransport::Chat, &mut Vec::new())
+            .await
+            .expect_err("the slow non-streaming reply exceeds the total timeout");
+        assert!(
+            format!("{error:#}").contains("timed out"),
+            "unexpected error: {error:#}"
+        );
+
+        let mut summaries = Vec::new();
+        let response = access
+            .run_model_query(
+                request,
+                ModelQueryTransport::BufferedStream {
+                    cancellation_token: None,
+                    turn_id: "t",
+                },
+                &mut summaries,
+            )
+            .await
+            .expect("an active stream is not bound by the total timeout");
+        assert_eq!(response.text.as_deref(), Some("abcd"));
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].accepted);
+        server.abort();
+    }
+
+    struct FailingStreamProvider {
+        chat_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for FailingStreamProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("unused")
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.chat_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ChatResponse {
+                text: Some("fallback".to_string()),
+                tool_calls: Vec::new(),
+                usage: Some(TokenUsage {
+                    input_tokens: Some(100),
+                    output_tokens: Some(20),
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
+                }),
+                reasoning_content: None,
+            })
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn stream_chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+            _options: zeroclaw_providers::traits::StreamOptions,
+        ) -> futures_util::stream::BoxStream<
+            'static,
+            zeroclaw_providers::traits::StreamResult<zeroclaw_api::model_provider::StreamEvent>,
+        > {
+            Box::pin(futures_util::stream::iter(vec![Err(
+                zeroclaw_api::model_provider::StreamError::Http("boom".into()),
+            )]))
+        }
+    }
+
+    impl Attributable for FailingStreamProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+
+        fn alias(&self) -> &str {
+            "failing-stream"
+        }
+    }
+
+    #[tokio::test]
+    async fn run_model_query_buffered_stream_falls_back_to_chat_and_meters_it() {
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let provider = FailingStreamProvider {
+            chat_calls: Arc::clone(&chat_calls),
+        };
+        let messages = [ChatMessage::user("hi")];
+        let ctx = ToolLoopCostTrackingContext::usage_only();
+        let turn_usage = Arc::clone(&ctx.turn_usage);
+        let mut summaries = Vec::new();
+
+        let response = TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ctx), async {
+                ResolvedModelAccess {
+                    model_provider: &provider,
+                    provider_name: "custom",
+                    model: "test-model",
+                    dispatch_model: "test-model",
+                    temperature: None,
+                }
+                .run_model_query(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    ModelQueryTransport::BufferedStream {
+                        cancellation_token: None,
+                        turn_id: "t",
+                    },
+                    &mut summaries,
+                )
+                .await
+            })
+            .await
+            .expect("a failed stream recovers through chat");
+
+        assert_eq!(response.text.as_deref(), Some("fallback"));
+        assert_eq!(chat_calls.load(Ordering::SeqCst), 1);
+        let recorded = *turn_usage.lock();
+        assert_eq!(recorded.input_tokens, 100);
+        assert_eq!(recorded.output_tokens, 20);
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].accepted);
+        assert_eq!(summaries[0].output_tokens, Some(20));
     }
 }

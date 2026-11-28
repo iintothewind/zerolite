@@ -13937,6 +13937,87 @@ This is an example, not an invocation."#;
         assert_eq!(model_provider.chat_calls.load(Ordering::SeqCst), 0);
     }
 
+    // A sink-less turn (subagent, one-shot run) must still consume the stream:
+    // non-streaming `chat` carries the provider's total request timeout and
+    // cuts long generations, while a buffered stream has only an idle timeout.
+    #[tokio::test]
+    async fn run_tool_call_loop_consumes_provider_stream_without_sinks() {
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let model_provider =
+            StreamingScriptedModelProvider::from_text_responses(vec!["streamed final answer"]);
+        let tools_registry =
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+        let mut history = vec![
+            ChatMessage::system("test-system"),
+            ChatMessage::user("say hi"),
+        ];
+        let observer = NoopObserver;
+
+        let result = run_tool_call_loop(ToolLoop {
+            context_anchor_seed: None,
+            context_anchor_sink: None,
+            history_was_trimmed: None,
+            parent_agent_alias: None,
+            served_route_sink: None,
+            sop_reassembly: None,
+            capability_binding: None,
+            exec: ResolvedAgentExecution {
+                model_access: ResolvedModelAccess {
+                    model_provider: &model_provider,
+                    provider_name: "mock-provider",
+                    model: "mock-model",
+                    dispatch_model: "mock-model",
+                    temperature: Some(0.0),
+                },
+                tools_registry: &tools_registry,
+                observer: &observer,
+                silent: true,
+                approval: None,
+                multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                config: None,
+                max_tool_iterations: 4,
+                hooks: None,
+                excluded_tools: &[],
+                dedup_exempt_tools: &[],
+                activated_tools: None,
+                model_switch_callback: None,
+                pacing: &zeroclaw_config::schema::PacingConfig::default(),
+                strict_tool_parsing: false,
+                parallel_tools: false,
+                max_tool_result_chars: 0,
+                context_limits: test_context_limits(0),
+                context_limits_resolver: None,
+                receipt_generator: None,
+                knobs: &LoopKnobs::default(),
+                security: None,
+            },
+            history: &mut history,
+            history_has_trim_breadcrumb: &mut false,
+            injected_memory_preamble: &mut None,
+            channel_name: "telegram",
+            channel_reply_target: None,
+            cancellation_token: None,
+            on_delta: None,
+            shared_budget: None,
+            channel: None,
+            collected_receipts: None,
+            event_tx: None,
+            steering: None,
+            new_messages_out: None,
+            image_cache: None,
+            memory: None,
+            ingress: IngressContext::sub_turn(),
+            agent_alias: None,
+            turn_id: &turn_id,
+        })
+        .await
+        .expect("sink-less streaming turn should complete");
+
+        assert_eq!(result, "streamed final answer");
+        assert_eq!(model_provider.stream_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(model_provider.chat_calls.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test]
     async fn run_tool_call_loop_streaming_path_preserves_tool_loop_semantics() {
         let turn_id = uuid::Uuid::new_v4().to_string();
@@ -20494,30 +20575,33 @@ Let me check the result."#;
         let calls = Arc::new(AtomicUsize::new(0));
         let app = Router::new().route(
             "/chat/completions",
-            post(move |Json(_body): Json<serde_json::Value>| {
+            post(move |Json(body): Json<serde_json::Value>| {
                 let call = calls.fetch_add(1, Ordering::SeqCst);
                 async move {
-                    Json(if call == 0 {
-                        serde_json::json!({
-                            "choices": [{
-                                "message": {
-                                    "content": "single-shot narration sentinel",
-                                    "tool_calls": [{
-                                        "id": "call-1",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "missing_test_tool",
-                                            "arguments": "{}"
-                                        }
-                                    }]
-                                }
-                            }]
-                        })
-                    } else {
-                        serde_json::json!({
-                            "choices": [{"message": {"content": "final answer"}}]
-                        })
-                    })
+                    crate::test_support::chat_completion_response(
+                        &body,
+                        if call == 0 {
+                            serde_json::json!({
+                                "choices": [{
+                                    "message": {
+                                        "content": "single-shot narration sentinel",
+                                        "tool_calls": [{
+                                            "id": "call-1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "missing_test_tool",
+                                                "arguments": "{}"
+                                            }
+                                        }]
+                                    }
+                                }]
+                            })
+                        } else {
+                            serde_json::json!({
+                                "choices": [{"message": {"content": "final answer"}}]
+                            })
+                        },
+                    )
                 }
             }),
         );
@@ -20779,14 +20863,14 @@ Let me check the result."#;
         async fn respond_with_file_download_then_done(
             State(state): State<ProviderState>,
             Json(body): Json<serde_json::Value>,
-        ) -> Json<serde_json::Value> {
+        ) -> axum::response::Response {
             state
                 .requests
                 .lock()
                 .expect("provider request capture lock should be valid")
-                .push(body);
+                .push(body.clone());
             let call = state.calls.fetch_add(1, Ordering::SeqCst);
-            Json(if call == 0 {
+            let completion = if call == 0 {
                 serde_json::json!({
                     "choices": [{
                         "message": {
@@ -20807,7 +20891,8 @@ Let me check the result."#;
                 serde_json::json!({
                     "choices": [{"message": {"content": "done"}}]
                 })
-            })
+            };
+            crate::test_support::chat_completion_response(&body, completion)
         }
 
         let tmp = TempDir::new().expect("temp dir");
@@ -23729,10 +23814,11 @@ Let me check the result."#;
 
         async fn respond_switch_then_done(
             State(calls): State<CallCount>,
-        ) -> Json<serde_json::Value> {
+            Json(body): Json<serde_json::Value>,
+        ) -> axum::response::Response {
             let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if call == 0 {
-                Json(serde_json::json!({
+            let completion = if call == 0 {
+                serde_json::json!({
                     "choices": [{
                         "message": {
                             "content": null,
@@ -23746,12 +23832,13 @@ Let me check the result."#;
                             }]
                         }
                     }]
-                }))
+                })
             } else {
-                Json(serde_json::json!({
+                serde_json::json!({
                     "choices": [{"message": {"content": "done"}}]
-                }))
-            }
+                })
+            };
+            crate::test_support::chat_completion_response(&body, completion)
         }
 
         let calls: CallCount = Arc::new(std::sync::atomic::AtomicUsize::new(0));
