@@ -55,14 +55,50 @@ pub fn is_synthetic_user_message(msg: &ChatMessage) -> bool {
     }
     let trimmed = msg.content.trim_start();
     trimmed.starts_with(zeroclaw_api::tool_carrier::TOOL_RESULTS_PREFIX)
-        || trimmed.starts_with(breadcrumb_text().as_str())
+        || trimmed.starts_with(breadcrumb_text_for(false).as_str())
+        || trimmed.starts_with(breadcrumb_text_for(true).as_str())
         || trimmed.starts_with(crate::sop::engine::STEP_CONTEXT_PREFIX)
 }
 
+tokio::task_local! {
+    /// Set by a surface whose trims leave the dropped rows readable through
+    /// the agent's session tools (gateway WS on an anchored backend). Unset
+    /// means `false`: the plain breadcrumb.
+    static TRIM_ARCHIVE_RECOVERABLE: bool;
+}
+
+/// Run `future` with the trim breadcrumb wording chosen for a surface:
+/// `recoverable` selects the text that points the model at its session tools.
+pub async fn scope_trim_archive_recoverable<F: Future>(recoverable: bool, future: F) -> F::Output {
+    TRIM_ARCHIVE_RECOVERABLE.scope(recoverable, future).await
+}
+
+#[cfg(test)]
+pub(crate) fn sync_scope_trim_archive_recoverable<R>(
+    recoverable: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    TRIM_ARCHIVE_RECOVERABLE.sync_scope(recoverable, f)
+}
+
+fn archive_recoverable() -> bool {
+    TRIM_ARCHIVE_RECOVERABLE.try_with(|v| *v).unwrap_or(false)
+}
+
 /// The breadcrumb's localized text, kept in one place so the writer, the
-/// machinery predicate, and its tests cannot drift apart.
-fn breadcrumb_text() -> String {
-    crate::i18n::get_required_cli_string("history-trim-breadcrumb")
+/// machinery predicate, and its tests cannot drift apart. `recoverable`
+/// selects the wording that names the session tools holding the dropped turns.
+fn breadcrumb_text_for(recoverable: bool) -> String {
+    crate::i18n::get_required_cli_string(if recoverable {
+        "history-trim-breadcrumb-recoverable"
+    } else {
+        "history-trim-breadcrumb"
+    })
+}
+
+/// Whether `content` is exactly one of the trim breadcrumb texts.
+pub fn is_trim_breadcrumb(content: &str) -> bool {
+    content == breadcrumb_text_for(false) || content == breadcrumb_text_for(true)
 }
 
 pub(crate) fn count_turns(history: &[ChatMessage]) -> usize {
@@ -261,8 +297,14 @@ fn run_trim_cascade<T>(
 
 /// Front breadcrumb injected after the system messages so the model SEES that
 /// earlier turns were cut and cannot confabulate dropped work as present.
+/// The wording follows the surface's [`scope_trim_archive_recoverable`].
 pub fn breadcrumb() -> ChatMessage {
-    ChatMessage::user(breadcrumb_text().as_str())
+    breadcrumb_for(archive_recoverable())
+}
+
+/// The breadcrumb in an explicit wording, for callers that know the surface.
+pub fn breadcrumb_for(recoverable: bool) -> ChatMessage {
+    ChatMessage::user(breadcrumb_text_for(recoverable).as_str())
 }
 
 /// Insert the trim breadcrumb after the leading system messages unless the
@@ -739,23 +781,22 @@ pub fn warn_if_conversation_below_preferred_keep(
 }
 
 /// Insert the trim breadcrumb into structured history after leading system
-/// messages, unless one is already sitting there.
+/// messages, unless one (of either wording) is already sitting there.
 pub(crate) fn insert_conversation_breadcrumb_deduped(history: &mut Vec<ConversationMessage>) {
     let system_count = history
         .iter()
         .take_while(|m| is_conversation_system(m))
         .count();
-    let crumb = breadcrumb();
     let already_present = history.get(system_count).is_some_and(|m| {
         matches!(
             m,
-            ConversationMessage::Chat(c) if c.role == crumb.role && c.content == crumb.content
+            ConversationMessage::Chat(c) if c.role == "user" && is_trim_breadcrumb(&c.content)
         )
     });
     if already_present {
         return;
     }
-    history.insert(system_count, ConversationMessage::Chat(crumb));
+    history.insert(system_count, ConversationMessage::Chat(breadcrumb()));
 }
 
 #[cfg(test)]
@@ -2740,5 +2781,42 @@ mod tests {
             "[Tool results]\nresult of A"
         )));
         assert!(!is_synthetic_user_message(&sys("[Tool results]")));
+    }
+
+    #[test]
+    fn recoverable_scope_selects_the_archive_breadcrumb() {
+        let plain = crate::i18n::get_required_cli_string("history-trim-breadcrumb");
+        let recoverable =
+            crate::i18n::get_required_cli_string("history-trim-breadcrumb-recoverable");
+        assert_ne!(plain, recoverable);
+        assert_eq!(
+            sync_scope_trim_archive_recoverable(true, || breadcrumb().content),
+            recoverable
+        );
+        assert_eq!(breadcrumb().content, plain);
+        assert!(is_synthetic_user_message(&user(&plain)));
+        assert!(is_synthetic_user_message(&user(&recoverable)));
+        assert!(is_trim_breadcrumb(&plain));
+        assert!(is_trim_breadcrumb(&recoverable));
+        assert!(!is_trim_breadcrumb("hello"));
+    }
+
+    #[test]
+    fn conversation_dedup_keeps_an_existing_crumb_of_the_other_variant() {
+        let plain = breadcrumb_for(false);
+        let mut history = vec![
+            ConversationMessage::Chat(sys("system")),
+            ConversationMessage::Chat(plain.clone()),
+            ConversationMessage::Chat(user("u")),
+            ConversationMessage::Chat(asst("a")),
+        ];
+        sync_scope_trim_archive_recoverable(true, || {
+            insert_conversation_breadcrumb_deduped(&mut history);
+        });
+        assert_eq!(history.len(), 4);
+        assert!(matches!(
+            &history[1],
+            ConversationMessage::Chat(c) if c.content == plain.content
+        ));
     }
 }

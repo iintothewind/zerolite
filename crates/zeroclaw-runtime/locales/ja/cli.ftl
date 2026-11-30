@@ -1135,6 +1135,7 @@ turn-failed-attachment-omitted = [添付は省略されました: 失敗した�
 turn-model-fallback-notice = ⚡ { $requested_model }（{ $requested_provider }）が利用できなかったため、この応答は { $actual_model }（{ $actual_provider }）によって生成されました。
 turn-max-iterations-reached = *ターン停止: ツールの最大反復回数 ({ $max_iterations }) に達しました。*
 history-trim-breadcrumb = [earlier turns omitted to fit the context window]
+history-trim-breadcrumb-recoverable = [earlier turns omitted to fit the context window; they are archived, not lost: find them with session_search, then read around a hit with sessions_history (around_message_id)]
 history-trim-reason-budget = context token budget exceeded
 history-trim-reason-recovery = コンテキストウィンドウのオーバーフロー復旧
 history-trim-floor-exceeds-budget = system prompt and tool definitions ({$floor} tokens) alone meet or exceed the context budget ({$budget} tokens); raise [runtime_profiles.<name>] max_context_tokens or reduce the tool surface by disabling unused integrations

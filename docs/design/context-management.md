@@ -186,6 +186,20 @@ the messages **plus the tool definitions** the request carries; pricing only the
 messages put the effective trigger a whole catalog above the configured
 percentage.
 
+**Breadcrumb wording.** A trim leaves one synthetic user message after the
+system prompt. The plain text (`history-trim-breadcrumb`) is used everywhere
+except where the trimmed rows stay readable by the agent itself: the gateway WS
+on a backend with `SessionBackend::supports_anchored_history` (SQLite), while
+the agent holds both `session_search` and `sessions_history`. There the
+recoverable text (`history-trim-breadcrumb-recoverable`) tells the model the
+turns are archived and names those tools; the gateway selects it with
+`history_trim::scope_trim_archive_recoverable` around the turn and on restore.
+Channels and RPC Chat delete trimmed rows (`replace_conversation_state`), so
+they keep the plain text. Detection matches either text, so an existing crumb is
+never rewritten into the other wording. The crumb sits right after the system
+prompt and changes only when a trim fires, which already re-prefills everything
+after the system prompt, so the longer wording adds no cache cost (R1).
+
 **Capacity is compared in the same conservative units as the budget.** The
 number weighed against the window is the pre-send number (R5), so a population
 whose margined size exceeds the window fails closed even when the raw estimate

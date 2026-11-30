@@ -1136,6 +1136,7 @@ turn-failed-attachment-omitted = [附件已省略：提供方在失败的回合�
 turn-model-fallback-notice = ⚡ { $requested_model }（{ $requested_provider }）不可用；此回复由 { $actual_model }（{ $actual_provider }）生成。
 turn-max-iterations-reached = *轮次已停止：已达到最大工具迭代次数（{ $max_iterations }）。*
 history-trim-breadcrumb = [earlier turns omitted to fit the context window]
+history-trim-breadcrumb-recoverable = [earlier turns omitted to fit the context window; they are archived, not lost: find them with session_search, then read around a hit with sessions_history (around_message_id)]
 history-trim-reason-budget = context token budget exceeded
 history-trim-reason-recovery = 上下文窗口溢出恢复
 history-trim-floor-exceeds-budget = system prompt and tool definitions ({$floor} tokens) alone meet or exceed the context budget ({$budget} tokens); raise [runtime_profiles.<name>] max_context_tokens or reduce the tool surface by disabling unused integrations

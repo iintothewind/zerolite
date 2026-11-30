@@ -1644,6 +1644,19 @@ fn persist_turn(
     Some(appended)
 }
 
+/// A trim on this connection leaves the dropped turns readable by the
+/// agent itself: the gateway appends rows and moves `context_start_id`
+/// instead of deleting, the backend answers anchored reads, and the agent
+/// holds both session tools.
+fn trim_archive_recoverable(
+    backend: &dyn SessionBackend,
+    agent: &zeroclaw_runtime::agent::Agent,
+) -> bool {
+    backend.supports_anchored_history()
+        && agent.has_tool("session_search")
+        && agent.has_tool("sessions_history")
+}
+
 /// Seed `agent` from the session's restored context the way a fresh
 /// connection does: the breadcrumb (when the store records one) followed by
 /// `context`. `Err` means the history cannot be trusted and the caller must
@@ -1681,8 +1694,11 @@ fn restore_agent_history(
     };
     agent.set_history_has_trim_breadcrumb(crumb);
     if crumb {
+        let recoverable = trim_archive_recoverable(backend, agent);
         let mut seed = Vec::with_capacity(context.len() + 1);
-        seed.push(zeroclaw_runtime::agent::history_trim::breadcrumb());
+        seed.push(zeroclaw_runtime::agent::history_trim::breadcrumb_for(
+            recoverable,
+        ));
         seed.extend_from_slice(context);
         agent.seed_history(&seed);
     } else {
@@ -2442,6 +2458,10 @@ async fn process_chat_message(
         let _ = sender.send(Message::Text(err.to_string().into())).await;
         return false;
     }
+    let archive_recoverable = state
+        .session_backend
+        .as_deref()
+        .is_some_and(|backend| trim_archive_recoverable(backend, agent));
 
     let (turn_alias, turn_provider, turn_model) = agent.attribution_fields();
     let provider_label = turn_provider.clone();
@@ -2508,28 +2528,31 @@ async fn process_chat_message(
             model = %turn_model,
             channel = WS_CHANNEL_KEY,
         );
-        zeroclaw_runtime::agent::loop_::scope_session_key(
-            Some(session_key_owned.clone()),
-            zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
-                turn_usage.clone(),
-                zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
-                    cost_tracking_context.clone(),
-                    // Boxed: one more scope layer around the bare turn future
-                    // overflows the `Send` proof (E0275).
-                    futures_util::FutureExt::boxed(zeroclaw_api::scope_reasoning_effort(
-                        effort,
-                        effort_rejected.clone(),
-                        agent
-                            .turn_streamed_with_steering_state(
-                                &content_owned,
-                                event_tx,
-                                Some(cancel_token.as_ref().clone()),
-                                Some(&mut steering_rx),
-                            )
-                            .instrument(span),
-                    )),
+        zeroclaw_runtime::agent::history_trim::scope_trim_archive_recoverable(
+            archive_recoverable,
+            futures_util::FutureExt::boxed(zeroclaw_runtime::agent::loop_::scope_session_key(
+                Some(session_key_owned.clone()),
+                zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
+                    turn_usage.clone(),
+                    zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                        cost_tracking_context.clone(),
+                        // Boxed: one more scope layer around the bare turn future
+                        // overflows the `Send` proof (E0275).
+                        futures_util::FutureExt::boxed(zeroclaw_api::scope_reasoning_effort(
+                            effort,
+                            effort_rejected.clone(),
+                            agent
+                                .turn_streamed_with_steering_state(
+                                    &content_owned,
+                                    event_tx,
+                                    Some(cancel_token.as_ref().clone()),
+                                    Some(&mut steering_rx),
+                                )
+                                .instrument(span),
+                        )),
+                    ),
                 ),
-            ),
+            )),
         )
         .await
     });

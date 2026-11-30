@@ -2686,6 +2686,12 @@ impl Agent {
         }
     }
 
+    /// Whether the agent currently holds a tool by this name (after any
+    /// principal narrowing/withholding already applied).
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.tools.iter().any(|t| t.name() == name)
+    }
+
     #[cfg(test)]
     pub fn tool_names(&self) -> Vec<&str> {
         self.tools.iter().map(|t| t.name()).collect()
@@ -15870,6 +15876,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn durable_trim_on_a_recoverable_surface_writes_the_archive_breadcrumb() {
+        let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
+        let mut agent = trim_test_agent_with_resolved(keep_one_turn_resolved(), observer);
+        agent.history = vec![
+            ConversationMessage::Chat(ChatMessage::system("system")),
+            ConversationMessage::Chat(ChatMessage::user("old user")),
+            ConversationMessage::Chat(ChatMessage::assistant("old assistant")),
+            ConversationMessage::Chat(ChatMessage::user("new user")),
+            ConversationMessage::Chat(ChatMessage::assistant("new assistant")),
+        ];
+
+        crate::agent::history_trim::sync_scope_trim_archive_recoverable(true, || {
+            trim_durable_history_for_test(&mut agent).expect("the old turn is dropped");
+        });
+
+        let recoverable = crate::agent::history_trim::breadcrumb_for(true).content;
+        assert!(matches!(
+            &agent.history[1],
+            ConversationMessage::Chat(chat) if chat.role == "user" && chat.content == recoverable
+        ));
+        assert_eq!(
+            agent
+                .history
+                .iter()
+                .filter(|message| matches!(
+                    message,
+                    ConversationMessage::Chat(chat)
+                        if crate::agent::history_trim::is_trim_breadcrumb(&chat.content)
+                ))
+                .count(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn a_loop_trim_is_announced_once() {
         const WINDOW: usize = 40_000;
@@ -17534,6 +17575,58 @@ mod tests {
                 .any(|event| matches!(event, ObserverEvent::HistoryTrimmed { .. })),
             "a successful trim must be observable"
         );
+    }
+
+    /// The gateway persists only the turn's delta, so a recoverable crumb the
+    /// pre-send trim puts at the front of the history must never appear in
+    /// that delta, or it would become a stored row.
+    #[tokio::test]
+    async fn a_recoverable_trim_never_reaches_the_turn_delta() {
+        const WINDOW: usize = 40_000;
+        let mut resolved = zeroclaw_config::schema::ResolvedRuntime {
+            model_context_window: WINDOW,
+            ..Default::default()
+        };
+        resolved.context.trim_threshold_percent = 30;
+
+        let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
+        let mut agent = trim_test_agent_with_resolved(resolved, observer);
+        let padding = "x".repeat(4_000);
+        agent.history = vec![ConversationMessage::Chat(ChatMessage::system("system"))];
+        for index in 0..7 {
+            agent
+                .history
+                .push(ConversationMessage::Chat(ChatMessage::user(format!(
+                    "old user {index} {padding}"
+                ))));
+            agent
+                .history
+                .push(ConversationMessage::Chat(ChatMessage::assistant(format!(
+                    "old assistant {index} {padding}"
+                ))));
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::channel::<TurnEvent>(64);
+        let Ok(success) = crate::agent::history_trim::scope_trim_archive_recoverable(
+            true,
+            agent.turn_streamed_with_steering_state("new user", tx, None, None),
+        )
+        .await
+        else {
+            panic!("the turn must succeed after the trim");
+        };
+
+        assert!(agent.history_has_trim_breadcrumb);
+        let recoverable = crate::agent::history_trim::breadcrumb_for(true).content;
+        assert!(matches!(
+            &agent.history[1],
+            ConversationMessage::Chat(chat) if chat.content == recoverable
+        ));
+        assert!(!success.new_messages.iter().any(|message| matches!(
+            message,
+            ConversationMessage::Chat(chat)
+                if crate::agent::history_trim::is_trim_breadcrumb(&chat.content)
+        )));
     }
 
     /// When the loop drops turns, the durable transcript must follow: the

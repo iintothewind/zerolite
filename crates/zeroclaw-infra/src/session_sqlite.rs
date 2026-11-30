@@ -1160,6 +1160,10 @@ struct RowInsert<'a> {
 }
 
 impl SessionBackend for SqliteSessionBackend {
+    fn supports_anchored_history(&self) -> bool {
+        true
+    }
+
     fn load(&self, session_key: &str) -> Vec<ChatMessage> {
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(&format!(

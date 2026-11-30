@@ -509,6 +509,13 @@ pub trait SessionBackend: Send + Sync {
         Vec::new()
     }
 
+    /// Whether `search_messages` and `load_around` answer from stable row ids
+    /// (FTS + anchored reads). Only such a backend can hand a trimmed-away row
+    /// back to the agent's session tools. Default `false`.
+    fn supports_anchored_history(&self) -> bool {
+        false
+    }
+
     fn clear_messages(&self, session_key: &str) -> std::io::Result<usize> {
         let mut count = 0;
         while self.remove_last(session_key)? {

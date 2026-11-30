@@ -1351,6 +1351,7 @@ turn-context-window-exceeded-error = This request exceeds the selected model's c
 # Breadcrumb injected into history where older turns were dropped to fit the
 # context budget; user-visible across channels, WS, RPC, ACP.
 history-trim-breadcrumb = [earlier turns omitted to fit the context window]
+history-trim-breadcrumb-recoverable = [earlier turns omitted to fit the context window; they are archived, not lost: find them with session_search, then read around a hit with sessions_history (around_message_id)]
 # Reason carried on every history_trimmed event (WS, SSE, ACP).
 history-trim-reason-budget = context token budget exceeded
 history-trim-reason-recovery = context window overflow recovery

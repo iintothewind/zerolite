@@ -111,7 +111,7 @@ pub(crate) async fn try_recover_context_overflow(
         let has_leading_breadcrumb = {
             let leading_system = owned.iter().take_while(|m| m.role == "system").count();
             leading_system < owned.len()
-                && owned[leading_system].content == crate::agent::history_trim::breadcrumb().content
+                && crate::agent::history_trim::is_trim_breadcrumb(&owned[leading_system].content)
         };
         // A rejection is evidence the local estimate cannot see (an image's
         // real cost, one-time tool schemas), so the action takes at least one
@@ -145,11 +145,10 @@ pub(crate) async fn try_recover_context_overflow(
             *crumb_present = true;
             // Announce compaction only once the trim has actually succeeded.
             send_progress(on_delta, ProgressEvent::CompactingContext).await;
-            let system_count = recovered_history
-                .iter()
-                .take_while(|m| m.role == "system")
-                .count();
-            recovered_history.insert(system_count, crate::agent::history_trim::breadcrumb());
+            crate::agent::history_trim::insert_breadcrumb_deduped(
+                &mut recovered_history,
+                has_leading_breadcrumb,
+            );
         }
         *history = recovered_history;
         if trimmed && !exceeds_budget {
@@ -543,6 +542,43 @@ mod tests {
             }
             other => panic!("expected HistoryTrimmed, got {other:?}"),
         }
+    }
+
+    /// Recovery on a history an earlier trim already marked must keep the one
+    /// leading breadcrumb the cascade preserved, not add a second.
+    #[tokio::test]
+    async fn recovery_on_an_already_trimmed_history_keeps_one_breadcrumb() {
+        let mut history = overflowing_history();
+        history.insert(1, crate::agent::history_trim::breadcrumb());
+        let mut crumb_present = true;
+        let recovered = try_recover_context_overflow(
+            &mut None,
+            &mut history,
+            &anyhow::Error::msg("maximum context length exceeded"),
+            1,
+            None,
+            None,
+            &NoopObserver,
+            32_000,
+            32_000,
+            5,
+            &ContextCalibration::new(),
+            0,
+            &mut crumb_present,
+        )
+        .await;
+
+        assert!(recovered, "an overflowing history must trim and recover");
+        assert_eq!(
+            history
+                .iter()
+                .filter(|m| crate::agent::history_trim::is_trim_breadcrumb(&m.content))
+                .count(),
+            1
+        );
+        assert!(crate::agent::history_trim::is_trim_breadcrumb(
+            &history[1].content
+        ));
     }
 
     #[tokio::test]
