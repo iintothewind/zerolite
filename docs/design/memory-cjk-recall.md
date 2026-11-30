@@ -92,6 +92,16 @@
   bare `*` is a recent/time-only query, not a keyword query, and is never
   too short. The rule is length, not a stopword list: `好的` and `ok` still
   query.
+- **R7 — Session-scoped recall reaches durable global rows on every path.**
+  Upstream keeps a strict session filter on the BM25-only path and in the
+  LIKE fallback, so with `search_mode = "bm25"` (or no embedder), per-turn
+  injection — which always recalls with the session id — never sees
+  session-NULL `core`/`daily` memories. Production had 10 such rows and zero
+  injections (2026-11-30). The keyword stage of `recall_scoped` now always
+  calls `fts5_search_scoped` with the session, and the hybrid and LIKE
+  post-filters admit `is_durable_global_row`: the rule the vector-live path
+  already used. Conversation, custom categories, and other-session rows stay
+  excluded; `list` stays exact-match.
 
 ### Consequences
 
@@ -130,6 +140,7 @@
 | 4 | Each whitespace word is one phrase | CJK runs become two-character window phrases, capped at 64 | R4 |
 | 5 | LIKE fallback matches `%whole word%`, score 1.0 | Same terms as FTS, score = matched-keyword share of batch best | R4, R5 |
 | 6 | Any non-empty query is searched | A keyword query with no term of two or more characters returns nothing, in the backend, the `memory_recall` tool and injection | R6 |
+| 7 | BM25-only and LIKE-fallback recall keep a strict session filter (vector-live path alone admits durable global rows) | Every path admits session-NULL core/daily rows; keyword FTS is always session-scoped | R7 |
 
 ## Merge notes
 
@@ -142,8 +153,10 @@
   `memories_fts`; changes to the FTS DDL or triggers in `init_schema` or the
   v3 migration (the shape markers in `index_is_current` must still detect
   the upstream form); changes to `fts5_term_query`, `fts5_search_scoped` or
-  the LIKE fallback in `recall_scoped`; `MemoryRecallTool::execute` and the
-  head of `render_memory_context` (the R6 gates).
+  the LIKE fallback in `recall_scoped`; the keyword stage and the session
+  post-filters (hybrid and LIKE) in `recall_scoped` (R7);
+  `MemoryRecallTool::execute` and the head of `render_memory_context` (the
+  R6 gates).
 - **Changing `is_cjk` ranges** (private to `session_fts.rs`) changes both
   indexes' tokenization: rebuild the session index and the memory index
   (`reindex`) after such a change.
@@ -167,7 +180,10 @@
   `like_fallback_scores_follow_matched_keyword_share`,
   `opening_an_upstream_shaped_store_converts_the_index`,
   `a_new_store_is_recognized_as_current`,
-  `reindex_keeps_cjk_substrings_searchable`;
+  `reindex_keeps_cjk_substrings_searchable`,
+  `noop_embedder_session_recall_admits_durable_global_rows_and_normalizes_scores`,
+  `bm25_mode_session_recall_reaches_global_core_rows`,
+  `like_fallback_session_recall_admits_durable_global_rows_only`;
   `memory_recall::tests::recall_refuses_a_query_without_a_two_character_term`;
   `memory_inject::tests::message_without_a_two_character_term_skips_recall`;
   and unchanged `fts5_syncs_on_*`, `reindex_rebuilds_fts`,

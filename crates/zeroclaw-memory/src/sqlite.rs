@@ -713,28 +713,6 @@ impl SqliteMemory {
         Self::fts5_search_scoped(conn, query, limit, None, None)
     }
 
-    /// FTS5 BM25 search constrained to the rows a live vector-stage recall
-    /// may return for a session. Applying this predicate inside FTS keeps
-    /// excluded rows out of BM25 ranking, limiting, and normalization.
-    fn fts5_search_for_session(
-        conn: &Connection,
-        query: &str,
-        limit: usize,
-        session_id: Option<&str>,
-    ) -> anyhow::Result<Vec<(String, f32)>> {
-        Self::fts5_search_scoped(conn, query, limit, session_id, None)
-    }
-
-    fn fts5_search_for_session_and_agents(
-        conn: &Connection,
-        query: &str,
-        limit: usize,
-        session_id: Option<&str>,
-        allowed_agent_ids: &[String],
-    ) -> anyhow::Result<Vec<(String, f32)>> {
-        Self::fts5_search_scoped(conn, query, limit, session_id, Some(allowed_agent_ids))
-    }
-
     fn fts5_search_scoped(
         conn: &Connection,
         query: &str,
@@ -1122,34 +1100,15 @@ impl SqliteMemory {
             } else {
                 Some(allowed.as_slice())
             };
-            // The vector stage is live only when an embedder produced a query
-            // vector; it selects the scoped FTS variant. The BM25-only path
-            // (stock `embedding_provider = "none"` => Noop embedder, and
-            // explicit `search_mode = "bm25"`) keeps its strict session filter.
-            let vector_live = query_embedding.is_some();
-
-            // FTS5 BM25 keyword search (skip for embedding-only mode)
+            // FTS5 BM25 keyword search (skip for embedding-only mode). A session scope
+            // admits that session's rows plus durable global rows (session-NULL
+            // core/daily) inside FTS, so excluded rows never take part in BM25 ranking,
+            // limiting, or normalization, whether or not the vector stage is live.
             let keyword_results = if search_mode == SearchMode::Embedding {
                 Vec::new()
-            } else if let Some(agent_filter) = agent_filter {
-                if vector_live {
-                    Self::fts5_search_for_session_and_agents(
-                        &conn,
-                        &query,
-                        limit * 2,
-                        session_ref,
-                        agent_filter,
-                    )
-                    .unwrap_or_default()
-                } else {
-                    Self::fts5_search_scoped(&conn, &query, limit * 2, None, Some(agent_filter))
-                        .unwrap_or_default()
-                }
-            } else if vector_live {
-                Self::fts5_search_for_session(&conn, &query, limit * 2, session_ref)
-                    .unwrap_or_default()
             } else {
-                Self::fts5_search(&conn, &query, limit * 2).unwrap_or_default()
+                Self::fts5_search_scoped(&conn, &query, limit * 2, session_ref, agent_filter)
+                    .unwrap_or_default()
             };
 
             // Vector similarity search (skip for BM25-only mode)
@@ -1312,18 +1271,15 @@ impl SqliteMemory {
                             agent_alias: alias,
                             agent_id: aid,
                         };
-                        // Session filter for the hybrid stage. With a live
-                        // vector stage, durable global rows are exempt so
-                        // they reach recall from any session, whichever
-                        // stage (vector or keyword) surfaced them; the
-                        // BM25-only path keeps the strict legacy filter.
+                        // Session filter: a scoped recall keeps the session's own rows plus
+                        // durable global rows (session-NULL core/daily), the same rule
+                        // fts5_search_scoped and vector_search apply in SQL.
                         if let Some(filter_sid) = session_ref
                             && entry.session_id.as_deref() != Some(filter_sid)
-                            && !(vector_live
-                                && Self::is_durable_global_row(
-                                    &entry.category,
-                                    entry.session_id.as_deref(),
-                                ))
+                            && !Self::is_durable_global_row(
+                                &entry.category,
+                                entry.session_id.as_deref(),
+                            )
                         {
                             continue;
                         }
@@ -1434,9 +1390,14 @@ impl SqliteMemory {
                     for row in rows {
                         let entry = row?;
                         if let Some(sid) = session_ref
-                            && entry.session_id.as_deref() != Some(sid) {
-                                continue;
-                            }
+                            && entry.session_id.as_deref() != Some(sid)
+                            && !Self::is_durable_global_row(
+                                &entry.category,
+                                entry.session_id.as_deref(),
+                            )
+                        {
+                            continue;
+                        }
                         if needs_prefix_filter
                             && !raw_keywords.iter().any(|keyword| {
                                 Self::like_fallback_matches(&entry.key, keyword)
@@ -4421,20 +4382,54 @@ mod tests {
     }
 
     /// With the stock Noop embedder (vector stage never runs), session-scoped
-    /// recall keeps the strict legacy filter (global core rows stay out) and
-    /// batch-max normalizes keyword scores onto [0, 1] so downstream relevance
-    /// thresholding and the injection rerank stage see one calibrated scale.
+    /// BM25-only recall admits durable global rows (session-NULL core/daily)
+    /// alongside the session's own rows, excludes conversation, custom, and
+    /// other-session rows, and batch-max normalizes keyword scores onto
+    /// [0, 1] so downstream relevance thresholding and the injection rerank
+    /// stage see one calibrated scale.
     #[tokio::test]
-    async fn noop_embedder_session_recall_keeps_strict_filter_and_normalizes_scores() {
+    async fn noop_embedder_session_recall_admits_durable_global_rows_and_normalizes_scores() {
         let (_tmp, mem) = temp_sqlite();
-        mem.store(
-            "vault_fact",
-            "the orbital vault passphrase is quokka-vellum",
-            MemoryCategory::Core,
-            None,
-        )
-        .await
-        .unwrap();
+        for (key, content, category, session) in [
+            (
+                "vault_fact",
+                "the orbital vault passphrase is quokka-vellum",
+                MemoryCategory::Core,
+                None,
+            ),
+            (
+                "daily_note",
+                "orbital vault rotation happens daily",
+                MemoryCategory::Daily,
+                None,
+            ),
+            (
+                "loose_chat",
+                "orbital vault chatter with no session",
+                MemoryCategory::Conversation,
+                None,
+            ),
+            (
+                "custom_global",
+                "orbital vault note in a custom bucket",
+                MemoryCategory::Custom("notes".into()),
+                None,
+            ),
+            (
+                "bound_core",
+                "orbital vault detail bound to its origin session",
+                MemoryCategory::Core,
+                Some("other-session"),
+            ),
+            (
+                "other_chat",
+                "we discussed the orbital vault in another chat",
+                MemoryCategory::Conversation,
+                Some("other-session"),
+            ),
+        ] {
+            mem.store(key, content, category, session).await.unwrap();
+        }
         mem.store(
             "this_chat",
             "current chat about the orbital vault",
@@ -4456,14 +4451,13 @@ mod tests {
             .recall("orbital vault", 10, Some("sess-1"), None, None)
             .await
             .unwrap();
-        assert_eq!(
-            hits.len(),
-            2,
-            "strict session filter must hold on the BM25-only path"
-        );
         let mut keys: Vec<&str> = hits.iter().map(|e| e.key.as_str()).collect();
         keys.sort_unstable();
-        assert_eq!(keys, vec!["this_chat", "this_chat_2"]);
+        assert_eq!(
+            keys,
+            vec!["daily_note", "this_chat", "this_chat_2", "vault_fact"],
+            "session recall must admit exactly the session's rows plus session-NULL core/daily"
+        );
 
         // Multi-entry normalization: BM25-only scores are batch-max normalized
         // onto [0, 1] (dividing each raw negated BM25 by the batch maximum) so
@@ -4472,7 +4466,8 @@ mod tests {
         // request limit*2 = 20, so they share the batch maximum.
         let raw = {
             let conn = mem.conn.lock();
-            SqliteMemory::fts5_search(&conn, "orbital vault", 20).unwrap()
+            SqliteMemory::fts5_search_scoped(&conn, "orbital vault", 20, Some("sess-1"), None)
+                .unwrap()
         };
         assert!(
             hits.len() > 1,
@@ -4501,6 +4496,98 @@ mod tests {
                 hit.key
             );
         }
+    }
+
+    /// Production shape: `search_mode = "bm25"`, a CJK question, and a
+    /// session-scoped recall must still reach a session-NULL core memory.
+    #[tokio::test]
+    async fn bm25_mode_session_recall_reaches_global_core_rows() {
+        let tmp = TempDir::new().unwrap();
+        let mem = SqliteMemory::with_embedder(
+            "test",
+            tmp.path(),
+            Arc::new(super::super::embeddings::NoopEmbedding),
+            0.7,
+            0.3,
+            1000,
+            None,
+            SearchMode::Bm25,
+        )
+        .unwrap();
+        mem.store(
+            "local_hardware",
+            "工作机硬件：BIOS 版本 1.2.3，GPU 驱动 550.54",
+            MemoryCategory::Core,
+            None,
+        )
+        .await
+        .unwrap();
+        mem.store(
+            "stray_chat",
+            "随便聊过 BIOS 版本",
+            MemoryCategory::Conversation,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let hits = mem
+            .recall("工作机的 BIOS 版本是多少", 3, Some("gw_test"), None, None)
+            .await
+            .unwrap();
+        let hardware = hits
+            .iter()
+            .find(|e| e.key == "local_hardware")
+            .expect("session-scoped BM25 recall must reach the global core row");
+        assert!(
+            hits.iter().all(|e| e.key != "stray_chat"),
+            "session-NULL conversation rows stay out of a session-scoped recall"
+        );
+        assert_eq!(hardware.score, Some(1.0));
+    }
+
+    /// With FTS and vector stages both skipped (Embedding mode, Noop
+    /// embedder), the LIKE fallback applies the same session rule.
+    #[tokio::test]
+    async fn like_fallback_session_recall_admits_durable_global_rows_only() {
+        let tmp = TempDir::new().unwrap();
+        let mem = noop_embedding_store(&tmp);
+        for (key, content, category, session) in [
+            (
+                "global_core",
+                "orbital vault passphrase",
+                MemoryCategory::Core,
+                None,
+            ),
+            (
+                "bound_core",
+                "orbital vault bound",
+                MemoryCategory::Core,
+                Some("other"),
+            ),
+            (
+                "other_chat",
+                "orbital vault chat",
+                MemoryCategory::Conversation,
+                Some("other"),
+            ),
+            (
+                "this_chat",
+                "orbital vault here",
+                MemoryCategory::Conversation,
+                Some("sess-1"),
+            ),
+        ] {
+            mem.store(key, content, category, session).await.unwrap();
+        }
+
+        let hits = mem
+            .recall("orbital vault", 10, Some("sess-1"), None, None)
+            .await
+            .unwrap();
+        let mut keys: Vec<&str> = hits.iter().map(|e| e.key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["global_core", "this_chat"]);
     }
 
     /// Threshold-scale seam: when the vector stage is live but returns
@@ -5588,14 +5675,15 @@ mod tests {
             .await
             .unwrap();
 
-        // Recall with session-a filter returns only session-a entry
+        // session-a filter returns session-a rows plus durable global (session-NULL core) rows
         let results = mem
             .recall("fact", 10, Some("sess-a"), None, None)
             .await
             .unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].key, "k1");
-        assert_eq!(results[0].session_id.as_deref(), Some("sess-a"));
+        let mut keys: Vec<&str> = results.iter().map(|e| e.key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["k1", "k3"]);
+        assert!(results.iter().all(|e| e.key != "k2"));
     }
 
     #[tokio::test]
