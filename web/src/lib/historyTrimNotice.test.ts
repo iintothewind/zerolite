@@ -33,3 +33,15 @@ test('falls back to legacy message accounting when dropped_turns is absent', () 
 
   assert.equal(notice, 'Trimmed: dropped 4 messages, kept 2 turns');
 });
+
+test('reports messages for a strip-only trim that dropped no whole turn', () => {
+  const notice = formatHistoryTrimmedNotice({
+    type: 'history_trimmed',
+    dropped_messages: 6,
+    dropped_turns: 0,
+    kept_turns: 2,
+    reason: 'budget',
+  }, translate);
+
+  assert.equal(notice, 'Trimmed: dropped 6 messages, kept 2 turns');
+});

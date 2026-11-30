@@ -27,19 +27,24 @@ upstream's. Nine reasons; a change that cannot answer them has not made its case
   estimate is used raw — every pre-send number is `estimate × 11/10`
   (`context-meter.md` R5). A reported/estimated ratio is never multiplied into a
   bound: that carries the estimator's bias into the dispatch upper bound.
-- **R6 — Retention by dropping, never rewriting.** Whole turns only.
-  Summarization rewrites the record: it breaks the prefix (R1), inserts
+- **R6 — Retention by removing rows, never rewriting.** No row is rewritten or
+  summarized. When the newest `keep_recent_turns` turns still exceed the budget,
+  the tool rounds (assistant tool-call rows and their results) of older retained
+  turns are removed first, oldest turn first, never the newest turn; a stripped
+  turn keeps its user message and final answer. Only then are whole turns
+  dropped. Summarization rewrites the record: it breaks the prefix (R1), inserts
   model-written text as if it were fact, costs a call, and compounds its errors
   invisibly.
 - **R7 — No context compaction, in any form.** No summarization pass, no
   mid-turn compaction, no provider hook, no key that enables one. R6 forbids the
   rewriting; R7 records the mechanism as *absent*, so an upstream change that
   adds one is a new subsystem, not a restored default. Vocabulary: a shrinking
-  history is a **trim**, its action is **dropping whole turns**, and no
-  `compact_*` name exists for retention.
+  history is a **trim**, its action is **removing rows** (older tool rounds,
+  then whole turns), and no `compact_*` name exists for retention.
 - **R8 — One retention semantic: `keep_recent_turns`.** Every trigger runs the
-  same action: keep the newest `keep_recent_turns` whole turns, then drop one
-  more at a time while the retained set still exceeds the budget. No minimal
+  same action: keep the newest `keep_recent_turns` whole turns, then strip one
+  older turn's tool rounds at a time, then drop one more whole turn at a time,
+  while the retained set still exceeds the budget. No minimal
   cut, no per-dispatch nibble, no "shrink to a fraction of the current size"
   recovery: a minimal cut leaves the population just under the line, so the next
   turn crosses it again and rewrites the prefix under R1.
@@ -61,7 +66,7 @@ Divergences, decision by decision (`#N` is the merge-report citation):
 | 7 | Ratio-scaled `trim_to_reported_budget`; the proactive trigger sizes from the estimate alone | `ContextCalibration` anchors on the report; only the tail is estimated, and the anchored size feeds trigger and trim | R5 |
 | 8 | An un-fittable floor is a silent no-op | A floor the **model window** cannot take is a hard failure: an error, and no `HistoryTrimmed` | R4 |
 | 9 | `context_compression.*` rewrites history into a summary | Removed entirely | R6, R7, R1 |
-| 10 | Older turns' tool context is collapsed when a request is built (`keep_tool_context_turns`, #11297), so the sent prefix is rewritten every turn | Not taken (reverted before the v0.9.0 merge): tool context is retained with its turn and dropped only with whole turns; `keep_tool_context_turns` stays the channel-cache switch | R1, R6, R8 |
+| 10 | Older turns' tool context is collapsed when a request is built (`keep_tool_context_turns`, #11297), so the sent prefix is rewritten every turn | Not taken as a per-request collapse: tool rounds are removed only when a trim fires and the kept turns still exceed the budget, oldest turn first, never the newest (owner decision 2026-11-30); `keep_tool_context_turns` stays the channel-cache switch | R1, R6, R8 |
 
 **`[runtime_profiles.<alias>.context]` is the only place context policy is
 configured.** A knob that exists upstream and not here was rejected, not
@@ -169,10 +174,12 @@ One trigger (replayed tokens `> trim_budget`) and one action, at every site:
 | Stage | Behavior | Stop when |
 |---|---|---|
 | 1. Retention | Keep the newest `keep_recent_turns` whole turns, plus the non-droppable system/tools prefix, in **one cut** | at the configured retention |
-| 2. Cascade | Drop **one more** whole turn at a time, re-measuring between drops; warn when the keep is below preferred | retained ≤ `trim_budget`, or `kept_turns == 1` |
-| 3. Floor | The floor (system prefix + newest turn) still exceeds the **model window** | hard failure: error only, no `HistoryTrimmed` |
+| 2. Strip | Remove one older retained turn's native tool rounds (never the newest turn; prompt-mode turns are skipped), re-measuring between steps | retained ≤ trim_budget, or nothing left to strip |
+| 3. Cascade | Drop **one more** whole turn at a time, re-measuring between drops; warn when the keep is below preferred | retained ≤ `trim_budget`, or `kept_turns == 1` |
+| 4. Floor | The floor (system prefix + newest turn) still exceeds the **model window** | hard failure: error only, no `HistoryTrimmed` |
 
-Trimming is whole-turn: a turn is never split, and the newest turn is never
+A turn's user message and answer are never separated (a strip removes only its
+tool rounds), and the newest turn is never stripped or
 dropped. An oversized newest turn that still fits the window is a *soft floor* —
 dispatched, not failed. Trimming is always on (R4), and "replayed context" means
 the messages **plus the tool definitions** the request carries; pricing only the

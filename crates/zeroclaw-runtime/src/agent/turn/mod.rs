@@ -115,38 +115,33 @@ pub struct MemoryPreamble {
     pub index: usize,
 }
 
-fn retention_layout(history: &[ChatMessage], crumb: bool) -> (usize, usize, bool) {
-    (
-        history.len(),
-        history
-            .iter()
-            .take_while(|message| message.role == "system")
-            .count(),
-        crumb,
-    )
+/// Carry the memory preamble's raw-history position through one trim step:
+/// cleared when its row was removed, otherwise shifted down by the removed
+/// rows before it and up by a breadcrumb inserted at or before it.
+fn remap_memory_after_step(
+    injected: &mut Option<MemoryPreamble>,
+    removed: &[usize],
+    crumb_inserted_at: Option<usize>,
+) {
+    let Some(target) = injected else {
+        return;
+    };
+    if removed.binary_search(&target.index).is_ok() {
+        *injected = None;
+        return;
+    }
+    target.index -= removed.partition_point(|&r| r < target.index);
+    if crumb_inserted_at.is_some_and(|at| at <= target.index) {
+        target.index += 1;
+    }
 }
 
-fn remap_memory_after_trim(
-    injected: &mut Option<MemoryPreamble>,
-    before: (usize, usize, bool),
-    history: &[ChatMessage],
-    crumb: bool,
-) {
-    let inserted = usize::from(crumb && !before.2);
-    let dropped = before
-        .0
-        .saturating_add(inserted)
-        .saturating_sub(history.len());
-    let start = before.1 + usize::from(before.2);
-    if let Some(target) = injected {
-        if (start..start.saturating_add(dropped)).contains(&target.index) {
-            *injected = None;
-        } else if target.index >= start {
-            target.index = target
-                .index
-                .saturating_sub(dropped)
-                .saturating_add(inserted);
-        }
+/// Apply one dispatch trim step to the row-origin map: drop the removed
+/// positions and mark an inserted breadcrumb as request-only (`usize::MAX`).
+fn track_trim_origin(origin: &mut Vec<usize>, trim: &PreDispatchTrimResult) {
+    crate::agent::history_trim::remove_positions(origin, &trim.removed_rows);
+    if let Some(at) = trim.crumb_inserted_at {
+        origin.insert(at, usize::MAX);
     }
 }
 
@@ -1114,6 +1109,10 @@ struct PreDispatchTrimResult {
     dropped_messages: usize,
     dropped_turns: usize,
     kept_turns: usize,
+    /// Pre-step positions this step removed, ascending.
+    removed_rows: Vec<usize>,
+    /// Post-removal position where this step inserted the breadcrumb.
+    crumb_inserted_at: Option<usize>,
 }
 
 fn record_dispatch_trim(
@@ -1166,21 +1165,23 @@ fn record_dispatch_trim(
 
 /// One step of the trim action, applied to the durable history.
 ///
-/// The action has one shape everywhere: retain the newest `keep_recent_turns`
-/// whole turns, and drop exactly one more turn whenever the history is already
-/// at or below that count and the measured request still exceeds the budget.
-/// Stage 1 therefore cuts deep on the first pass — a trim that nibbled one
-/// turn per dispatch would rewrite the provider prefix on every turn and
-/// re-prefill it each time — while stage 2 keeps the action honest when the
-/// deep cut was not enough.
+/// The action has one shape everywhere (see
+/// [`crate::agent::history_trim::plan_next_chat_trim_step`]): cut to the
+/// newest `keep_recent_turns` whole turns; once at or below that count, strip
+/// the tool rounds of one older turn (oldest first, never the newest turn);
+/// once nothing is left to strip, drop the oldest whole turn. Stage 1 cuts
+/// deep on the first pass — a trim that nibbled one turn per dispatch would
+/// rewrite the provider prefix on every turn and re-prefill it each time —
+/// while the later stages keep the action honest when the cut was not
+/// enough.
 ///
 /// The caller rebuilds and re-measures the *prepared* request between calls:
 /// a raw-history estimate cannot price hook output, multimodal expansion or
-/// the tool catalog, so only the rebuilt request decides whether another drop
+/// the tool catalog, so only the rebuilt request decides whether another step
 /// is needed.
 ///
 /// Leading system messages, the synthetic breadcrumb and the newest whole turn
-/// are never dropped: a history down to one whole turn reports
+/// are never removed: a history with nothing left to remove reports
 /// [`PreDispatchOutcome::Floor`] instead of claiming a trim happened.
 fn trim_whole_turns_for_dispatch(
     injected_memory_preamble: &mut Option<MemoryPreamble>,
@@ -1190,49 +1191,47 @@ fn trim_whole_turns_for_dispatch(
     budget: usize,
     keep_recent_turns: usize,
 ) -> PreDispatchTrimResult {
-    let before = retention_layout(history, *crumb_present);
-    let retained = crate::agent::history_trim::count_turns(history)
-        .saturating_sub(usize::from(*crumb_present));
     let mut outcome = PreDispatchOutcome::Fit;
     let mut dropped_messages = 0;
+    let mut dropped_turns = 0;
+    let mut removed_rows = Vec::new();
+    let mut crumb_inserted_at = None;
     if budget != 0 && measured_population > budget as u64 {
-        if retained <= 1 {
-            outcome = PreDispatchOutcome::Floor;
-        } else {
-            // Stage 1 (the newest `keep_recent_turns`) and stage 2 (one fewer
-            // than is retained now) are the same rule read at the depth the
-            // history is already at.
-            let target = keep_recent_turns.max(1).min(retained - 1);
-            loop {
-                let now = crate::agent::history_trim::count_turns(history)
-                    .saturating_sub(usize::from(*crumb_present));
-                if now <= target {
-                    break;
+        match crate::agent::history_trim::plan_next_chat_trim_step(
+            history,
+            keep_recent_turns,
+            *crumb_present,
+        ) {
+            None => outcome = PreDispatchOutcome::Floor,
+            Some(step) => {
+                crate::agent::history_trim::apply_trim_step(history, &step);
+                dropped_messages = step.removed.len();
+                dropped_turns = step.dropped_turns;
+                if !*crumb_present {
+                    crumb_inserted_at = Some(
+                        history
+                            .iter()
+                            .take_while(|message| message.role == "system")
+                            .count(),
+                    );
                 }
-                let dropped =
-                    crate::agent::history_trim::drop_oldest_whole_turn(history, *crumb_present);
-                if dropped == 0 {
-                    break;
-                }
-                dropped_messages += dropped;
-            }
-            if dropped_messages == 0 {
-                outcome = PreDispatchOutcome::Floor;
-            } else {
                 *crumb_present =
                     crate::agent::history_trim::insert_breadcrumb_deduped(history, *crumb_present);
                 outcome = PreDispatchOutcome::Trimmed;
+                removed_rows = step.removed;
             }
         }
     }
-    remap_memory_after_trim(injected_memory_preamble, before, history, *crumb_present);
+    remap_memory_after_step(injected_memory_preamble, &removed_rows, crumb_inserted_at);
     let kept_turns = crate::agent::history_trim::count_turns(history)
         .saturating_sub(usize::from(*crumb_present));
     PreDispatchTrimResult {
         outcome,
         dropped_messages,
-        dropped_turns: retained.saturating_sub(kept_turns),
+        dropped_turns,
         kept_turns,
+        removed_rows,
+        crumb_inserted_at,
     }
 }
 
@@ -1322,6 +1321,7 @@ async fn enforce_reported_budget(
         trim_budget,
         effective_context_window,
         taken_had_crumb,
+        0,
     );
     result.tokens_before = tokens_now;
     if result.trimmed && !result.exceeds_budget {
@@ -2458,24 +2458,23 @@ async fn run_tool_call_loop_impl<'a>(
         // mutations to retained messages rather than discarding them.
         let post_hook_snapshot = provider_request_messages.clone();
         let post_hook_had_crumb = crumb_before;
-        let original_body_start = turn_state
-            .history
-            .iter()
-            .take_while(|m| m.is_system())
-            .count()
-            + usize::from(crumb_before);
+        // `origin[i]` is the pre-trim position of the current durable row `i`
+        // (`usize::MAX` for a breadcrumb the trim inserted). A strip removes
+        // non-contiguous rows, so the rebuild below keys on this map rather
+        // than on a contiguous dropped span.
+        let mut origin: Vec<usize> = (0..turn_state.history.len()).collect();
         // The first pass cuts to the configured retention in one go: the trim
-        // action is "keep the newest `keep_recent_turns` whole turns, then one
-        // fewer at a time while the rebuilt request still exceeds the budget".
-        // A nibble passed over the whole population — dropping the single turn
-        // needed to clear the budget — would rewrite the provider prefix on
-        // nearly every turn and re-prefill it each time.
+        // action is "keep the newest `keep_recent_turns` whole turns, then
+        // strip older turns' tool rounds, then drop one turn at a time while
+        // the rebuilt request still exceeds the budget". A nibble passed over
+        // the whole population would rewrite the provider prefix on nearly
+        // every turn and re-prefill it each time.
         //
         // The gate does not itself decide the client-visible Trimmed vs. Floor
-        // outcome: a dropped turn can carry a disproportionate share of the
+        // outcome: a removed row can carry a disproportionate share of the
         // measured population (e.g. a large multimodal attachment), so only the
         // rebuilt post-hook request re-measured below is authoritative. The
-        // stages below keep dropping one turn at a time while that rebuilt
+        // stages below keep taking one step at a time while that rebuilt
         // measurement still exceeds the budget.
         let mut trim_result = trim_whole_turns_for_dispatch(
             injected_memory_preamble,
@@ -2485,6 +2484,7 @@ async fn run_tool_call_loop_impl<'a>(
             trim_budget,
             active_context_limits.keep_recent_turns,
         );
+        track_trim_origin(&mut origin, &trim_result);
         *history_has_trim_breadcrumb = turn_state.crumb_present;
         let trimmed_this_pass = turn_state.history.len() != history_len_before
             || turn_state.crumb_present != crumb_before;
@@ -2515,17 +2515,23 @@ async fn run_tool_call_loop_impl<'a>(
             let mut dropped_turns = trim_result.dropped_turns;
             let mut tokens_after_dispatch = tokens_before_dispatch;
             let mut dispatch_after_source = dispatch_token_source;
-            let max_iterations = crate::agent::history_trim::count_turns(turn_state.history) + 1;
+            // Each turn can be stripped once and then dropped.
+            let max_iterations =
+                2 * crate::agent::history_trim::count_turns(turn_state.history) + 1;
             for _ in 0..max_iterations {
                 // Wire roles cannot identify turns: prompt-mode results are
                 // plain user messages. Remove precisely the durable source
-                // span, preserving prepared media and the hook suffix.
-                let removed_rows =
-                    original_body_start..original_body_start + total_dropped_messages;
+                // rows, preserving prepared media and the hook suffix.
+                let mut alive = vec![false; history_len_before];
+                for &row in &origin {
+                    if row < history_len_before {
+                        alive[row] = true;
+                    }
+                }
                 let mut trimmed_post_hook: Vec<_> = post_hook_snapshot
                     .iter()
                     .zip(&prepared_source_rows)
-                    .filter(|(_, source_row)| !removed_rows.contains(source_row))
+                    .filter(|(_, source_row)| **source_row >= alive.len() || alive[**source_row])
                     .map(|(message, _)| message.clone())
                     .collect();
                 // If the durable trim inserted a fresh breadcrumb, mirror it
@@ -2593,6 +2599,7 @@ async fn run_tool_call_loop_impl<'a>(
                     trim_budget,
                     active_context_limits.keep_recent_turns,
                 );
+                track_trim_origin(&mut origin, &trim_result);
                 *history_has_trim_breadcrumb = turn_state.crumb_present;
                 total_dropped_messages += trim_result.dropped_messages;
                 dropped_turns += trim_result.dropped_turns;
@@ -6380,6 +6387,50 @@ mod trim_budget_tests {
             result.dropped_turns, 13,
             "one cut, not one turn per dispatch"
         );
+    }
+
+    /// At or below the configured retention, the first step strips an older
+    /// turn's tool round instead of dropping the turn, and reports exactly
+    /// which rows went so the post-hook rebuild and the memory preamble can
+    /// follow the non-contiguous removal.
+    #[test]
+    fn dispatch_trim_strips_tool_round_and_reports_rows() {
+        let call = serde_json::json!({
+            "content": null,
+            "tool_calls": [{"id": "c1", "name": "shell", "arguments": "{}"}]
+        })
+        .to_string();
+        let result_row =
+            serde_json::json!({"tool_call_id": "c1", "content": "x".repeat(4000)}).to_string();
+        let mut history = vec![
+            ChatMessage::system("s"),
+            ChatMessage::user("t1"),
+            ChatMessage::assistant(call),
+            ChatMessage::tool(result_row),
+            ChatMessage::assistant("final1"),
+            ChatMessage::user("t2"),
+        ];
+        let mut memory = Some(MemoryPreamble {
+            preamble: "memory".into(),
+            index: 5,
+        });
+        let mut crumb_present = false;
+        let result = trim_whole_turns_for_dispatch(
+            &mut memory,
+            &mut history,
+            &mut crumb_present,
+            10_000,
+            100,
+            5,
+        );
+        assert_eq!(result.outcome, PreDispatchOutcome::Trimmed);
+        assert_eq!(result.dropped_turns, 0);
+        assert_eq!(result.dropped_messages, 2);
+        assert_eq!(result.removed_rows, vec![2, 3]);
+        assert_eq!(result.crumb_inserted_at, Some(1));
+        assert_eq!(memory.as_ref().map(|m| m.index), Some(4));
+        assert_eq!(history[4].content, "t2");
+        assert!(crumb_present);
     }
 
     /// The reported miss: the accepted call billed 105,706 for rows the

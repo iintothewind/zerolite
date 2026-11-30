@@ -1,16 +1,17 @@
-//! Whole-turn history trimming. One rule: when the replayed context exceeds
-//! the trim budget, keep the newest whole turns and drop the rest — never cut
-//! a turn in half. The action has one shape at every trigger: retain
-//! `keep_recent_turns` newest whole turns, then drop one more at a time while
-//! the retained set still exceeds the budget.
+//! History trimming. When the replayed context exceeds the trim budget, one
+//! action runs at every trigger: keep the newest `keep_recent_turns` whole
+//! turns; while still over budget, strip the native tool rounds of older
+//! retained turns one at a time (oldest first, never the newest turn); then
+//! drop the oldest whole turn one at a time down to the newest turn. A turn
+//! is never cut in half, and a turn's tool rows always go together.
 
 use crate::agent::history::estimate_history_tokens;
 use zeroclaw_api::model_provider::ConversationMessage;
 use zeroclaw_providers::ChatMessage;
 
-/// Outcome of a trim pass. `trimmed` is true only when at least one whole turn
-/// was dropped, in which case the caller emits a user-visible event and injects
-/// a breadcrumb so the loss is never silent.
+/// Outcome of a trim pass. `trimmed` is true when any row was removed — a
+/// whole turn or an older turn's tool rounds — in which case the caller emits
+/// a user-visible event and injects a breadcrumb so the loss is never silent.
 #[derive(Debug, Clone)]
 pub struct TrimResult {
     pub history: Vec<ChatMessage>,
@@ -64,116 +65,198 @@ fn breadcrumb_text() -> String {
     crate::i18n::get_required_cli_string("history-trim-breadcrumb")
 }
 
-/// Keep at most `keep_turns` newest whole turns, always keeping leading
-/// system messages and at least the most recent whole turn. `0` is
-/// normalised to `1` so the newest turn is never dropped.
-///
-/// When `crumb_present` is true the population is assumed to carry the
-/// synthetic breadcrumb immediately after the leading system messages. That
-/// breadcrumb is never counted as a turn boundary, never dropped, and never
-/// double-counted in `dropped_messages`. The owner flag decides, not message
-/// text.
-///
-/// This is the count-based primitive the spec calls "prefer keep-N"; the
-/// budget cascade on top of it is [`trim_to_fit`].
-fn keep_recent_whole_turns(
-    history: Vec<ChatMessage>,
-    keep_turns: usize,
-    crumb_present: bool,
-) -> TrimResult {
-    let keep = keep_turns.max(1);
-    let tokens_before = estimate_history_tokens(&history);
-    let leading_system = history.iter().take_while(|m| is_system(m)).count();
-    let crumb_offset = usize::from(crumb_present && history.len() > leading_system);
-    // `total_turns` excludes the synthetic crumb so `kept_turns` stays
-    // breadcrumb-aware. When the flag is set the crumb is at
-    // `leading_system` by contract, so the body starts after it.
-    let body_start = leading_system + crumb_offset;
-    let body = if body_start <= history.len() {
-        &history[body_start..]
-    } else {
-        &[][..]
-    };
-    let boundaries: Vec<usize> = body
-        .iter()
-        .enumerate()
-        .filter(|(_, message)| is_turn_boundary(message))
-        .map(|(i, _)| i)
-        .collect();
-    let total_turns = boundaries.len();
-
-    if total_turns <= keep {
-        return TrimResult {
-            history,
-            dropped_messages: 0,
-            dropped_turns: 0,
-            kept_turns: total_turns,
-            tokens_before,
-            tokens_after: tokens_before,
-            trimmed: false,
-            exceeds_budget: false,
-            below_preferred_keep: false,
-        };
-    }
-
-    let start = boundaries[total_turns - keep];
-    let dropped_messages = start;
-    let dropped_turns = total_turns - keep;
-    let mut kept: Vec<ChatMessage> = history[..body_start].to_vec();
-    kept.extend_from_slice(&body[start..]);
-    let tokens_after = estimate_history_tokens(&kept);
-
-    TrimResult {
-        history: kept,
-        dropped_messages,
-        dropped_turns,
-        kept_turns: keep,
-        tokens_before,
-        tokens_after,
-        trimmed: true,
-        exceeds_budget: false,
-        below_preferred_keep: false,
-    }
-}
-
-fn next_boundary_after(boundaries: &[usize], current: usize) -> usize {
-    boundaries
-        .iter()
-        .copied()
-        .find(|&b| b > current)
-        .unwrap_or(current)
-}
-
 pub(crate) fn count_turns(history: &[ChatMessage]) -> usize {
     history.iter().filter(|m| is_turn_boundary(m)).count()
 }
 
-/// Drop the oldest whole turn (after leading system messages and an optional
-/// breadcrumb), preserving the most recent whole turn and the system prefix.
-/// `crumb_present` is the OWNER's authoritative record that the population
-/// carries the synthetic trim breadcrumb — never inferred from message text,
-/// so a genuine user turn that happens to equal the localized breadcrumb
-/// string keeps its turn-boundary role regardless of locale. Returns how many
-/// messages were dropped — zero when only the newest turn remains, which the
-/// caller treats as the unsatisfiable floor rather than silently claiming the
-/// history fits.
-pub(crate) fn drop_oldest_whole_turn(history: &mut Vec<ChatMessage>, crumb_present: bool) -> usize {
+/// Which stage of the trim action a [`TrimStep`] performs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrimStepKind {
+    /// Keep the newest `keep_recent_turns` whole turns.
+    CutToKeep,
+    /// Remove the native tool rounds of one older retained turn, keeping its
+    /// user message and final assistant answer.
+    StripToolRounds,
+    /// Drop the oldest retained whole turn.
+    DropOldestTurn,
+}
+
+/// One step of the trim action, planned against a history and applied with
+/// [`apply_trim_step`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrimStep {
+    pub kind: TrimStepKind,
+    /// Positions in the pre-step history to remove, ascending, non-empty.
+    pub removed: Vec<usize>,
+    /// Whole turns this step removes (0 for `StripToolRounds`).
+    pub dropped_turns: usize,
+}
+
+/// Plan the next step of the trim action:
+///
+/// 1. more than `keep_turns` turns → cut to the newest `keep_turns`;
+/// 2. else strip the tool rows of the oldest retained turn that has any,
+///    never touching the newest (current) turn;
+/// 3. else drop the oldest whole turn, down to the newest turn.
+///
+/// `None` is the floor: only the newest turn remains and it has nothing left
+/// to strip. Leading system rows and the owner-recorded breadcrumb (sitting
+/// right after them when `crumb_present`) are never removed and never count
+/// as turns. Tool rows of a turn go together, so no step orphans a
+/// `tool_call_id`.
+fn plan_next_trim_step<T>(
+    history: &[T],
+    keep_turns: usize,
+    crumb_present: bool,
+    is_system: impl Fn(&T) -> bool,
+    is_boundary: impl Fn(&T) -> bool,
+    tool_rows_in_turn: impl Fn(&[T], std::ops::Range<usize>) -> Vec<usize>,
+) -> Option<TrimStep> {
     let leading_system = history.iter().take_while(|m| is_system(m)).count();
-    let body_start = leading_system + usize::from(crumb_present);
-    let body = &history[body_start..];
-    let boundaries: Vec<usize> = body
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| is_turn_boundary(m))
-        .map(|(i, _)| body_start + i)
+    let body_start = leading_system + usize::from(crumb_present && history.len() > leading_system);
+    let boundaries: Vec<usize> = (body_start..history.len())
+        .filter(|&i| is_boundary(&history[i]))
         .collect();
-    if boundaries.len() <= 1 {
-        return 0;
+    let turns = boundaries.len();
+    let keep = keep_turns.max(1);
+    if turns > keep {
+        return Some(TrimStep {
+            kind: TrimStepKind::CutToKeep,
+            removed: (body_start..boundaries[turns - keep]).collect(),
+            dropped_turns: turns - keep,
+        });
     }
-    let drop_end = next_boundary_after(&boundaries, boundaries[0]);
-    let dropped = drop_end - body_start;
-    history.drain(body_start..drop_end);
-    dropped
+    for t in 0..turns.saturating_sub(1) {
+        let rows = tool_rows_in_turn(history, boundaries[t]..boundaries[t + 1]);
+        if !rows.is_empty() {
+            return Some(TrimStep {
+                kind: TrimStepKind::StripToolRounds,
+                removed: rows,
+                dropped_turns: 0,
+            });
+        }
+    }
+    (turns > 1).then(|| TrimStep {
+        kind: TrimStepKind::DropOldestTurn,
+        removed: (body_start..boundaries[1]).collect(),
+        dropped_turns: 1,
+    })
+}
+
+/// Remove `step.removed` positions from `history` in one pass.
+pub(crate) fn apply_trim_step<T>(history: &mut Vec<T>, step: &TrimStep) {
+    remove_positions(history, &step.removed);
+}
+
+/// Remove the ascending `positions` from `rows` in one pass.
+pub(crate) fn remove_positions<T>(rows: &mut Vec<T>, positions: &[usize]) {
+    let mut removed = positions.iter().copied().peekable();
+    let mut index = 0usize;
+    rows.retain(|_| {
+        let drop = removed.next_if_eq(&index).is_some();
+        index += 1;
+        !drop
+    });
+}
+
+/// Native tool rows of the turn spanning `span` (boundary row excluded):
+/// every `tool` row and every assistant row immediately followed by one.
+/// A prompt-mode turn (a `[Tool results]` user carrier) yields nothing: its
+/// carrier is a chat row, and stripping it would desync durable chat-row
+/// accounting.
+fn chat_tool_rows_in_turn(history: &[ChatMessage], span: std::ops::Range<usize>) -> Vec<usize> {
+    let rows = &history[span.clone()];
+    if rows.iter().any(|m| {
+        m.role == "user"
+            && m.content
+                .starts_with(zeroclaw_api::tool_carrier::TOOL_RESULTS_PREFIX)
+    }) {
+        return Vec::new();
+    }
+    (span.start + 1..span.end)
+        .filter(|&i| {
+            let role = history[i].role.as_str();
+            role == "tool"
+                || (role == "assistant" && i + 1 < span.end && history[i + 1].role == "tool")
+        })
+        .collect()
+}
+
+/// Durable variant of [`chat_tool_rows_in_turn`]: the `AssistantToolCalls`
+/// and `ToolResults` rows of the turn. Never returns a `Chat` row, so the
+/// durable chat-row count a session store keys its context start on is
+/// unchanged by a strip.
+fn conversation_tool_rows_in_turn(
+    history: &[ConversationMessage],
+    span: std::ops::Range<usize>,
+) -> Vec<usize> {
+    let rows = &history[span.clone()];
+    if rows.iter().any(|m| {
+        matches!(
+            m,
+            ConversationMessage::Chat(chat)
+                if chat.role == "user"
+                    && chat
+                        .content
+                        .starts_with(zeroclaw_api::tool_carrier::TOOL_RESULTS_PREFIX)
+        )
+    }) {
+        return Vec::new();
+    }
+    (span.start + 1..span.end)
+        .filter(|&i| {
+            matches!(
+                history[i],
+                ConversationMessage::AssistantToolCalls { .. }
+                    | ConversationMessage::ToolResults(_)
+            )
+        })
+        .collect()
+}
+
+/// [`plan_next_trim_step`] over provider-facing chat history.
+pub(crate) fn plan_next_chat_trim_step(
+    history: &[ChatMessage],
+    keep_turns: usize,
+    crumb_present: bool,
+) -> Option<TrimStep> {
+    plan_next_trim_step(
+        history,
+        keep_turns,
+        crumb_present,
+        is_system,
+        is_turn_boundary,
+        chat_tool_rows_in_turn,
+    )
+}
+
+/// Drive the trim action: the keep-N cut always applies; every later step
+/// applies only while the history prices over `budget` (`0` = no fit
+/// target) or fewer than `min_steps` steps were taken. Returns
+/// `(dropped_messages, dropped_turns)`.
+fn run_trim_cascade<T>(
+    history: &mut Vec<T>,
+    budget: usize,
+    min_steps: usize,
+    price: impl Fn(&[T]) -> usize,
+    plan: impl Fn(&[T]) -> Option<TrimStep>,
+) -> (usize, usize) {
+    let mut dropped_messages = 0usize;
+    let mut dropped_turns = 0usize;
+    let mut steps_taken = 0usize;
+    while let Some(step) = plan(history) {
+        let apply = step.kind == TrimStepKind::CutToKeep
+            || (budget > 0 && price(history) > budget)
+            || steps_taken < min_steps;
+        if !apply {
+            break;
+        }
+        dropped_messages += step.removed.len();
+        dropped_turns += step.dropped_turns;
+        apply_trim_step(history, &step);
+        steps_taken += 1;
+    }
+    (dropped_messages, dropped_turns)
 }
 
 /// Front breadcrumb injected after the system messages so the model SEES that
@@ -369,129 +452,69 @@ impl ContextCalibration {
     }
 }
 
-/// Pick the largest `kept_turns` in `1..=preferred` that fits `budget` using
-/// one per-message token pass + O(1) probes (no full-history clones).
-fn choose_keep_turns_for_budget<T>(
-    history: &[T],
-    preferred: usize,
-    budget: usize,
-    message_tokens: impl Fn(&T) -> usize,
-    is_system_msg: impl Fn(&T) -> bool,
-    is_boundary: impl Fn(&T, usize) -> bool,
-) -> usize {
-    let total_turns = history
+/// Price a population for the fit check: the larger of the per-message sum
+/// and the whole-slice estimate. A provider view that prices the whole slice
+/// higher than the sum of its messages (framing per call, one-time tool
+/// schemas, attachment accounting) must not keep more than actually fits, and
+/// a few framing tokens of drift the other way must not make a fitting
+/// retention look like an over-budget floor.
+fn settled_price<T>(history: &[T], estimate: impl Fn(&[T]) -> usize) -> usize {
+    let per_message: usize = history
         .iter()
-        .enumerate()
-        .filter(|(index, m)| is_boundary(m, *index))
-        .count()
-        .max(1);
-    let mut chosen_keep = preferred.max(1).min(total_turns);
-    if budget == 0 {
-        return chosen_keep;
-    }
-
-    let leading_system = history.iter().take_while(|m| is_system_msg(m)).count();
-    let msg_tokens: Vec<usize> = history.iter().map(message_tokens).collect();
-    let system_tokens: usize = msg_tokens[..leading_system].iter().copied().sum();
-
-    let body = &history[leading_system..];
-    let boundaries: Vec<usize> = body
-        .iter()
-        .enumerate()
-        .filter(|(i, m)| is_boundary(m, leading_system + i))
-        .map(|(i, _)| i)
-        .collect();
-    if boundaries.is_empty() {
-        return 1;
-    }
-
-    let n = msg_tokens.len();
-    let mut suffix = vec![0usize; n + 1];
-    for i in (0..n).rev() {
-        suffix[i] = suffix[i + 1].saturating_add(msg_tokens[i]);
-    }
-
-    while chosen_keep > 1 {
-        let start = boundaries[boundaries.len() - chosen_keep];
-        let abs_start = leading_system + start;
-        let after = system_tokens.saturating_add(suffix[abs_start]);
-        if after <= budget {
-            break;
-        }
-        chosen_keep -= 1;
-    }
-    chosen_keep
+        .map(|m| estimate(std::slice::from_ref(m)))
+        .sum();
+    per_message.max(estimate(history))
 }
 
-/// Cascade the preferred keep-N down until the retained set fits `budget`.
+/// Run the trim action against `budget`.
 ///
-/// The trim action is "prefer `keep_recent_turns` newest whole turns, then
-/// drop one more at a time while those turns still exceed the budget, down to
-/// the floor of one". This helper owns that cascade: it asks
-/// [`choose_keep_turns_for_budget`] for the largest keep in `1..=preferred`
-/// that fits, then performs a single [`keep_recent_whole_turns`] cut.
+/// The action: keep the newest `preferred_keep` whole turns; then, while the
+/// request still exceeds the budget, strip the tool rounds of older retained
+/// turns one at a time (oldest first, never the newest turn); then drop the
+/// oldest whole turn one at a time down to the newest turn. See
+/// [`plan_next_chat_trim_step`].
 ///
-/// `budget == 0` means "no fit target": the preferred keep-N is applied
-/// as-is.
+/// `budget == 0` means "no fit target": only the keep-N cut applies.
+/// `min_steps` forces at least that many steps even when the history already
+/// fits — context-overflow recovery uses it so the retry is strictly smaller
+/// than the rejected request.
 pub fn trim_to_fit_with_crumb(
     history: Vec<ChatMessage>,
     preferred_keep: usize,
     budget: usize,
     model_window: usize,
     has_leading_breadcrumb: bool,
+    min_steps: usize,
 ) -> TrimResult {
     let tokens_before = estimate_history_tokens(&history);
     let preferred = preferred_keep.max(1);
+    let price = |h: &[ChatMessage]| settled_price(h, estimate_history_tokens);
+    let mut history = history;
+    let (dropped_messages, dropped_turns) =
+        run_trim_cascade(&mut history, budget, min_steps, price, |h| {
+            plan_next_chat_trim_step(h, preferred, has_leading_breadcrumb)
+        });
     let leading_system = history.iter().take_while(|m| is_system(m)).count();
-    let crumb_index = if has_leading_breadcrumb && history.len() > leading_system {
-        Some(leading_system)
-    } else {
-        None
-    };
-    let chosen_keep = choose_keep_turns_for_budget(
-        &history,
-        preferred,
-        budget,
-        |m| estimate_history_tokens(std::slice::from_ref(m)),
-        is_system,
-        |m, index| crumb_index != Some(index) && is_turn_boundary(m),
-    );
-
-    let mut keep = chosen_keep;
-    let mut result = loop {
-        let mut candidate = keep_recent_whole_turns(history.clone(), keep, has_leading_breadcrumb);
-        candidate.tokens_before = tokens_before;
-        // The fit check must use the same estimator the selection used (the
-        // per-message sum), not a re-estimate of the retained set: the two can
-        // differ by a few framing tokens, which would make a fitting retention
-        // look like an over-budget floor.
-        let retained_tokens: usize = candidate
-            .history
-            .iter()
-            .map(|m| estimate_history_tokens(std::slice::from_ref(m)))
-            .sum();
-        candidate.tokens_after = retained_tokens;
-        // Settlement: the per-message selection above is only exact when the
-        // estimate is additive. A provider view that prices the whole slice
-        // higher than the sum of its messages (framing per call, one-time
-        // tool schemas, attachment accounting) would otherwise keep more
-        // turns than actually fit. Re-price the retained set as a whole and
-        // drop one more turn until it fits or only the floor remains.
-        let whole = estimate_history_tokens(&candidate.history);
-        candidate.tokens_after = candidate.tokens_after.max(whole);
-        if budget == 0 || candidate.tokens_after <= budget || keep <= 1 {
-            break candidate;
-        }
-        keep -= 1;
-    };
+    let body_start =
+        leading_system + usize::from(has_leading_breadcrumb && history.len() > leading_system);
+    let kept_turns = count_turns(&history[body_start..]);
+    let tokens_after = price(&history);
     // The hard floor is the model's own capacity: a retention that misses the
     // trim budget but still fits the window is a soft floor — the newest turn
     // is dispatched rather than rejected. Only a population the model cannot
     // take is an unsatisfiable floor.
-    result.exceeds_budget = model_window > 0 && result.tokens_after > model_window;
-    result.below_preferred_keep =
-        result.trimmed && !result.exceeds_budget && result.kept_turns < preferred;
-    result
+    let exceeds_budget = model_window > 0 && tokens_after > model_window;
+    TrimResult {
+        history,
+        dropped_messages,
+        dropped_turns,
+        kept_turns,
+        tokens_before,
+        tokens_after,
+        trimmed: dropped_messages > 0,
+        exceeds_budget,
+        below_preferred_keep: dropped_turns > 0 && !exceeds_budget && kept_turns < preferred,
+    }
 }
 
 /// Cascade to the trim budget, without a leading synthetic breadcrumb.
@@ -501,7 +524,7 @@ pub fn trim_to_fit(
     budget: usize,
     model_window: usize,
 ) -> TrimResult {
-    trim_to_fit_with_crumb(history, preferred_keep, budget, model_window, false)
+    trim_to_fit_with_crumb(history, preferred_keep, budget, model_window, false, 0)
 }
 
 /// Outcome of trimming durable [`ConversationMessage`] history. Mirrors
@@ -576,74 +599,6 @@ pub(crate) fn estimate_conversation_tokens(history: &[ConversationMessage]) -> u
         .sum()
 }
 
-/// Drop oldest whole turns from durable conversation history, retaining the
-/// `keep_turns` most recent whole turns plus every leading system chat
-/// message. Primitive keep-N cut used by [`trim_conversation_to_fit`].
-/// Keep-N whole turns, treating a leading synthetic breadcrumb as a
-/// non-turn: it never consumes a keep-N slot and is never dropped.
-fn trim_conversation_to_recent_turns_by_count(
-    history: Vec<ConversationMessage>,
-    keep_turns: usize,
-    has_leading_breadcrumb: bool,
-) -> ConversationTrimResult {
-    let keep = keep_turns.max(1);
-    let tokens_before = estimate_conversation_tokens(&history);
-
-    let leading_system = history
-        .iter()
-        .take_while(|m| is_conversation_system(m))
-        .count();
-    let system: Vec<ConversationMessage> = history[..leading_system].to_vec();
-    let crumb_offset = usize::from(has_leading_breadcrumb && history.len() > leading_system);
-    let body_start = leading_system + crumb_offset;
-    let body = &history[body_start..];
-    let total_turns = body.iter().filter(|m| is_conversation_boundary(m)).count();
-
-    let boundaries: Vec<usize> = body
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| is_conversation_boundary(m))
-        .map(|(i, _)| i)
-        .collect();
-
-    if boundaries.len() <= keep {
-        return ConversationTrimResult {
-            history,
-            dropped_messages: 0,
-            dropped_turns: 0,
-            kept_turns: total_turns,
-            tokens_before,
-            tokens_after: tokens_before,
-            trimmed: false,
-            exceeds_budget: false,
-            below_preferred_keep: false,
-        };
-    }
-
-    let start = boundaries[boundaries.len() - keep];
-    let dropped_messages = start;
-    let dropped_turns = boundaries.iter().filter(|&&b| b < start).count();
-    let mut kept = system;
-    if crumb_offset > 0 {
-        kept.push(history[leading_system].clone());
-    }
-    kept.extend_from_slice(&body[start..]);
-    let kept_turns = total_turns - dropped_turns;
-    let tokens_after = estimate_conversation_tokens(&kept);
-
-    ConversationTrimResult {
-        history: kept,
-        dropped_messages,
-        dropped_turns,
-        kept_turns,
-        tokens_before,
-        tokens_after,
-        trimmed: true,
-        exceeds_budget: false,
-        below_preferred_keep: false,
-    }
-}
-
 /// Durable conversation cascade — the same action as [`trim_to_fit`].
 pub fn trim_conversation_to_fit(
     history: Vec<ConversationMessage>,
@@ -692,57 +647,42 @@ pub fn trim_conversation_to_fit_with_crumb(
 ) -> ConversationTrimResult {
     let tokens_before = estimate(&history);
     let preferred = preferred_keep.max(1);
+    let price = |h: &[ConversationMessage]| settled_price(h, &estimate);
+    let mut history = history;
+    let (dropped_messages, dropped_turns) = run_trim_cascade(&mut history, budget, 0, price, |h| {
+        plan_next_trim_step(
+            h,
+            preferred,
+            has_leading_breadcrumb,
+            is_conversation_system,
+            is_conversation_boundary,
+            conversation_tool_rows_in_turn,
+        )
+    });
     let leading_system = history
         .iter()
         .take_while(|m| is_conversation_system(m))
         .count();
-    let crumb_index = if has_leading_breadcrumb && history.len() > leading_system {
-        Some(leading_system)
-    } else {
-        None
-    };
-    let chosen_keep = choose_keep_turns_for_budget(
-        &history,
-        preferred,
-        budget,
-        |m| estimate(std::slice::from_ref(m)),
-        is_conversation_system,
-        |m, index| crumb_index != Some(index) && is_conversation_boundary(m),
-    );
-
-    let mut keep = chosen_keep;
-    let mut result = loop {
-        let mut candidate = trim_conversation_to_recent_turns_by_count(
-            history.clone(),
-            keep,
-            has_leading_breadcrumb,
-        );
-        candidate.tokens_before = tokens_before;
-        // The fit check uses the same per-message estimator the selection used,
-        // so a retention that fits the target is not rejected by a few framing
-        // tokens of estimator drift.
-        let retained_tokens: usize = candidate
-            .history
-            .iter()
-            .map(|m| estimate(std::slice::from_ref(m)))
-            .sum();
-        // Settlement: the per-message selection is only exact when the
-        // estimator is additive. A provider view that prices the whole slice
-        // higher than the sum of its messages would otherwise keep more turns
-        // than actually fit, so re-price the retained set as a whole and drop
-        // one more turn until it fits or only the floor remains.
-        let whole = estimate(&candidate.history);
-        candidate.tokens_after = retained_tokens.max(whole);
-        if budget == 0 || candidate.tokens_after <= budget || keep <= 1 {
-            break candidate;
-        }
-        keep -= 1;
-    };
+    let body_start =
+        leading_system + usize::from(has_leading_breadcrumb && history.len() > leading_system);
+    let kept_turns = history[body_start..]
+        .iter()
+        .filter(|m| is_conversation_boundary(m))
+        .count();
+    let tokens_after = price(&history);
     // The hard floor is the model's own capacity; see `trim_to_fit_with_crumb`.
-    result.exceeds_budget = model_window > 0 && result.tokens_after > model_window;
-    result.below_preferred_keep =
-        result.trimmed && !result.exceeds_budget && result.kept_turns < preferred;
-    result
+    let exceeds_budget = model_window > 0 && tokens_after > model_window;
+    ConversationTrimResult {
+        history,
+        dropped_messages,
+        dropped_turns,
+        kept_turns,
+        tokens_before,
+        tokens_after,
+        trimmed: dropped_messages > 0,
+        exceeds_budget,
+        below_preferred_keep: dropped_turns > 0 && !exceeds_budget && kept_turns < preferred,
+    }
 }
 
 fn warn_below_preferred_keep_inner(
@@ -1359,7 +1299,7 @@ mod tests {
     fn under_budget_is_untouched() {
         let h = vec![sys("s"), user("hi"), asst("yo")];
         let n = h.len();
-        let r = trim_to_fit_with_crumb(h, 1_000_000, 5, 0, false);
+        let r = trim_to_fit_with_crumb(h, 1_000_000, 5, 0, false, 0);
         assert!(!r.trimmed);
         assert_eq!(r.history.len(), n);
         assert_eq!(r.dropped_turns, 0);
@@ -1369,7 +1309,7 @@ mod tests {
     fn zero_budget_is_untouched() {
         let h = vec![sys("s"), user("hi"), asst("yo")];
         let n = h.len();
-        let r = trim_to_fit_with_crumb(h, 0, 5, 0, false);
+        let r = trim_to_fit_with_crumb(h, 0, 5, 0, false, 0);
         assert!(!r.trimmed);
         assert_eq!(r.history.len(), n);
     }
@@ -1386,7 +1326,7 @@ mod tests {
             user("turn3 short"),
             asst("a3"),
         ];
-        let r = trim_to_fit_with_crumb(h, 200, 5, 0, false);
+        let r = trim_to_fit_with_crumb(h, 200, 5, 0, false, 0);
         assert!(r.trimmed);
         assert_eq!(r.history[0].role, "system");
         assert!(r.dropped_turns >= 1);
@@ -1407,7 +1347,7 @@ mod tests {
             user("turn3 short"),
             asst("a3"),
         ];
-        let r = trim_to_fit_with_crumb(h, 200, 5, 0, false);
+        let r = trim_to_fit_with_crumb(h, 200, 5, 0, false, 0);
         assert!(r.trimmed);
         // the sick-log fields must reflect a real reduction
         assert!(r.tokens_before > r.tokens_after);
@@ -1421,7 +1361,7 @@ mod tests {
     #[test]
     fn untouched_reports_equal_before_after() {
         let h = vec![sys("s"), user("hi"), asst("yo")];
-        let r = trim_to_fit_with_crumb(h, 1_000_000, 5, 0, false);
+        let r = trim_to_fit_with_crumb(h, 1_000_000, 5, 0, false, 0);
         assert!(!r.trimmed);
         assert_eq!(r.tokens_before, r.tokens_after);
     }
@@ -1439,7 +1379,7 @@ mod tests {
             user("turn2 short"),
             asst("done2"),
         ];
-        let r = trim_to_fit_with_crumb(h, 150, 5, 0, false);
+        let r = trim_to_fit_with_crumb(h, 150, 5, 0, false, 0);
         assert!(r.trimmed);
         // a tool row must never appear without its preceding assistant turn-head
         let mut seen_user = false;
@@ -1492,7 +1432,7 @@ mod tests {
             user(&format!("recent {huge}")),
             asst("a2"),
         ];
-        let r = trim_to_fit_with_crumb(h, 50, 5, 0, false);
+        let r = trim_to_fit_with_crumb(h, 50, 5, 0, false, 0);
         // last turn alone exceeds budget; option a keeps it rather than nuking.
         assert!(r.kept_turns >= 1);
         assert!(r.history.iter().any(|m| m.content.contains("recent")));
@@ -1529,7 +1469,7 @@ mod tests {
             tool_res("call_2"),
             asst("summary2"),
         ];
-        let r = trim_to_fit_with_crumb(h, 200, 5, 0, false);
+        let r = trim_to_fit_with_crumb(h, 200, 5, 0, false, 0);
         assert!(r.trimmed, "oversized history must trim");
         let mut kept = r.history.clone();
         let swept = remove_orphaned_tool_messages(&mut kept);
@@ -1558,7 +1498,7 @@ mod tests {
             asst("done"),
         ];
 
-        let r = trim_to_fit_with_crumb(h, 200, 5, 0, false);
+        let r = trim_to_fit_with_crumb(h, 200, 5, 0, false, 0);
 
         assert!(r.trimmed, "oversized history must drop an old whole turn");
         assert_eq!(r.dropped_turns, 1);
@@ -1594,7 +1534,7 @@ mod tests {
             user("recent"),
             asst("a2"),
         ];
-        let r = trim_to_fit_with_crumb(h, 120, 5, 0, false);
+        let r = trim_to_fit_with_crumb(h, 120, 5, 0, false, 0);
         assert!(r.trimmed);
         let mut trimmed = r.history;
         let system_count = trimmed.iter().take_while(|m| m.role == "system").count();
@@ -1619,7 +1559,7 @@ mod tests {
             asst("new answer"),
         ];
 
-        let result = trim_to_fit_with_crumb(history, 200, 5, 0, true);
+        let result = trim_to_fit_with_crumb(history, 200, 5, 0, true, 0);
 
         assert!(result.trimmed);
         assert_eq!(result.dropped_messages, 2);
@@ -1688,6 +1628,7 @@ mod tests {
             budget_after_first_trim,
             0,
             crumb_present,
+            0,
         );
         assert!(result.trimmed, "fixture must overflow the first budget");
         history = result.history;
@@ -1705,6 +1646,7 @@ mod tests {
             budget_after_second_trim,
             0,
             crumb_present,
+            0,
         );
         history = result.history;
         crumb_present = insert_breadcrumb_deduped(&mut history, crumb_present);
@@ -1861,7 +1803,7 @@ mod tests {
     }
 
     #[test]
-    fn drop_oldest_whole_turn_uses_owner_crumb_record_not_text_inference() {
+    fn trim_planner_uses_owner_crumb_record_not_text_inference() {
         // The history's first non-system turn IS the exact localized
         // breadcrumb text — but the owner record says it is a REAL user turn.
         // Whole-turn selection must treat it as a turn boundary, never skip
@@ -1873,8 +1815,13 @@ mod tests {
             user("newest request"),
             asst("newest answer"),
         ];
-        let dropped = drop_oldest_whole_turn(&mut h, false);
-        assert_eq!(dropped, 2, "the colliding first turn drops as a whole turn");
+        let step = plan_next_chat_trim_step(&h, 1, false).expect("two turns over keep 1");
+        assert_eq!(
+            step.removed,
+            vec![1, 2],
+            "the colliding first turn drops as a whole turn"
+        );
+        apply_trim_step(&mut h, &step);
         assert!(
             matches!(
                 h.get(1),
@@ -1892,11 +1839,13 @@ mod tests {
             user("newest request"),
             asst("newest answer"),
         ];
-        let dropped = drop_oldest_whole_turn(&mut with_marker, true);
+        let step = plan_next_chat_trim_step(&with_marker, 1, true).expect("two real turns");
         assert_eq!(
-            dropped, 2,
+            step.removed,
+            vec![2, 3],
             "drop starts after the owner-recorded synthetic crumb"
         );
+        apply_trim_step(&mut with_marker, &step);
         assert!(matches!(
             with_marker.get(1),
             Some(m) if m.role == "user" && m.content.contains("synthetic")
@@ -1905,6 +1854,184 @@ mod tests {
             with_marker.get(2),
             Some(m) if m.role == "user" && m.content == "newest request"
         ));
+    }
+
+    // ── Tool-round-first trim ─────────────────────────────────────────
+
+    fn native_call(id: &str) -> ChatMessage {
+        asst(
+            &serde_json::json!({
+                "content": null,
+                "tool_calls": [{"id": id, "name": "shell", "arguments": "{}"}]
+            })
+            .to_string(),
+        )
+    }
+
+    fn native_result(id: &str) -> ChatMessage {
+        tool(&serde_json::json!({"tool_call_id": id, "content": "x".repeat(4000)}).to_string())
+    }
+
+    /// `[user tN, tool call, tool result, final answer]`.
+    fn tool_round_turn(n: usize) -> Vec<ChatMessage> {
+        let id = format!("c{n}");
+        vec![
+            user(&format!("t{n}")),
+            native_call(&id),
+            native_result(&id),
+            asst(&format!("final{n}")),
+        ]
+    }
+
+    fn rows(history: &[ChatMessage]) -> Vec<(String, String)> {
+        history
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone()))
+            .collect()
+    }
+
+    fn chat_price(history: &[ChatMessage]) -> usize {
+        settled_price(history, estimate_history_tokens)
+    }
+
+    #[test]
+    fn strips_older_tool_rounds_before_dropping_turns() {
+        let mut h = vec![sys("system")];
+        h.extend(tool_round_turn(1));
+        h.push(user("t2"));
+        let expected = vec![sys("system"), user("t1"), asst("final1"), user("t2")];
+        let budget = chat_price(&expected) + 10;
+        assert!(chat_price(&h) > budget, "fixture must start over budget");
+
+        let r = trim_to_fit_with_crumb(h, 5, budget, 0, false, 0);
+
+        assert!(r.trimmed);
+        assert_eq!(rows(&r.history), rows(&expected));
+        assert_eq!(r.dropped_turns, 0);
+        assert_eq!(r.dropped_messages, 2);
+        assert_eq!(r.kept_turns, 2);
+        assert!(
+            !r.below_preferred_keep,
+            "a strip-only trim drops no turn, so it never warns below preferred"
+        );
+    }
+
+    #[test]
+    fn strips_oldest_turn_first_and_stops_when_fit() {
+        let mut h = vec![sys("system")];
+        h.extend(tool_round_turn(1));
+        h.extend(tool_round_turn(2));
+        h.push(user("t3"));
+        let mut t1_stripped = vec![sys("system"), user("t1"), asst("final1")];
+        t1_stripped.extend(tool_round_turn(2));
+        t1_stripped.push(user("t3"));
+        let budget = chat_price(&t1_stripped) + 10;
+
+        let r = trim_to_fit_with_crumb(h, 5, budget, 0, false, 0);
+
+        assert_eq!(rows(&r.history), rows(&t1_stripped));
+        assert_eq!(r.dropped_messages, 2);
+        assert_eq!(r.dropped_turns, 0);
+    }
+
+    #[test]
+    fn drops_whole_turns_after_tool_rounds_exhausted() {
+        let mut h = vec![sys("system")];
+        h.extend(tool_round_turn(1));
+        h.extend(tool_round_turn(2));
+        h.push(user("t3"));
+        let floor = vec![sys("system"), user("t3")];
+        let budget = chat_price(&floor) + 10;
+
+        let r = trim_to_fit_with_crumb(h, 5, budget, 0, false, 0);
+
+        assert_eq!(rows(&r.history), rows(&floor));
+        assert_eq!(r.dropped_turns, 2);
+        assert_eq!(r.kept_turns, 1);
+    }
+
+    #[test]
+    fn never_strips_newest_turn() {
+        let mut h = vec![sys("system")];
+        h.extend(tool_round_turn(1));
+        let before = rows(&h);
+
+        let r = trim_to_fit_with_crumb(h, 5, 10, 0, false, 0);
+
+        assert!(!r.trimmed);
+        assert_eq!(rows(&r.history), before);
+    }
+
+    #[test]
+    fn prompt_mode_turn_is_not_stripped() {
+        let h = vec![
+            sys("system"),
+            user("t1"),
+            asst("calling"),
+            user(&format!("[Tool results]\n{}", "x".repeat(4000))),
+            asst("final1"),
+            user("t2"),
+        ];
+        let step = plan_next_chat_trim_step(&h, 5, false).expect("two turns");
+        assert_eq!(step.kind, TrimStepKind::DropOldestTurn);
+
+        let floor = vec![sys("system"), user("t2")];
+        let r = trim_to_fit_with_crumb(h, 5, chat_price(&floor) + 10, 0, false, 0);
+        assert_eq!(rows(&r.history), rows(&floor));
+        assert_eq!(r.dropped_turns, 1);
+    }
+
+    #[test]
+    fn conversation_strip_keeps_chat_row_count() {
+        let mut history = vec![conversation_system("system"), conversation_user("t1")];
+        push_tool_exchange(&mut history, 1);
+        history.push(conversation_assistant("final1"));
+        history.push(conversation_user("t2"));
+        let chat_rows_before = zeroclaw_api::model_provider::durable_chat_messages(&history).len();
+        let expected = vec![
+            conversation_system("system"),
+            conversation_user("t1"),
+            conversation_assistant("final1"),
+            conversation_user("t2"),
+        ];
+        let budget = settled_price(&expected, estimate_conversation_tokens);
+
+        let r = trim_conversation_to_fit_with_crumb(
+            history,
+            5,
+            budget,
+            0,
+            estimate_conversation_tokens,
+            false,
+        );
+
+        assert!(r.trimmed);
+        assert_eq!(r.dropped_turns, 0);
+        assert_eq!(r.dropped_messages, 2);
+        assert!(!r.history.iter().any(|m| matches!(
+            m,
+            ConversationMessage::AssistantToolCalls { .. } | ConversationMessage::ToolResults(_)
+        )));
+        assert_eq!(
+            zeroclaw_api::model_provider::durable_chat_messages(&r.history).len(),
+            chat_rows_before
+        );
+    }
+
+    #[test]
+    fn min_steps_forces_one_strip_under_budget() {
+        let mut h = vec![sys("system")];
+        h.extend(tool_round_turn(1));
+        h.push(user("t2"));
+
+        let r = trim_to_fit_with_crumb(h, 5, usize::MAX, 0, false, 1);
+
+        assert_eq!(
+            rows(&r.history),
+            rows(&[sys("system"), user("t1"), asst("final1"), user("t2")])
+        );
+        assert_eq!(r.dropped_messages, 2);
+        assert_eq!(r.dropped_turns, 0);
     }
     // ── §2 post-merge invariants ──────────────────────────────────────
 
@@ -2364,7 +2491,7 @@ mod tests {
             }]),
             conversation_assistant("done"),
         ];
-        let r = trim_conversation_to_recent_turns_by_count(history, 1, false);
+        let r = trim_conversation_to_fit(history, 1, 0, 0);
         assert!(r.trimmed);
         assert_eq!(r.kept_turns, 1);
         assert!(matches!(
@@ -2395,7 +2522,7 @@ mod tests {
             conversation_assistant("a2"),
         ];
         let n = history.len();
-        let r = trim_conversation_to_recent_turns_by_count(history, 5, false);
+        let r = trim_conversation_to_fit(history, 5, 0, 0);
         assert!(!r.trimmed);
         assert_eq!(r.history.len(), n);
     }
@@ -2414,7 +2541,7 @@ mod tests {
             conversation_user("t3 short"),
             conversation_assistant("a3"),
         ];
-        let keep1 = trim_conversation_to_recent_turns_by_count(history.clone(), 1, false);
+        let keep1 = trim_conversation_to_fit(history.clone(), 1, 0, 0);
         let fit = keep1.tokens_after;
         let r = trim_conversation_to_fit(history, 5, fit, 0);
         assert!(r.trimmed);
@@ -2447,7 +2574,7 @@ mod tests {
                 native.saturating_mul(8)
             }
         };
-        let keep1 = trim_conversation_to_recent_turns_by_count(history.clone(), 1, false);
+        let keep1 = trim_conversation_to_fit(history.clone(), 1, 0, 0);
         let budget = inflate(&keep1.history).saturating_add(10);
         let r = trim_conversation_to_fit_with(history, 5, budget, 0, inflate);
         assert!(r.trimmed);

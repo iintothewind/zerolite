@@ -6,7 +6,9 @@ export function formatHistoryTrimmedNotice(msg: WsMessage, translate: Translate)
   const kept = msg.kept_turns ?? 0;
   const droppedTurns = msg.dropped_turns;
 
-  if (droppedTurns === undefined) {
+  // A strip-only trim removes older turns' tool rounds but no whole turn, so
+  // it reports messages like the legacy form instead of "dropped 0 turns".
+  if (droppedTurns === undefined || droppedTurns === 0) {
     return translate('agent.history_trimmed')
       .replace('{dropped}', String(msg.dropped_messages ?? 0))
       .replace('{kept}', String(kept));

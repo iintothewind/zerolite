@@ -114,24 +114,19 @@ pub(crate) async fn try_recover_context_overflow(
                 && owned[leading_system].content == crate::agent::history_trim::breadcrumb().content
         };
         // A rejection is evidence the local estimate cannot see (an image's
-        // real cost, one-time tool schemas), so the action runs at least one
-        // step deeper than the estimate alone would: the cascade starts at one
-        // turn fewer than is retained when the configured retention would keep
-        // them all, and at the configured retention otherwise. The retry is
-        // then strictly smaller than the request the provider just refused, and
-        // the same budget still caps how much survives.
-        let retained_turns = crate::agent::history_trim::count_turns(&owned)
-            .saturating_sub(usize::from(has_leading_breadcrumb));
-        let preferred_keep = keep_recent_turns
-            .max(1)
-            .min(retained_turns.saturating_sub(1))
-            .max(1);
+        // real cost, one-time tool schemas), so the action takes at least one
+        // step even when the estimate says the history already fits: the
+        // keep-N cut, else the oldest older-turn tool-round strip, else one
+        // whole-turn drop. The retry is then strictly smaller than the request
+        // the provider just refused, and the same budget still caps how much
+        // survives.
         let result = crate::agent::history_trim::trim_to_fit_with_crumb(
             owned,
-            preferred_keep,
+            keep_recent_turns,
             trim_budget,
             model_context_window,
             has_leading_breadcrumb,
+            1,
         );
         let trimmed = result.trimmed;
         let exceeds_budget = result.exceeds_budget;

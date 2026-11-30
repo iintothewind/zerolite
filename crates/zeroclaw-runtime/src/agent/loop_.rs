@@ -3267,6 +3267,7 @@ async fn run_inner(
                                     recovery_budget,
                                     context_limits.model_context_window,
                                     crumb_present_before_recovery,
+                                    0,
                                 );
                                 if result.below_preferred_keep {
                                     crate::agent::history_trim::warn_if_below_preferred_keep(
