@@ -14,7 +14,7 @@ ZeroLite is a fork of [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw). The
 
 It is still one Rust binary: LLM providers (Anthropic, OpenAI, Ollama, and ~20 others), 30+ channels (Discord, Telegram, Matrix, email, voice, webhooks, CLI), and tools (shell, browser, HTTP, hardware, custom MCP servers). Everything runs on your machine, with your keys, in your workspace.
 
-What this fork adds on top of upstream ZeroClaw 0.8.6. Inherited runtime behavior is under [What the runtime does](#what-the-runtime-does).
+What this fork adds on top of upstream ZeroClaw. The upstream base of each release is named in its release notes. Inherited runtime behavior is under [What the runtime does](#what-the-runtime-does).
 
 ## What ZeroLite adds
 
@@ -105,7 +105,7 @@ zeroclaw plugin install discord    # install, load-check, and bind a channel
 zeroclaw plugin list --verify      # installed packages and their load verdict
 ```
 
-The registry offers 13 packages built for upstream v0.8.6's plugin contract:
+The registry offers 13 packages built for upstream's plugin contract:
 the Discord, Matrix, Telegram, Bluesky, Gitea, Mattermost, Mochat, Notion,
 Reddit, X (Twitter), WeChat and WeCom channels, plus the `redact-text` tool.
 Plugins stay disabled until you enable them. Operator guide:
