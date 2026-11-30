@@ -44,8 +44,9 @@ jobs:
 
       # amd64 only, deliberately: this is a build host that emits aarch64
       # binaries. `bookworm` is the floating tag the script documents;
-      # `rust-1.99.1` pins the toolchain for anyone who needs the exact image
-      # the release was built against.
+      # `rust-1.99.1-node-24.22.3` pins the toolchains for anyone who needs
+      # the exact image a build used. Keep it in step with the Dockerfile's
+      # base image and NODE_VERSION.
       - uses: docker/build-push-action@v7
         with:
           context: dev/cross
@@ -54,5 +55,6 @@ jobs:
           tags: |
             ${{ env.IMAGE }}:bookworm
             ${{ env.IMAGE }}:rust-1.99.1
+            ${{ env.IMAGE }}:rust-1.99.1-node-24.22.3
           cache-from: type=gha
           cache-to: type=gha,mode=max
