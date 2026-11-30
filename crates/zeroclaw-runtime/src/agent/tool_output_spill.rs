@@ -40,16 +40,23 @@ impl ToolOutputSpill<'_> {
     }
 
     fn try_write(&self, tool_name: &str, output: &str) -> std::io::Result<PathBuf> {
-        let workspace_fallback = self.security.workspace_dir.join("tool-output");
+        // A relative workspace (e.g. a default policy's ".") would resolve
+        // against the process cwd and hand the model a relative path, so it is
+        // never a spill target.
+        let workspace_fallback = self
+            .security
+            .workspace_dir
+            .is_absolute()
+            .then(|| self.security.workspace_dir.join("tool-output"));
         let dir = self
             .agent_alias
             .and_then(zeroclaw_config::policy::tool_output_spill_dir)
             .into_iter()
-            .chain(std::iter::once(workspace_fallback.clone()))
+            .chain(workspace_fallback.clone())
             .find(|dir| self.prepare_dir(dir))
             .ok_or_else(|| std::io::Error::other("no usable tool-output spill directory"))?;
 
-        if dir == workspace_fallback {
+        if workspace_fallback.as_ref() == Some(&dir) {
             let gitignore = dir.join(".gitignore");
             if !gitignore.exists() {
                 std::fs::write(&gitignore, "*\n")?;
@@ -190,6 +197,19 @@ mod tests {
         assert_eq!(path.parent(), Some(ws.path().join("tool-output").as_path()));
         assert!(!path.starts_with(std::env::temp_dir().join("zeroclaw").join("tool-output")));
         let _ = std::fs::remove_dir_all(tool_output_spill_dir(&alias).unwrap());
+    }
+
+    #[test]
+    fn relative_workspace_is_never_a_spill_target() {
+        let security = SecurityPolicy::default();
+        assert!(security.workspace_dir.is_relative());
+        let spill = ToolOutputSpill {
+            agent_alias: None,
+            security: &security,
+        };
+
+        assert_eq!(spill.write("shell", "x"), None);
+        assert!(!Path::new("tool-output").exists());
     }
 
     #[test]
