@@ -13563,7 +13563,7 @@ target = "memory_recall"
             .tool_message()
             .expect("tool message captured");
         assert!(
-            tool_message.contains("characters truncated"),
+            tool_message.contains("bytes omitted"),
             "delegate sub-loop should apply the target runtime profile's max_tool_result_chars, got: {}",
             tool_message
         );

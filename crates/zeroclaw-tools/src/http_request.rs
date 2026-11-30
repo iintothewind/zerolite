@@ -451,10 +451,17 @@ impl HttpRequestTool {
         method: reqwest::Method,
     ) -> anyhow::Result<String> {
         let limit = (self.max_response_size != 0).then_some(self.max_response_size);
+        let total = crate::http_decode::identity_content_length(response.headers())
+            .filter(|n| *n > self.max_response_size as u64);
         let (mut text, overflowed) =
             crate::http_decode::read_decoded_text(response, limit, Some(method)).await?;
         if overflowed {
-            text.push_str("\n\n... [Response truncated due to size limit] ...");
+            text.push_str("\n\n");
+            text.push_str(&zeroclaw_api::tool::tool_cap_note(
+                "response body",
+                self.max_response_size,
+                total,
+            ));
         }
         Ok(text)
     }
@@ -964,7 +971,9 @@ mod tests {
             .unwrap();
 
         assert!(text.starts_with("hello wo"));
-        assert!(text.contains("[Response truncated due to size limit]"));
+        assert!(text.ends_with(
+            "\n\n[response body cut at the 8-byte tool limit; source is larger, total unknown]"
+        ));
         assert!(!text.contains("ignored"));
     }
 
@@ -1712,7 +1721,7 @@ api_token = "Bearer from-secret"
             "the full body must decode exactly"
         );
         assert!(
-            !output.contains("[Response truncated due to size limit]"),
+            !output.contains("response body cut at"),
             "an under-cap response is not truncated"
         );
     }
@@ -1755,10 +1764,7 @@ api_token = "Bearer from-secret"
         assert!(result.success, "error={:?}", result.error);
         assert!(result.error.is_none());
         assert!(
-            !result
-                .output
-                .as_str()
-                .contains("[Response truncated due to size limit]"),
+            !result.output.as_str().contains("response body cut at"),
             "a complete exact-allowance response is not truncated"
         );
     }
@@ -1976,7 +1982,9 @@ api_token = "Bearer from-secret"
             "decoded prefix preserved up to the cap"
         );
         assert!(
-            text.contains("[Response truncated"),
+            text.ends_with(
+                "[response body cut at the 128-byte tool limit; source is larger, total unknown]"
+            ),
             "an over-cap body must be marked truncated: {text}"
         );
     }

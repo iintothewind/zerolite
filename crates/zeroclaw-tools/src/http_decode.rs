@@ -311,6 +311,30 @@ fn parse_content_codings(headers: &reqwest::header::HeaderMap) -> anyhow::Result
     Ok(codings)
 }
 
+/// The advertised `Content-Length` when it is the size of the body the caller
+/// reads: every `Content-Encoding` value is empty or `identity`. With any other
+/// coding the header counts compressed bytes, so this returns `None`. Reads the
+/// raw headers; `reqwest::Response::content_length` reports the length of the
+/// body reqwest itself would yield, which is not this.
+pub(crate) fn identity_content_length(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    for value in headers.get_all(CONTENT_ENCODING) {
+        let text = value.to_str().ok()?;
+        if !text.split(',').all(|token| {
+            let token = token.trim();
+            token.is_empty() || token.eq_ignore_ascii_case("identity")
+        }) {
+            return None;
+        }
+    }
+    headers
+        .get(reqwest::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// Streaming decode bounded by a decoded-output budget and a compressed-input
 /// budget. Driven by `read_decoded_text` over a response body, and directly by
 /// the tests over fixed chunks.
@@ -526,6 +550,26 @@ mod tests {
     #[test]
     fn absent_encoding_is_identity() {
         assert!(parse_content_codings(&headers(&[])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn identity_content_length_ignores_encoded_bodies() {
+        let mut map = headers(&[]);
+        map.insert(
+            reqwest::header::CONTENT_LENGTH,
+            reqwest::header::HeaderValue::from_static("10"),
+        );
+        assert_eq!(identity_content_length(&map), Some(10));
+        map.append(
+            CONTENT_ENCODING,
+            reqwest::header::HeaderValue::from_static("identity"),
+        );
+        assert_eq!(identity_content_length(&map), Some(10));
+        map.append(
+            CONTENT_ENCODING,
+            reqwest::header::HeaderValue::from_static("gzip"),
+        );
+        assert_eq!(identity_content_length(&map), None);
     }
 
     #[test]

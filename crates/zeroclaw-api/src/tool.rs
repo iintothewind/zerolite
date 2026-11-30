@@ -374,6 +374,37 @@ pub fn with_ephemeral_workspace_warning(text: &str) -> String {
     }
 }
 
+/// Note a tool appends when it cut its output at `cap_bytes`. `total_bytes`
+/// is the exact size of what was cut, when the tool knows it.
+pub fn tool_cap_note(subject: &str, cap_bytes: usize, total_bytes: Option<u64>) -> String {
+    match total_bytes {
+        Some(total) => {
+            format!("[{subject} cut at the {cap_bytes}-byte tool limit; {total} bytes total]")
+        }
+        None => format!(
+            "[{subject} cut at the {cap_bytes}-byte tool limit; source is larger, total unknown]"
+        ),
+    }
+}
+
+/// Cut `text` to at most `cap_bytes` on a char boundary and append
+/// `"\n\n" + tool_cap_note(subject, cap_bytes, Some(original_len))`.
+/// Returns whether it cut. Text at or under the cap is left untouched.
+pub fn cap_tool_text(text: &mut String, cap_bytes: usize, subject: &str) -> bool {
+    let original_len = text.len();
+    if original_len <= cap_bytes {
+        return false;
+    }
+    text.truncate(text.floor_char_boundary(cap_bytes));
+    text.push_str("\n\n");
+    text.push_str(&tool_cap_note(
+        subject,
+        cap_bytes,
+        Some(original_len as u64),
+    ));
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolSpec {
     pub name: String,
@@ -1075,5 +1106,21 @@ mod tests {
         let out = with_ephemeral_workspace_warning("body");
         assert!(out.starts_with(EPHEMERAL_WORKSPACE_WARNING));
         assert!(out.ends_with("\n\nbody"));
+    }
+
+    #[test]
+    fn cap_tool_text_cuts_on_a_char_boundary_and_states_the_total() {
+        let mut text = String::from("ab你好");
+        assert!(cap_tool_text(&mut text, 3, "x"));
+        assert_eq!(
+            text,
+            "ab\n\n[x cut at the 3-byte tool limit; 8 bytes total]"
+        );
+
+        let mut short = String::from("abc");
+        assert!(!cap_tool_text(&mut short, 3, "x"));
+        assert_eq!(short, "abc");
+
+        assert!(tool_cap_note("x", 3, None).contains("total unknown"));
     }
 }

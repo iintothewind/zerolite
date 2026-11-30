@@ -219,15 +219,11 @@ impl Tool for ClaudeCodeTool {
                 let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
                 let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
-                // Truncate to max_output_bytes with char-boundary safety
-                if stdout.len() > self.config.max_output_bytes {
-                    let mut b = self.config.max_output_bytes.min(stdout.len());
-                    while b > 0 && !stdout.is_char_boundary(b) {
-                        b -= 1;
-                    }
-                    stdout.truncate(b);
-                    stdout.push_str("\n... [output truncated]");
-                }
+                zeroclaw_api::tool::cap_tool_text(
+                    &mut stdout,
+                    self.config.max_output_bytes,
+                    "stdout",
+                );
 
                 // Try to parse JSON response and extract result + session_id
                 if let Ok(json_resp) = serde_json::from_str::<serde_json::Value>(&stdout) {

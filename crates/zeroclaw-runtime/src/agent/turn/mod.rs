@@ -1753,6 +1753,13 @@ async fn run_tool_call_loop_impl<'a>(
         receipt_generator,
         knobs,
     } = exec;
+    let tool_output_spill =
+        security.map(
+            |security| crate::agent::tool_output_spill::ToolOutputSpill {
+                agent_alias,
+                security,
+            },
+        );
 
     // Config-backed loops resolve the executing alias; configless Agent turns
     // already carry this cap in their transient protocol context. Zero is unlimited.
@@ -3731,6 +3738,7 @@ async fn run_tool_call_loop_impl<'a>(
             &mut loop_detector,
             &loop_ignore_tools,
             max_tool_result_chars,
+            tool_output_spill.as_ref(),
             collected_receipts,
             active_model,
             iteration,

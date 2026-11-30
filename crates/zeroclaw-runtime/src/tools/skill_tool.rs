@@ -233,22 +233,8 @@ impl Tool for SkillShellTool {
                 let mut stdout = super::shell_output::decode_shell_output(&output.stdout);
                 let mut stderr = super::shell_output::decode_shell_output(&output.stderr);
 
-                if stdout.len() > MAX_OUTPUT_BYTES {
-                    let mut b = MAX_OUTPUT_BYTES.min(stdout.len());
-                    while b > 0 && !stdout.is_char_boundary(b) {
-                        b -= 1;
-                    }
-                    stdout.truncate(b);
-                    stdout.push_str("\n... [output truncated at 1MB]");
-                }
-                if stderr.len() > MAX_OUTPUT_BYTES {
-                    let mut b = MAX_OUTPUT_BYTES.min(stderr.len());
-                    while b > 0 && !stderr.is_char_boundary(b) {
-                        b -= 1;
-                    }
-                    stderr.truncate(b);
-                    stderr.push_str("\n... [stderr truncated at 1MB]");
-                }
+                zeroclaw_api::tool::cap_tool_text(&mut stdout, MAX_OUTPUT_BYTES, "stdout");
+                zeroclaw_api::tool::cap_tool_text(&mut stderr, MAX_OUTPUT_BYTES, "stderr");
 
                 Ok(ToolResult {
                     success: output.status.success(),

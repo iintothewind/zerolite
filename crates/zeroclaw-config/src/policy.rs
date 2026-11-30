@@ -4117,6 +4117,31 @@ fn generic_segment_risk(
     }
 }
 
+/// Per-agent directory the runtime writes over-budget tool output into:
+/// `<temp_dir>/zeroclaw/tool-output/<alias>`, with every character outside
+/// `[A-Za-z0-9_-]` replaced by `_`. `None` for an empty alias.
+pub fn tool_output_spill_dir(agent_alias: &str) -> Option<PathBuf> {
+    if agent_alias.is_empty() {
+        return None;
+    }
+    let component: String = agent_alias
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Some(
+        std::env::temp_dir()
+            .join("zeroclaw")
+            .join("tool-output")
+            .join(component),
+    )
+}
+
 impl SecurityPolicy {
     // ── Risk Classification ──────────────────────────────────────────────
     // Risk is assessed per-segment (split on shell operators), and the
@@ -5781,6 +5806,9 @@ impl SecurityPolicy {
         policy
             .allowed_roots_read_only
             .push(config.shared_workspace_dir().join("skills"));
+        if let Some(dir) = tool_output_spill_dir(agent_alias) {
+            policy.allowed_roots_read_only.push(dir);
+        }
 
         if let Some(agent_cfg) = config.agents.get(agent_alias) {
             for (sibling_alias, mode) in &agent_cfg.workspace.access {
@@ -10805,6 +10833,50 @@ mod tests {
             policy.workspace_dir, ws,
             "policy cwd/jail root must be the created workspace dir"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn for_agent_grants_read_on_its_own_tool_output_dir() {
+        use crate::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
+
+        let root =
+            std::env::temp_dir().join(format!("zeroclaw-for-agent-spill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = Config {
+            data_dir: root.join("data"),
+            config_path: root.join("config.toml"),
+            ..Config::default()
+        };
+        cfg.risk_profiles.insert(
+            "default".into(),
+            RiskProfileConfig {
+                forbidden_paths: vec!["/tmp".into()],
+                ..RiskProfileConfig::default()
+            },
+        );
+        cfg.agents.insert(
+            "agent_a".into(),
+            AliasedAgentConfig {
+                risk_profile: "default".into(),
+                ..AliasedAgentConfig::default()
+            },
+        );
+
+        let own = tool_output_spill_dir("agent_a").unwrap();
+        let other = tool_output_spill_dir("agent_b").unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let policy = SecurityPolicy::for_agent(&cfg, "agent_a").unwrap();
+
+        assert!(policy.is_resolved_path_readable(&own));
+        assert!(!policy.is_resolved_path_readable(&other));
+        assert_eq!(
+            tool_output_spill_dir("a/../b").unwrap().file_name(),
+            Some(std::ffi::OsStr::new("a____b"))
+        );
+        assert_eq!(tool_output_spill_dir(""), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 

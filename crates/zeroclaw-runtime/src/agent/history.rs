@@ -83,9 +83,14 @@ impl ToolResultTruncation {
 }
 
 /// Truncate a tool result and report the loss without retaining a second copy.
+///
+/// `spill` is called once, only when the head/tail cut drops a middle span; it
+/// receives the full `output` and returns the display path of the file it
+/// wrote the output to, which the marker then points at.
 pub(crate) fn truncate_tool_result_with_metadata(
     output: &str,
     max_chars: usize,
+    spill: impl FnOnce(&str) -> Option<String>,
 ) -> ToolResultTruncation {
     let original_bytes = output.len();
     if max_chars == 0 || output.len() <= max_chars {
@@ -98,10 +103,10 @@ pub(crate) fn truncate_tool_result_with_metadata(
     }
     let head_len = max_chars * 2 / 3;
     let tail_len = max_chars.saturating_sub(head_len);
-    let head_end = output.floor_char_boundary(head_len);
+    let mut head_end = output.floor_char_boundary(head_len);
     // ceil_char_boundary: find smallest byte index >= i on a char boundary
     let tail_start_raw = output.len().saturating_sub(tail_len);
-    let tail_start = if tail_start_raw >= output.len() {
+    let mut tail_start = if tail_start_raw >= output.len() {
         output.len()
     } else {
         let mut pos = tail_start_raw;
@@ -110,6 +115,19 @@ pub(crate) fn truncate_tool_result_with_metadata(
         }
         pos
     };
+
+    // Snap the head to a line end and the tail to a line start, giving up at
+    // most half of either budget so one huge line still keeps its share.
+    if let Some(nl) = output[..head_end].rfind('\n')
+        && nl + 1 >= head_end / 2
+    {
+        head_end = nl + 1;
+    }
+    if let Some(rel) = output[tail_start..].find('\n')
+        && rel < tail_len / 2
+    {
+        tail_start += rel + 1;
+    }
 
     // Step boundaries away from any `[IMAGE:...]` marker they would bisect.
     // `[IMAGE:` and `]` are pure ASCII, so the adjusted indices land on
@@ -129,11 +147,22 @@ pub(crate) fn truncate_tool_result_with_metadata(
     }
     let elided_bytes = tail_start - head_end;
     let retained_bytes = original_bytes - elided_bytes;
+    let total_lines = output.lines().count();
+    let marker = match spill(output) {
+        Some(path) => {
+            let first_omitted_line = output[..head_end].matches('\n').count() + 1;
+            format!(
+                "[... {elided_bytes} bytes omitted ({original_bytes} bytes, {total_lines} lines total); full output: {path} — read it with file_read offset={first_omitted_line}]"
+            )
+        }
+        None => format!(
+            "[... {elided_bytes} bytes omitted ({original_bytes} bytes, {total_lines} lines total) ...]"
+        ),
+    };
     ToolResultTruncation {
         output: format!(
-            "{}\n\n[... {} characters truncated ...]\n\n{}",
+            "{}\n\n{marker}\n\n{}",
             &output[..head_end],
-            elided_bytes,
             &output[tail_start..]
         ),
         original_bytes,
@@ -143,7 +172,7 @@ pub(crate) fn truncate_tool_result_with_metadata(
 }
 
 pub fn truncate_tool_result(output: &str, max_chars: usize) -> String {
-    truncate_tool_result_with_metadata(output, max_chars).output
+    truncate_tool_result_with_metadata(output, max_chars, |_| None).output
 }
 
 /// Truncate a tool message's content, preserving JSON structure when the
@@ -820,7 +849,7 @@ mod tests {
         let truncated = truncate_tool_result(&output, 80);
 
         assert!(
-            truncated.contains("[... ") && truncated.contains("characters truncated ...]"),
+            truncated.contains("[... ") && truncated.contains("lines total) ...]"),
             "expected truncation marker in output, got: {truncated}"
         );
         // No half-`[IMAGE:` marker should leak into the surviving content.
@@ -865,7 +894,7 @@ mod tests {
     fn truncation_metadata_reports_byte_accurate_loss() {
         let output = format!("{}{}", "é".repeat(40), "z".repeat(80));
 
-        let result = truncate_tool_result_with_metadata(&output, 60);
+        let result = truncate_tool_result_with_metadata(&output, 60, |_| None);
 
         assert!(result.was_truncated());
         assert_eq!(result.original_bytes, output.len());
@@ -876,12 +905,55 @@ mod tests {
 
     #[test]
     fn truncation_metadata_reports_unchanged_results() {
-        let result = truncate_tool_result_with_metadata("small result", 100);
+        let result = truncate_tool_result_with_metadata("small result", 100, |_| None);
 
         assert!(!result.was_truncated());
         assert_eq!(result.original_bytes, 12);
         assert_eq!(result.retained_bytes, 12);
         assert_eq!(result.elided_bytes, 0);
         assert_eq!(result.output, "small result");
+    }
+
+    #[test]
+    fn truncation_reports_exact_sizes_and_the_resume_line() {
+        let output = (1..=200)
+            .map(|i| format!("line {i:03} {}\n", "x".repeat(20)))
+            .collect::<String>();
+
+        let result = truncate_tool_result_with_metadata(&output, 1000, |_| Some("/s/f.txt".into()));
+
+        let marker_start = result.output.find("\n\n[... ").unwrap();
+        let head = &result.output[..marker_start];
+        assert!(
+            head.ends_with('\n'),
+            "head must end on a line end: {head:?}"
+        );
+        let n = head.lines().count() + 1;
+        let expected = format!(
+            "({} bytes, 200 lines total); full output: /s/f.txt — read it with file_read offset={n}]",
+            output.len()
+        );
+        assert!(result.output.contains(&expected), "{}", result.output);
+        let marker_end = result.output.find("]\n\n").unwrap() + "]\n\n".len();
+        let tail = &result.output[marker_end..];
+        assert!(output.ends_with(tail));
+        assert!(
+            tail.starts_with("line "),
+            "tail must start on a line: {tail:?}"
+        );
+        assert_eq!(result.elided_bytes, output.len() - head.len() - tail.len());
+        assert!(
+            result
+                .output
+                .contains(&format!("[... {} bytes omitted", result.elided_bytes))
+        );
+
+        let plain = truncate_tool_result_with_metadata(&output, 1000, |_| None);
+        assert!(
+            plain
+                .output
+                .contains(&format!("({} bytes, 200 lines total) ...]", output.len()))
+        );
+        assert!(!plain.output.contains("full output"));
     }
 }

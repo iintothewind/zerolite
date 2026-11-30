@@ -4820,7 +4820,7 @@ mod tests {
         let output = "a".repeat(200);
         let result = truncate_tool_result(&output, 100);
         assert!(result.contains("[... "));
-        assert!(result.contains("characters truncated ...]\n\n"));
+        assert!(result.contains("lines total) ...]\n\n"));
         // Head should be ~2/3 of 100 = 66, tail ~1/3 = 34
         assert!(result.starts_with("aaa"));
         assert!(result.ends_with("aaa"));
@@ -4837,8 +4837,8 @@ mod tests {
         // Head = 2/3 of 300 = 200 chars, tail = 100 chars
         // Find the marker
         let marker_start = result.find("[... ").unwrap();
-        let marker_end = result.find("characters truncated ...]\n\n").unwrap()
-            + "characters truncated ...]\n\n".len();
+        let marker_end =
+            result.find("lines total) ...]\n\n").unwrap() + "lines total) ...]\n\n".len();
         let head = &result[..marker_start - 2]; // subtract \n\n
         let tail = &result[marker_end..];
         assert!(

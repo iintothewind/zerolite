@@ -22,6 +22,7 @@ pub mod system_prompt;
 pub mod thinking;
 pub(crate) mod tool_call_format;
 pub mod tool_execution;
+pub(crate) mod tool_output_spill;
 pub mod tool_receipts;
 pub(crate) mod turn;
 

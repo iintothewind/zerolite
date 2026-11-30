@@ -330,14 +330,8 @@ impl Tool for ContentSearchTool {
             }
         };
 
-        // Truncate output if too large
-        let final_output = if formatted.len() > MAX_OUTPUT_BYTES {
-            let mut truncated = truncate_utf8(&formatted, MAX_OUTPUT_BYTES).to_string();
-            truncated.push_str("\n\n[Output truncated: exceeded 1 MB limit]");
-            truncated
-        } else {
-            formatted
-        };
+        let mut final_output = formatted;
+        zeroclaw_api::tool::cap_tool_text(&mut final_output, MAX_OUTPUT_BYTES, "search output");
 
         Ok(ToolResult {
             success: true,
@@ -1086,17 +1080,6 @@ fn parse_count_line(line: &str) -> Option<(&str, usize)> {
     Some((path, count))
 }
 
-fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    &input[..end]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1563,14 +1546,6 @@ mod tests {
     fn parse_count_line_supports_colons_in_path() {
         let parsed = parse_count_line("dir:with:colon/file.rs:12");
         assert_eq!(parsed, Some(("dir:with:colon/file.rs", 12)));
-    }
-
-    #[test]
-    fn truncate_utf8_keeps_char_boundary() {
-        let text = "abc你好";
-        // Byte index 4 splits the first Chinese character.
-        let truncated = truncate_utf8(text, 4);
-        assert_eq!(truncated, "abc");
     }
 
     #[test]

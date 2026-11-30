@@ -5,12 +5,11 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
-use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
+use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, cap_tool_text, tool_cap_note};
 use zeroclaw_infra::net_guard::{Nat64Prefix, PrivateNetworkAccess, ResolvedDestination};
 
 /// Maximum response body size (1 MB).
 const MAX_RESPONSE_BYTES: usize = 1_048_576;
-const RESPONSE_TRUNCATION_MARKER: &str = "\n... [response truncated at 1MB]";
 /// Total invocation timeout, including DNS and response-body reading (seconds).
 const HTTP_TIMEOUT_SECS: u64 = 30;
 
@@ -246,17 +245,13 @@ impl SkillHttpTool {
 }
 
 fn finalize_response_text(mut text: String, overflowed: bool) -> String {
-    if !overflowed && text.len() <= MAX_RESPONSE_BYTES {
-        return text;
+    if overflowed {
+        text.truncate(text.floor_char_boundary(MAX_RESPONSE_BYTES));
+        text.push_str("\n\n");
+        text.push_str(&tool_cap_note("response body", MAX_RESPONSE_BYTES, None));
+    } else {
+        cap_tool_text(&mut text, MAX_RESPONSE_BYTES, "response body");
     }
-
-    let text_limit = MAX_RESPONSE_BYTES.saturating_sub(RESPONSE_TRUNCATION_MARKER.len());
-    let mut boundary = text_limit.min(text.len());
-    while boundary > 0 && !text.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    text.truncate(boundary);
-    text.push_str(RESPONSE_TRUNCATION_MARKER);
     text
 }
 
@@ -401,8 +396,13 @@ mod tests {
         let text = String::from_utf8_lossy(&raw).into_owned();
         let finalized = finalize_response_text(text, false);
 
-        assert!(finalized.len() <= MAX_RESPONSE_BYTES);
-        assert!(finalized.ends_with(RESPONSE_TRUNCATION_MARKER));
+        let note = tool_cap_note(
+            "response body",
+            MAX_RESPONSE_BYTES,
+            Some(3 * MAX_RESPONSE_BYTES as u64),
+        );
+        assert!(finalized.len() <= MAX_RESPONSE_BYTES + "\n\n".len() + note.len());
+        assert!(finalized.ends_with(&format!("\n\n{note}")));
         assert!(std::str::from_utf8(finalized.as_bytes()).is_ok());
     }
 

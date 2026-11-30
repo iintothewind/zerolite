@@ -439,23 +439,8 @@ impl Tool for GoogleWorkspaceTool {
                 let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
                 let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
-                if stdout.len() > MAX_OUTPUT_BYTES {
-                    // Find a valid char boundary at or before MAX_OUTPUT_BYTES
-                    let mut boundary = MAX_OUTPUT_BYTES;
-                    while boundary > 0 && !stdout.is_char_boundary(boundary) {
-                        boundary -= 1;
-                    }
-                    stdout.truncate(boundary);
-                    stdout.push_str("\n... [output truncated at 1MB]");
-                }
-                if stderr.len() > MAX_OUTPUT_BYTES {
-                    let mut boundary = MAX_OUTPUT_BYTES;
-                    while boundary > 0 && !stderr.is_char_boundary(boundary) {
-                        boundary -= 1;
-                    }
-                    stderr.truncate(boundary);
-                    stderr.push_str("\n... [stderr truncated at 1MB]");
-                }
+                zeroclaw_api::tool::cap_tool_text(&mut stdout, MAX_OUTPUT_BYTES, "stdout");
+                zeroclaw_api::tool::cap_tool_text(&mut stderr, MAX_OUTPUT_BYTES, "stderr");
 
                 Ok(ToolResult {
                     success: output.status.success(),

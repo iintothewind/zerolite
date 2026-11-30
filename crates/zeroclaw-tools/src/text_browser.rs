@@ -110,16 +110,9 @@ impl TextBrowserTool {
     }
 
     fn truncate_response(&self, text: &str) -> String {
-        if text.len() > self.max_response_size {
-            let mut truncated = text
-                .chars()
-                .take(self.max_response_size)
-                .collect::<String>();
-            truncated.push_str("\n\n... [Response truncated due to size limit] ...");
-            truncated
-        } else {
-            text.to_string()
-        }
+        let mut text = text.to_string();
+        zeroclaw_api::tool::cap_tool_text(&mut text, self.max_response_size, "page text");
+        text
     }
 
     /// Detect which text browser is available on the system.
@@ -733,7 +726,10 @@ mod tests {
         tool.max_response_size = 10;
         let text = "hello world this is long";
         let truncated = tool.truncate_response(text);
-        assert!(truncated.contains("[Response truncated"));
+        assert_eq!(
+            truncated,
+            "hello worl\n\n[page text cut at the 10-byte tool limit; 24 bytes total]"
+        );
     }
 
     #[test]

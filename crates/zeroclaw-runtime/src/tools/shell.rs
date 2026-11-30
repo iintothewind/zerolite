@@ -9,7 +9,9 @@ use std::ffi::OsStr;
 use std::sync::Arc;
 use std::time::Duration;
 use zeroclaw_api::platform::is_android;
-use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, with_ephemeral_workspace_warning};
+use zeroclaw_api::tool::{
+    Tool, ToolOutput, ToolResult, tool_cap_note, with_ephemeral_workspace_warning,
+};
 
 /// Maximum output size in bytes (1MB).
 const MAX_OUTPUT_BYTES: usize = 1_048_576;
@@ -393,10 +395,28 @@ impl Tool for ShellTool {
                     let mut stderr = decode_capture(&stderr_capture);
 
                     if stdout_capture.truncated || stdout.len() > MAX_OUTPUT_BYTES {
-                        append_truncation_marker(&mut stdout, "\n... [output truncated at 1MB]");
+                        append_truncation_marker(
+                            &mut stdout,
+                            &tool_cap_note(
+                                "stdout",
+                                MAX_OUTPUT_BYTES,
+                                stdout_capture
+                                    .complete
+                                    .then_some(stdout_capture.total_bytes),
+                            ),
+                        );
                     }
                     if stderr_capture.truncated || stderr.len() > MAX_OUTPUT_BYTES {
-                        append_truncation_marker(&mut stderr, "\n... [stderr truncated at 1MB]");
+                        append_truncation_marker(
+                            &mut stderr,
+                            &tool_cap_note(
+                                "stderr",
+                                MAX_OUTPUT_BYTES,
+                                stderr_capture
+                                    .complete
+                                    .then_some(stderr_capture.total_bytes),
+                            ),
+                        );
                     }
 
                     ToolResult {
@@ -453,6 +473,8 @@ struct DrainHandle {
 #[derive(Clone, Default)]
 struct DrainOutput {
     bytes: Vec<u8>,
+    /// Every byte read from the stream, including those past the cap.
+    total_bytes: u64,
     truncated: bool,
     complete: bool,
 }
@@ -525,6 +547,7 @@ async fn drain_capped_into<R>(
                 let Ok(mut capture) = output.lock() else {
                     break;
                 };
+                capture.total_bytes += n as u64;
                 let remaining = cap.saturating_sub(capture.bytes.len());
                 if remaining > 0 {
                     let take = n.min(remaining);
@@ -539,13 +562,11 @@ async fn drain_capped_into<R>(
     }
 }
 
-fn append_truncation_marker(output: &mut String, marker: &str) {
-    let mut boundary = MAX_OUTPUT_BYTES.min(output.len());
-    while boundary > 0 && !output.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    output.truncate(boundary);
-    output.push_str(marker);
+/// Cut `output` to `MAX_OUTPUT_BYTES` on a char boundary and append `note`.
+fn append_truncation_marker(output: &mut String, note: &str) {
+    output.truncate(output.floor_char_boundary(MAX_OUTPUT_BYTES));
+    output.push_str("\n\n");
+    output.push_str(note);
 }
 
 /// Compose the child `PATH` for an Android shell: the platform tool dirs
@@ -2096,7 +2117,9 @@ mod tests {
             result.error
         );
         assert!(
-            result.output.ends_with("\n... [output truncated at 1MB]"),
+            result
+                .output
+                .ends_with("\n\n[stdout cut at the 1048576-byte tool limit; 1048600 bytes total]"),
             "stdout should retain the truncation marker after the drain cap"
         );
     }
@@ -2123,7 +2146,7 @@ mod tests {
                 .error
                 .as_deref()
                 .unwrap_or("")
-                .ends_with("\n... [stderr truncated at 1MB]"),
+                .ends_with("\n\n[stderr cut at the 1048576-byte tool limit; 1048600 bytes total]"),
             "stderr should retain the truncation marker after the drain cap"
         );
     }

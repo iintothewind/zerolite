@@ -6,17 +6,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
-use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
+use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, cap_tool_text, tool_cap_note};
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::schema::{FirecrawlConfig, ProxyConfig, ProxyScope};
 
 /// Minimum body length to consider a standard fetch successful.
 /// Bodies shorter than this are treated as JS-only pages that need Firecrawl.
 const FIRECRAWL_MIN_BODY_LEN: usize = 100;
-
-/// Appended once when a response was cut short, whether by the display cap or by
-/// a decode budget that stopped the decompressor.
-const TRUNCATION_MARKER: &str = "\n\n... [Response truncated due to size limit] ...";
 
 const WEB_FETCH_PROXY_PINNING_ERROR: &str = "web_fetch requires direct transport so validated DNS answers remain pinned; set \
      proxy.scope = \"services\" and omit tool.* from proxy.services, or disable the proxy; \
@@ -104,19 +100,11 @@ impl WebFetchTool {
     }
 
     fn truncate_response(&self, text: &str) -> String {
-        if self.max_response_size == 0 {
-            return text.to_string();
+        let mut text = text.to_string();
+        if self.max_response_size != 0 {
+            cap_tool_text(&mut text, self.max_response_size, "page text");
         }
-        if text.len() > self.max_response_size {
-            let mut truncated = text
-                .chars()
-                .take(self.max_response_size)
-                .collect::<String>();
-            truncated.push_str(TRUNCATION_MARKER);
-            truncated
-        } else {
-            text.to_string()
-        }
+        text
     }
 
     /// Read the body, decoding a compressed `Content-Encoding`, and report
@@ -386,6 +374,8 @@ impl WebFetchTool {
             };
         };
 
+        let total = crate::http_decode::identity_content_length(response.headers())
+            .filter(|n| *n > self.max_response_size as u64);
         let (body, body_truncated) = match self.read_response_text_limited(response).await {
             Ok(read) => read,
             Err(e) => {
@@ -404,8 +394,13 @@ impl WebFetchTool {
         };
 
         let mut output = self.truncate_response(&text);
-        if body_truncated && !output.ends_with(TRUNCATION_MARKER) {
-            output.push_str(TRUNCATION_MARKER);
+        if body_truncated {
+            output.push_str("\n\n");
+            output.push_str(&tool_cap_note(
+                "response body",
+                self.max_response_size,
+                total,
+            ));
         }
 
         ToolResult {
@@ -1348,7 +1343,7 @@ mod tests {
         let result = tool.truncate_response(&long_text);
         assert_eq!(result.len(), 10_000, "zero limit must not truncate");
         assert!(
-            !result.contains("[Response truncated"),
+            !result.contains("cut at the"),
             "must not append truncation marker"
         );
     }
@@ -1413,7 +1408,7 @@ mod tests {
             "streamed body content must equal full body"
         );
         assert!(
-            !standard_result.output.contains("[Response truncated"),
+            !standard_result.output.contains("cut at the"),
             "must not append truncation marker under zero limit"
         );
 
@@ -1800,7 +1795,7 @@ mod tests {
         assert!(result.error.is_none());
         assert!(result.output.as_str().is_empty(), "got {:?}", result.output);
         assert!(
-            !result.output.as_str().contains("[Response truncated"),
+            !result.output.as_str().contains("cut at the"),
             "a complete exact-allowance response is not truncated"
         );
     }
@@ -1873,7 +1868,9 @@ mod tests {
             "decoded prefix must be preserved up to the cap"
         );
         assert!(
-            result.output.contains("[Response truncated"),
+            result.output.ends_with(
+                "[response body cut at the 128-byte tool limit; source is larger, total unknown]"
+            ),
             "over-cap decoded body must be marked truncated"
         );
         // 128 chars + the truncation marker, nowhere near the 10 KiB decoded size.
@@ -1920,7 +1917,10 @@ mod tests {
         .unwrap();
         let text = "hello world this is long";
         let truncated = tool.truncate_response(text);
-        assert!(truncated.contains("[Response truncated"));
+        assert_eq!(
+            truncated,
+            "hello worl\n\n[page text cut at the 10-byte tool limit; 24 bytes total]"
+        );
     }
 
     // ── Domain normalization ─────────────────────────────────────

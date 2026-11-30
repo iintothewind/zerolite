@@ -53,6 +53,7 @@ pub(crate) fn collect_tool_results(
     loop_detector: &mut LoopDetector,
     loop_ignore_tools: &HashSet<&str>,
     max_tool_result_chars: usize,
+    spill: Option<&crate::agent::tool_output_spill::ToolOutputSpill<'_>>,
     collected_receipts: Option<&Mutex<Vec<String>>>,
     model: &str,
     iteration: usize,
@@ -142,7 +143,13 @@ pub(crate) fn collect_tool_results(
         // output text is promoted, so a shell result that prints an image
         // path stays text and attaches nothing.
         let attachments = outcome.attachments.clone();
-        let truncation = truncate_tool_result_with_metadata(&outcome.output, max_tool_result_chars);
+        let mut spilled = false;
+        let truncation =
+            truncate_tool_result_with_metadata(&outcome.output, max_tool_result_chars, |full| {
+                let path = spill.and_then(|s| s.write(&tool_name, full));
+                spilled = path.is_some();
+                path
+            });
         if truncation.was_truncated() {
             ::zeroclaw_log::record!(
                 WARN,
@@ -155,6 +162,7 @@ pub(crate) fn collect_tool_results(
                         "retained_bytes": truncation.retained_bytes,
                         "elided_bytes": truncation.elided_bytes,
                         "limit_bytes": max_tool_result_chars,
+                        "spilled": spilled,
                     })),
                 "tool_result_truncated"
             );
@@ -315,6 +323,7 @@ mod tests {
             &ignore,
             max_tool_result_chars,
             None,
+            None,
             "test-model",
             0,
             "turn-test",
@@ -438,6 +447,7 @@ mod tests {
                 &ignore,
                 10_000,
                 None,
+                None,
                 "test-model",
                 iteration,
                 "turn-test",
@@ -489,6 +499,7 @@ mod tests {
             &ignore,
             10_000,
             None,
+            None,
             "test-model",
             0,
             "turn-test",
@@ -535,6 +546,7 @@ mod tests {
             &ignore,
             10_000,
             None,
+            None,
             "test-model",
             0,
             "turn-test",
@@ -573,5 +585,71 @@ mod tests {
     #[test]
     fn a_plain_error_stays_untyped_for_the_string_fallback() {
         assert!(turn_stop(&anyhow::Error::msg("upstream returned 500")).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_over_budget_result_is_readable_through_file_read() {
+        use crate::agent::tool_output_spill::ToolOutputSpill;
+        use crate::security::SecurityPolicy;
+        use crate::tools::file_read::FileReadTool;
+        use std::sync::Arc;
+        use zeroclaw_api::tool::Tool as _;
+
+        let ws = tempfile::TempDir::new().unwrap();
+        let policy = SecurityPolicy {
+            workspace_dir: ws.path().to_path_buf(),
+            ..SecurityPolicy::default()
+        };
+        let spill = ToolOutputSpill {
+            agent_alias: None,
+            security: &policy,
+        };
+        let output = (1..=200)
+            .map(|i| format!("line {i:03} {}\n", "x".repeat(20)))
+            .collect::<String>();
+
+        let mut detector = LoopDetector::new(LoopDetectorConfig::default());
+        let ignore: HashSet<&str> = HashSet::new();
+        let mut history: Vec<ChatMessage> = Vec::new();
+        let tool_calls = vec![ParsedToolCall {
+            name: "shell".to_string(),
+            arguments: serde_json::json!({ "command": "seq" }),
+            tool_call_id: None,
+        }];
+        let ordered = vec![Some(("shell".to_string(), None, outcome(&output, true)))];
+        let collected = collect_tool_results(
+            ordered,
+            &tool_calls,
+            &mut history,
+            &mut detector,
+            &ignore,
+            1000,
+            Some(&spill),
+            None,
+            "test-model",
+            0,
+            "turn-test",
+        )
+        .unwrap();
+
+        let text = &collected.individual_results[0].output;
+        let (_, after) = text.split_once("full output: ").expect("spill marker");
+        let (path, after) = after
+            .split_once(" — read it with file_read offset=")
+            .unwrap();
+        let n: usize = after[..after.find(']').unwrap()].parse().unwrap();
+
+        assert_eq!(std::fs::read_to_string(path).unwrap(), output);
+
+        let read = FileReadTool::new(Arc::new(policy.clone()))
+            .execute(serde_json::json!({"path": path, "offset": n, "limit": 1}))
+            .await
+            .unwrap();
+        assert!(read.success, "{read:?}");
+        let expected_line = output.lines().nth(n - 1).unwrap();
+        assert_eq!(
+            read.output.lines().next().unwrap(),
+            format!("{n}: {expected_line}")
+        );
     }
 }
