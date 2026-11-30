@@ -666,8 +666,11 @@ impl SessionsHistoryTool {
         lines: LineWindow,
         args: &serde_json::Value,
     ) -> ToolResult {
-        let not_found =
-            || parameter_error(format!("Message #{message_id} not found in this agent's sessions."));
+        let not_found = || {
+            parameter_error(format!(
+                "Message #{message_id} not found in this agent's sessions."
+            ))
+        };
         let Some(key) = self.backend.session_key_of_message(message_id) else {
             return not_found();
         };

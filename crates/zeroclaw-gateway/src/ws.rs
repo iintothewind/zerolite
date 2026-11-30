@@ -1541,7 +1541,10 @@ fn transcript_rows(new_messages: &[zeroclaw_providers::ConversationMessage]) -> 
 /// `[{id, kind, tool_call_id?}]` for the rows `persist_turn` just wrote, in
 /// store order. `None` when nothing was stored, the backend has no ids, or
 /// the id span does not match the row count.
-fn turn_row_ids(rows: &[TranscriptRow], appended: Option<AppendedTurn>) -> Option<serde_json::Value> {
+fn turn_row_ids(
+    rows: &[TranscriptRow],
+    appended: Option<AppendedTurn>,
+) -> Option<serde_json::Value> {
     let appended = appended?;
     let first = appended.first_message_id?;
     let last = appended.last_message_id?;
