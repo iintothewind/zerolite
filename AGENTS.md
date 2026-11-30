@@ -48,7 +48,12 @@
 - Local CLI build = Docker cross-compile Linux arm64 →
   `dist/bin/aarch64-unknown-linux-gnu/zeroclaw`
   (`scripts/dev/build-cli-local.sh`), always
-  `--features embedded-web,plugins-wasm-cranelift`.
+  `--features embedded-web,plugins-wasm-cranelift`. The host needs only
+  Docker: the web build (`cargo web build`) and the compile run in one
+  container of `ghcr.io/iintothewind/zeroclaw-cross-aarch64:bookworm`
+  (Rust + cross gcc + Node; recipe `dev/cross/Dockerfile`, published by
+  `.github/workflows/cross-image.yml`). Do not install rustup/node on the
+  host or build `web/dist` there for it.
 - Disk reclaim after any cargo/Docker compile or test (mandatory,
   residue only): run `scripts/dev/reclaim-cargo-disk.sh` (Windows:
   `scripts\dev\reclaim-cargo-disk.cmd`) before ending the turn. Clear

@@ -11,7 +11,9 @@
 #                                        zc-docker-*.sh, …)
 # Also removes repo .cache/npm (Windows web-build workaround) and a sandbox
 # CARGO_TARGET_DIR / …/cargo-target when present (Cursor redirect; can be
-# tens of GB). Does NOT run docker system prune.
+# tens of GB). Does NOT run docker system prune, and keeps the build cache
+# volumes zeroclaw-web-node-modules / zeroclaw-npm-cache (drop them with
+# `docker volume rm` when wanted).
 #
 # Residue the host user cannot delete — the cross-compile in
 # scripts/dev/build-cli-local.sh runs without `--user`, so it writes target/
@@ -35,7 +37,8 @@ removed_any=0
 # Pick an already-local image able to run `rm -rf` on the mounted repo.
 _reclaim_rm_image() {
   local image
-  for image in "${ZEROCLAW_RUST_IMAGE:-}" zeroclaw-test rust:1-bookworm; do
+  for image in "${ZEROCLAW_RUST_IMAGE:-}" ghcr.io/iintothewind/zeroclaw-cross-aarch64:bookworm \
+    zeroclaw-test rust:1-bookworm; do
     [ -n "$image" ] || continue
     if docker image inspect "$image" >/dev/null 2>&1; then
       printf '%s\n' "$image"

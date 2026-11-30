@@ -14,19 +14,26 @@
 #   scripts/dev/build-cli-local.sh --target x86_64-unknown-linux-gnu
 #   scripts/dev/build-cli-local.sh --skip-web   # ONLY when web/dist is already fresh
 #   scripts/dev/build-cli-local.sh --no-plugins-wasm  # drop the WASM plugin host (ARM32 only)
-#   scripts/dev/build-cli-local.sh --image ghcr.io/iintothewind/zeroclaw-cross-aarch64:bookworm
-#       # prebuilt cross toolchain: the apt step is skipped entirely. Rebuild
-#       # or read the recipe at dev/cross/Dockerfile. ZEROCLAW_RUST_IMAGE= does
-#       # the same thing without repeating the flag.
+#   scripts/dev/build-cli-local.sh --image <image>    # or ZEROCLAW_RUST_IMAGE=<image>
+#
+# The host needs only Docker. Everything runs in one container of
+# ghcr.io/iintothewind/zeroclaw-cross-aarch64:bookworm (recipe
+# dev/cross/Dockerfile): Rust, the aarch64 cross toolchain, and Node for the
+# web build. A local copy without Node is re-pulled once. `--image` swaps it;
+# any image works for `--skip-web`, and the web build needs `node` whose major
+# matches .nvmrc.
 #
 # Features are always --features embedded-web,plugins-wasm-cranelift: that is
 # the release shape. --plugins-wasm is accepted and is now the default.
 #
-# Pipeline (always, unless --skip-web):
+# Pipeline (one `docker run`; steps 1–3 skipped with --skip-web):
 #   1. wipe web/dist (keep .gitkeep)
-#   2. cargo web build          → fresh web/dist
+#   2. cargo web build          → fresh web/dist. web/node_modules lives in the
+#      Docker volume zeroclaw-web-node-modules (npm cache: zeroclaw-npm-cache),
+#      so the host's own node_modules is never touched and npm reinstalls only
+#      when web/package-lock.json changes.
 #   3. cargo clean -p zeroclaw-gateway  → force include_dir! re-embed
-#   4. Docker cross-compile with --features embedded-web,plugins-wasm-cranelift
+#   4. cross-compile with --features embedded-web,plugins-wasm-cranelift
 #   5. assert the binary contains the current index-*.js fingerprint
 #   6. collect into dist/bin/<target>/zeroclaw
 #   7. reclaim compile/test residue (EXIT trap + success path)
@@ -39,10 +46,10 @@
 #
 # Docs: docs/maintainers/build-cli-local.md
 #
-# Windows: always run under Git Bash (not WSL). WSL's `bash` does not see
-# Windows `cargo.exe` as `cargo`, and Docker volume mounts from WSL vs
-# Git Bash also diverge. Re-exec before `set -euo` so a missing Git Bash
-# still prints a clear error.
+# Windows: always run under Git Bash (not WSL). Docker volume mounts from WSL
+# and Git Bash diverge, and the repo path must be the one Docker Desktop
+# shares. Re-exec before `set -euo` so a missing Git Bash still prints a clear
+# error.
 _zc_already_git_bash() {
   case "$(uname -s 2>/dev/null || true)" in
     MINGW*|MSYS*|CYGWIN*) return 0 ;;
@@ -100,7 +107,7 @@ _zc_script_for_git_bash() {
 
 if _zc_needs_git_bash; then
   _zc_bash="$(_zc_find_git_bash)" || {
-    echo "error: this script must run under Git Bash on Windows (WSL bash cannot see Windows cargo)." >&2
+    echo "error: this script must run under Git Bash on Windows (WSL and Git Bash mount the repo differently in Docker)." >&2
     echo "Install Git for Windows, or run: \"C:\\Program Files\\Git\\bin\\bash.exe\" scripts/dev/build-cli-local.sh" >&2
     echo "Or from PowerShell/cmd: scripts\\dev\\build-cli-local.cmd" >&2
     exit 1
@@ -119,7 +126,7 @@ SKIP_WEB=0
 # packages cannot load. `--no-plugins-wasm` opts out for targets where
 # Cranelift is unavailable (ARM32) — it is not a supported release shape.
 PLUGINS_WASM=1
-RUST_IMAGE="${ZEROCLAW_RUST_IMAGE:-rust:1-bookworm}"
+RUST_IMAGE="${ZEROCLAW_RUST_IMAGE:-ghcr.io/iintothewind/zeroclaw-cross-aarch64:bookworm}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -131,7 +138,7 @@ while [ $# -gt 0 ]; do
     --image)    RUST_IMAGE="${2:-}"; shift 2 ;;
     --image=*)  RUST_IMAGE="${1#*=}"; shift ;;
     -h|--help)
-      sed -n '2,30p' "$0"
+      sed -n '2,/^# Docs:/p' "$0"
       exit 0
       ;;
     *)
@@ -215,66 +222,13 @@ trap '_zc_reclaim_on_exit' EXIT INT TERM
 
 _zc_acquire_lock
 
-need_cmd() {
-  command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
-}
+command -v docker >/dev/null 2>&1 || die "missing required command: docker"
 
-# Git Bash on Windows often lacks ~/.cargo/bin on PATH even when PowerShell has it.
-export PATH="${HOME}/.cargo/bin:${PATH:-}"
-if [ -n "${USER:-}" ]; then
-  export PATH="/c/Users/${USER}/.cargo/bin:${PATH}"
-fi
-if [ -n "${USERPROFILE:-}" ]; then
-  # USERPROFILE is like C:\Users\foo — map to /c/Users/foo for Git Bash.
-  _up="$(cygpath -u "$USERPROFILE" 2>/dev/null || true)"
-  if [ -n "$_up" ]; then
-    export PATH="${_up}/.cargo/bin:${PATH}"
-  fi
-fi
-
-need_cmd docker
-need_cmd cargo
-need_cmd node
-need_cmd npm
-
-# ── 1–3. Fresh web/dist + force gateway rebuild ───────────────────────────
-if [ "$SKIP_WEB" -eq 0 ]; then
-  step "wipe web/dist (keep .gitkeep) so no stale hashed assets survive"
-  if [ -d web/dist ]; then
-    find web/dist -mindepth 1 ! -name '.gitkeep' -exec rm -rf {} + 2>/dev/null \
-      || find web/dist -mindepth 1 ! -name '.gitkeep' -print0 | xargs -0 rm -rf
-  fi
-  mkdir -p web/dist
-  touch web/dist/.gitkeep
-
-  step "cargo web build (OpenAPI + openapi-typescript + vite → web/dist)"
-  # Agent shells (WorkBuddy, Cursor, …) export NODE_OPTIONS with a `--require`
-  # shim that wraps `fs.rmSync` in a bulk-delete guard. Vite's `emptyOutDir`
-  # clears web/dist through `rmSync`, and that guard needs a lock directory the
-  # sandbox forbids — the web build then dies with
-  # `SAFE_DELETE_BULK_GUARD_ERROR` before writing a single asset, which looks
-  # like a vite bug and is not one. Nothing in this build needs NODE_OPTIONS, so
-  # drop it here instead of making every caller remember to.
-  if [ -n "${NODE_OPTIONS:-}" ]; then
-    step "clear NODE_OPTIONS for the web build (sandbox fs shims break vite's emptyOutDir)"
-    echo "    was: $NODE_OPTIONS"
-    unset NODE_OPTIONS
-  fi
-  cargo web build
-  [ -f web/dist/index.html ] || die "web/dist/index.html missing after cargo web build"
-
-  step "cargo clean -p zeroclaw-gateway (force include_dir! to re-read web/dist)"
-  cargo clean -p zeroclaw-gateway
-else
+if [ "$SKIP_WEB" -eq 1 ]; then
   step "skipping web rebuild (--skip-web); requiring existing web/dist/index.html"
   [ -f web/dist/index.html ] || die "web/dist/index.html missing; refuse --skip-web"
 fi
 
-FINGERPRINT="$(grep -oE 'assets/index-[A-Za-z0-9_-]+\.js' web/dist/index.html | head -1 || true)"
-[ -n "$FINGERPRINT" ] || die "could not read index-*.js fingerprint from web/dist/index.html"
-echo "    web fingerprint: $FINGERPRINT"
-
-# ── 4. Cross-compile inside Docker with embedded-web ──────────────────────
 # default features do NOT include embedded-web. Passing it explicitly is what
 # makes include_dir!("…/web/dist") compile into the binary.
 FEATURES="embedded-web"
@@ -296,13 +250,36 @@ case "$TARGET" in
     ;;
 esac
 
+# Git Bash on Windows rewrites /build unless path conversion is disabled.
+export MSYS_NO_PATHCONV=1
+export MSYS2_ARG_CONV_EXCL='*'
+
+# The web build needs Node in the image, at the major .nvmrc names. A local
+# copy of the default tag from before Node was baked in still resolves, so a
+# miss re-pulls once before failing.
+_zc_image_node_major() {
+  docker run --rm "$RUST_IMAGE" \
+    bash -c 'command -v node >/dev/null 2>&1 && node -p "process.versions.node.split(\".\")[0]"' \
+    2>/dev/null || true
+}
+if [ "$SKIP_WEB" -eq 0 ]; then
+  WANT_NODE="$(tr -d '[:space:]v' < .nvmrc)"
+  HAVE_NODE="$(_zc_image_node_major)"
+  if [ "$HAVE_NODE" != "$WANT_NODE" ]; then
+    step "pull $RUST_IMAGE (local copy has node major '${HAVE_NODE:-none}', .nvmrc wants $WANT_NODE)"
+    docker pull "$RUST_IMAGE" || die "docker pull $RUST_IMAGE failed"
+    HAVE_NODE="$(_zc_image_node_major)"
+  fi
+  [ "$HAVE_NODE" = "$WANT_NODE" ] \
+    || die "$RUST_IMAGE has node major '${HAVE_NODE:-none}' but .nvmrc wants $WANT_NODE: bump NODE_VERSION in dev/cross/Dockerfile and republish, or pass --image"
+fi
+
 # A prebuilt image that already carries the cross toolchain takes the apt step
 # off the critical path. That step is the flakiest part of this build: Docker
 # Desktop's network stack intermittently refuses deb.debian.org for minutes at
 # a time even though the host fetches the same URL in 200ms, and each refusal
 # costs a whole build attempt (plus the EXIT reclaim). Detect the capability
-# rather than trusting an image name, so `--image zeroclaw-cross-aarch64:bookworm`
-# and any other prepared image both work.
+# rather than trusting an image name, so any prepared image works.
 if [ -n "$APT_PKGS" ] \
   && docker run --rm "$RUST_IMAGE" \
        bash -c 'command -v aarch64-linux-gnu-gcc >/dev/null 2>&1' >/dev/null 2>&1; then
@@ -310,37 +287,88 @@ if [ -n "$APT_PKGS" ] \
   APT_PKGS=""
 fi
 
-step "docker cross-compile ($TARGET, features=$FEATURES) via $RUST_IMAGE"
+# Files the container writes into the repo belong to root. On a Linux host
+# hand them back to the caller; Docker Desktop's Windows/macOS mounts already
+# map ownership to the host user.
+HOST_OWNER=""
+if ! _zc_already_git_bash && [ "$(uname -s)" = "Linux" ]; then
+  HOST_OWNER="$(id -u):$(id -g)"
+fi
 
-# Git Bash on Windows rewrites /build unless path conversion is disabled.
-export MSYS_NO_PATHCONV=1
-export MSYS2_ARG_CONV_EXCL='*'
+step "docker build ($TARGET, features=$FEATURES, web=$([ "$SKIP_WEB" -eq 1 ] && echo skip || echo rebuild)) via $RUST_IMAGE"
 
-# shellcheck disable=SC2086
+# web/node_modules is a named volume: the host's own node_modules (built for
+# the host OS) stays untouched, and the volume persists so npm reinstalls only
+# when web/package-lock.json changes. Docker Desktop's NAT resets a share of
+# registry connections outright (measured: ~1 in 5, IPv4 or not), more than
+# npm's per-request retries absorb, so the install runs first — failing fast,
+# before any compile — with fewer parallel sockets and whole-install retries
+# that resume from the npm cache volume. `cargo web build` then finds the
+# tree current and skips its own install.
 docker run --rm \
   -v "$REPO_ROOT:/build" \
+  -v zeroclaw-web-node-modules:/build/web/node_modules \
+  -v zeroclaw-npm-cache:/root/.npm \
   -w /build \
   "${DOCKER_ENV[@]}" \
+  -e ZC_TARGET="$TARGET" \
+  -e ZC_FEATURES="$FEATURES" \
+  -e ZC_APT_PKGS="$APT_PKGS" \
+  -e ZC_SKIP_WEB="$SKIP_WEB" \
+  -e ZC_HOST_OWNER="$HOST_OWNER" \
+  -e npm_config_fetch_retries=5 \
+  -e npm_config_fetch_retry_mintimeout=20000 \
+  -e npm_config_fetch_retry_maxtimeout=120000 \
+  -e npm_config_maxsockets=4 \
+  -e npm_config_audit=false \
+  -e npm_config_fund=false \
   "$RUST_IMAGE" \
-  bash -c "
+  bash -c '
     set -e
-    if [ -n \"$APT_PKGS\" ]; then
-      # Docker Desktop's DNS proxy sometimes answers AAAA-only while the
-      # container has no IPv6 route, and its NAT intermittently refuses the v4
-      # connect as 'Connection refused (111)'. Pin IPv4 and retry so a
-      # transient refusal costs one retry instead of the whole build.
-      APT_OPTS='-o Acquire::ForceIPv4=true -o Acquire::Retries=3'
-      apt-get \$APT_OPTS update -qq
-      apt-get \$APT_OPTS install -y -qq $APT_PKGS
+    if [ -n "$ZC_HOST_OWNER" ]; then
+      trap "chown -R \"$ZC_HOST_OWNER\" web/dist web/src/lib/api-generated.ts web/src/lib/api-descriptions.ts web/src/lib/api-enums.ts web/package-lock.json 2>/dev/null || true" EXIT
     fi
-    rustup target add \"$TARGET\"
+    if [ -n "$ZC_APT_PKGS" ]; then
+      # Docker Desktop DNS proxy sometimes answers AAAA-only while the
+      # container has no IPv6 route, and its NAT intermittently refuses the v4
+      # connect as "Connection refused (111)". Pin IPv4 and retry so a
+      # transient refusal costs one retry instead of the whole build.
+      APT_OPTS="-o Acquire::ForceIPv4=true -o Acquire::Retries=3"
+      apt-get $APT_OPTS update -qq
+      apt-get $APT_OPTS install -y -qq $ZC_APT_PKGS
+    fi
+    rustup target add "$ZC_TARGET"
+    if [ "$ZC_SKIP_WEB" = 0 ]; then
+      echo "==> npm install (web/, container node_modules volume)"
+      attempt=1
+      until (cd web && npm install); do
+        [ "$attempt" -lt 5 ] || { echo "npm install failed $attempt times" >&2; exit 1; }
+        attempt=$((attempt + 1))
+        echo "==> npm install retry $attempt/5 in 10s"
+        sleep 10
+      done
+      echo "==> wipe web/dist (keep .gitkeep) so no stale hashed assets survive"
+      mkdir -p web/dist
+      find web/dist -mindepth 1 ! -name .gitkeep -exec rm -rf {} +
+      touch web/dist/.gitkeep
+      echo "==> cargo web build (OpenAPI + openapi-typescript + vite → web/dist)"
+      cargo web build
+      test -f web/dist/index.html
+      echo "==> cargo clean -p zeroclaw-gateway (force include_dir! to re-read web/dist)"
+      cargo clean -p zeroclaw-gateway
+    fi
     # embedded-web asserts web/dist/index.html exists at build-script time.
     test -f web/dist/index.html
+    echo "==> cargo build --release --target $ZC_TARGET --features $ZC_FEATURES"
     cargo build --release --locked \
-      --target \"$TARGET\" \
-      --features \"$FEATURES\" \
+      --target "$ZC_TARGET" \
+      --features "$ZC_FEATURES" \
       --bin zeroclaw
-  "
+  '
+
+FINGERPRINT="$(grep -oE 'assets/index-[A-Za-z0-9_-]+\.js' web/dist/index.html | head -1 || true)"
+[ -n "$FINGERPRINT" ] || die "could not read index-*.js fingerprint from web/dist/index.html"
+echo "    web fingerprint: $FINGERPRINT"
 
 BIN="target/$TARGET/release/zeroclaw"
 [ -f "$BIN" ] || die "expected binary missing: $BIN"

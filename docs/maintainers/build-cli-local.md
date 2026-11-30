@@ -12,24 +12,28 @@ scripts\dev\build-cli-local.cmd         # Windows PowerShell / cmd
 | Flag | Effect |
 |---|---|
 | `--target <triple>` | `aarch64-unknown-linux-gnu` (default) or `x86_64-unknown-linux-gnu` |
-| `--image <image>` (or `ZEROCLAW_RUST_IMAGE`) | Build container, default `rust:1-bookworm`. `ghcr.io/iintothewind/zeroclaw-cross-aarch64:bookworm` already carries the cross toolchain, so the apt step is skipped (recipe `dev/cross/Dockerfile`, published by `.github/workflows/cross-image.yml`) |
+| `--image <image>` (or `ZEROCLAW_RUST_IMAGE`) | Build container, default `ghcr.io/iintothewind/zeroclaw-cross-aarch64:bookworm` (recipe `dev/cross/Dockerfile`, published by `.github/workflows/cross-image.yml`): Rust, the aarch64 cross toolchain and Node. Another image works too: without `aarch64-linux-gnu-gcc` the script apt-installs it; the web build needs `node` at the `.nvmrc` major |
 | `--skip-web` | Reuse the existing `web/dist`. Only when it was rebuilt in this session |
 | `--no-plugins-wasm` | Drop `plugins-wasm-cranelift`, for targets where Cranelift is unavailable (ARM32). Not a release shape: the binary has no WASM plugin host and no `zeroclaw plugin` |
 
 Features are always `embedded-web,plugins-wasm-cranelift`, the release shape. Output: `dist/bin/<triple>/zeroclaw`; deploy only this path.
 
-Prerequisites: Docker, and on the host `cargo`, `node` (version in `.nvmrc`) and `npm`. The cross gcc and the Rust target are installed inside the container.
+Prerequisites: Docker only. Rust, the cross toolchain and Node live in the image; the host needs no `rustup`, `node` or `npm`. A local copy of the default image whose Node major differs from `.nvmrc` (for example one pulled before Node was baked in) is re-pulled once; if it still differs the script stops and names the fix.
 
 ## What the script does
 
-1. Wipes `web/dist` (keeps `.gitkeep`) and runs `cargo web build` (OpenAPI spec, `openapi-typescript`, Vite). It clears `NODE_OPTIONS` first: agent shells inject an `fs.rmSync` guard there that kills Vite's `emptyOutDir` with `SAFE_DELETE_BULK_GUARD_ERROR`.
+All build steps run in one `docker run` of the image, with the repo mounted at `/build`:
+
+1. Runs `npm install` in `web/`, then wipes `web/dist` (keeps `.gitkeep`) and runs `cargo web build` (OpenAPI spec, `openapi-typescript`, Vite). `web/node_modules` is the Docker volume `zeroclaw-web-node-modules`, so the host's own `node_modules` is never touched and npm reinstalls only when `web/package-lock.json` changes; npm's cache is the volume `zeroclaw-npm-cache`. Docker Desktop's NAT resets a share of registry connections, so the install runs first (failing before any compile), with 4 sockets, per-request retries, and up to 5 whole-install attempts that resume from the cache.
 2. Runs `cargo clean -p zeroclaw-gateway`, so `include_dir!` re-reads `web/dist`.
-3. Cross-compiles in Docker: `cargo build --release --locked --target <triple> --features embedded-web,plugins-wasm-cranelift --bin zeroclaw`.
+3. Compiles: `cargo build --release --locked --target <triple> --features embedded-web,plugins-wasm-cranelift --bin zeroclaw`.
 4. Asserts the binary contains the `assets/index-*.js` fingerprint named in `web/dist/index.html`, and refuses to collect otherwise. On failure it prints the fingerprints found in the binary and on disk, and writes `dist/bin/<triple>/fingerprint-report.txt`.
 5. Copies the binary to `dist/bin/<triple>/` (`scripts/dev/collect-dist.sh`) and prints its sha256.
-6. Reclaims compile residue on EXIT (success, failure or interrupt) through `scripts/dev/reclaim-cargo-disk.sh`: repo `target/`, `%TEMP%\zc-cargo-home`, `%TEMP%\zeroclaw\`, `%TEMP%\zc-*`, a sandbox `CARGO_TARGET_DIR`, repo `.cache/npm`. Every run is therefore a cold build (10+ minutes). It never runs `docker system prune`.
+6. Reclaims compile residue on EXIT (success, failure or interrupt) through `scripts/dev/reclaim-cargo-disk.sh`: repo `target/`, `%TEMP%\zc-cargo-home`, `%TEMP%\zeroclaw\`, `%TEMP%\zc-*`, a sandbox `CARGO_TARGET_DIR`, repo `.cache/npm`. Every run is therefore a cold build (10+ minutes). It never runs `docker system prune`, and keeps the two cache volumes (`docker volume rm zeroclaw-web-node-modules zeroclaw-npm-cache` drops them).
 
-The container builds as root, so `target/` is root-owned. The reclaim step removes it from inside an already-local image (`$ZEROCLAW_RUST_IMAGE`, else `zeroclaw-test`, else `rust:1-bookworm`) and fails loudly when none exists. Two runs cannot overlap: the script takes a lock, because each run's reclaim deletes `target/`.
+The container builds as root, so `target/` is root-owned. The reclaim step removes it from inside an already-local image (`$ZEROCLAW_RUST_IMAGE`, else the default ghcr image, else `zeroclaw-test`, else `rust:1-bookworm`) and fails loudly when none exists. On a Linux host the container hands the web files it wrote (`web/dist`, the generated `web/src/lib/api-*.ts`, `web/package-lock.json`) back to the calling user. Two runs cannot overlap: the script takes a lock, because each run's reclaim deletes `target/`.
+
+To change Node or Rust in the image: edit `dev/cross/Dockerfile` (`NODE_VERSION` + `NODE_SHA256` together, or the `FROM` tag) and the pinned tag in `.github/workflows/cross-image.yml`, then push to `zerolite`; the workflow republishes `:bookworm`.
 
 After an ad-hoc `cargo test` / `cargo check` outside this script, run the same reclaim helper (`AGENTS.md`, disk reclaim).
 
@@ -81,14 +85,14 @@ Install where `which zeroclaw` resolves (usually `~/.cargo/bin`, **not** `/usr/l
 
 ## Windows
 
-Run under Git Bash, never WSL: WSL's `bash` does not see Windows `cargo.exe` as `cargo`. `build-cli-local.cmd` launches Git Bash and clears `CARGO_TARGET_DIR`. The `.sh` re-execs under Git Bash when started from WSL, unsets `CARGO_TARGET_DIR` for the host steps so `collect-dist` reads the tree Docker wrote, and sets `MSYS_NO_PATHCONV=1` / `MSYS2_ARG_CONV_EXCL='*'` so `-w /build` is not rewritten to a host path.
+Run under Git Bash, never WSL: WSL and Git Bash hand Docker different repo paths. `build-cli-local.cmd` launches Git Bash and clears `CARGO_TARGET_DIR`. The `.sh` re-execs under Git Bash when started from WSL, unsets `CARGO_TARGET_DIR` so `collect-dist` reads the tree Docker wrote, and sets `MSYS_NO_PATHCONV=1` / `MSYS2_ARG_CONV_EXCL='*'` so `-w /build` is not rewritten to a host path.
 
 ## Local vs CI
 
 | | Local (`build-cli-local.sh`) | CI (`build-cli-binaries.md`) |
 |---|---|---|
 | Trigger | manual | version tag / Actions |
-| Base image | `rust:1-bookworm` | `ubuntu-22.04` |
+| Base image | `ghcr.io/iintothewind/zeroclaw-cross-aarch64:bookworm` (`rust:1.99.1-bookworm` + cross gcc + Node) | `ubuntu-22.04` |
 | arm64 glibc floor | `GLIBC_2.34` | `GLIBC_2.34` |
 | Web embed | `embedded-web` + fingerprint assert | `embedded-web` |
 | Output | `dist/bin/<triple>/zeroclaw` | GitHub Release `.tar.gz` / `.zip` |
@@ -101,9 +105,11 @@ Run under Git Bash, never WSL: WSL's `bash` does not see Windows `cargo.exe` as 
 | WebUI still stale despite embed | Stale `web/dist`, or gateway not cleaned | Do not use `--skip-web`; let the script wipe, rebuild and `cargo clean -p zeroclaw-gateway` |
 | Script: fingerprint assert failed | Embed path broken or stale `web/dist` | Check `--features embedded-web`; read the printed embedded list and `dist/bin/<triple>/fingerprint-report.txt` |
 | Container: `working directory … is invalid` | MSYS path rewrite on Git Bash | Use the script (sets `MSYS_NO_PATHCONV`), or export it yourself |
-| `missing required command: cargo` under `bash` | WSL bash, not Git Bash | Use `scripts\dev\build-cli-local.cmd`, or let the `.sh` re-exec under Git Bash |
+| `docker run` mounts an empty or wrong repo | WSL bash, not Git Bash | Use `scripts\dev\build-cli-local.cmd`, or let the `.sh` re-exec under Git Bash |
 | `build dir not found: …\cursor-sandbox-cache\…\cargo-target` | Host `CARGO_TARGET_DIR` differs from Docker's `$REPO_ROOT/target` | The script unsets it; `collect-dist` also falls back to repo `target/` |
 | `cargo web build` fails | OpenAPI / `openapi-typescript` step | Never substitute `cd web && npm run build` |
+| Container: npm `ECONNRESET`, `npm install failed 5 times` | Docker Desktop's network stack keeps resetting registry connections | Re-run: the cache volume keeps every package already fetched, and a completed install in `zeroclaw-web-node-modules` is reused, so this only bites the first run or after a lockfile change |
+| Script: `… has node major 'none' but .nvmrc wants N` | `--image` without Node, or the published image predates a `.nvmrc` bump | Pass an image with Node, or bump `NODE_VERSION` in `dev/cross/Dockerfile` and republish |
 | `GLIBC_x.y not found` on device | Target glibc older than the floor | Lower the container base glibc; never raise it for a Pi |
-| Container: apt `Connection refused (111)` fetching `deb.debian.org` | Docker Desktop's network stack refuses the v4 connect, often after an AAAA-only DNS answer with no IPv6 route | The script pins IPv4 and retries; if it still bites, skip apt with `--image ghcr.io/iintothewind/zeroclaw-cross-aarch64:bookworm` |
+| Container: apt `Connection refused (111)` fetching `deb.debian.org` | Docker Desktop's network stack refuses the v4 connect, often after an AAAA-only DNS answer with no IPv6 route | The default image carries the cross toolchain, so apt runs only for a custom `--image`; the script pins IPv4 and retries there |
 | Hand-edited `dist/bin/…` differs from `target/…` | Forgot `collect-dist`, or ran an old copy | Re-run the script; trust the printed sha256 |
