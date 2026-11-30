@@ -33,6 +33,8 @@ import ToolCallCard from '@/components/ToolCallCard';
 import ToolCallGroup from '@/components/ToolCallGroup';
 import ChatImage from '@/components/ChatImage';
 import { hasChatImage, stepsHaveChatImage } from '@/components/chatImage.logic';
+import { formatMessageId, formatMsgTime, messageTooltip } from '@/lib/messageMeta.logic';
+import { copyText } from '@/lib/clipboard';
 import ApprovalBanner from '@/components/ApprovalBanner';
 import QuestionBanner from '@/components/QuestionBanner';
 import SessionPicker from '@/components/SessionPicker';
@@ -761,13 +763,9 @@ export function AgentChatInner({
       setTimeout(() => setCopiedId((prev) => (prev === msgId ? null : prev)), 2000);
     };
 
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(content).then(onSuccess).catch(() => {
-        fallbackCopy(content) && onSuccess();
-      });
-    } else {
-      fallbackCopy(content) && onSuccess();
-    }
+    void copyText(content).then((ok) => {
+      if (ok) onSuccess();
+    });
   }, []);
 
   const handleDeleteMessage = useCallback((msgId: string) => {
@@ -833,27 +831,6 @@ export function AgentChatInner({
       return next;
     });
   }, []);
-
-  /**
-   * Fallback copy using a temporary textarea for HTTP contexts
-   * where navigator.clipboard is unavailable.
-   */
-  function fallbackCopy(text: string): boolean {
-    const textarea = document.createElement('textarea');
-    textarea.value = text;
-    textarea.style.position = 'fixed';
-    textarea.style.opacity = '0';
-    document.body.appendChild(textarea);
-    textarea.select();
-    try {
-      document.execCommand('copy');
-      return true;
-    } catch {
-      return false;
-    } finally {
-      document.body.removeChild(textarea);
-    }
-  }
 
   const handleModelSwitch = async (model: string) => {
     setShowModelDropdown(false);
@@ -1346,13 +1323,6 @@ interface MessageItemProps {
   onToggleGroup?: () => void;
 }
 
-/** Format bubble timestamps as `yy-MM-dd HH:mm:ss` (local time). */
-function formatMsgTime(d: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  const yy = String(d.getFullYear()).slice(-2);
-  return `${yy}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-}
-
 const MessageItem = memo(function MessageItem({
   msg,
   idx,
@@ -1424,7 +1394,7 @@ const MessageItem = memo(function MessageItem({
               ? 'bg-pc-accent/10 border-pc-accent/20'
               : 'bg-pc-elevated border-pc-border'
           }`}
-          title={!msg.toolCall ? formatMsgTime(msg.timestamp) : undefined}
+          title={!msg.toolCall ? messageTooltip({ id: msg.serverId, created: msg.timestamp }) : undefined}
         >
           {msg.thinking && (
             <details className="mb-1">
@@ -1455,6 +1425,16 @@ const MessageItem = memo(function MessageItem({
               background: 'color-mix(in srgb, var(--pc-bg-elevated) 94%, transparent)',
             }}
           >
+            {!msg.toolCall && msg.serverId !== undefined && (
+              <button
+                type="button"
+                onClick={() => onCopy(msg.id, formatMessageId(msg.serverId!))}
+                aria-label={t('agent.copy_message_id')}
+                className="select-none font-mono text-[10px] leading-none tabular-nums text-pc-text-muted hover:text-pc-text"
+              >
+                {formatMessageId(msg.serverId)}
+              </button>
+            )}
             {!msg.toolCall && (
               <span className="select-none text-[10px] leading-none tabular-nums text-pc-text-muted">
                 {formatMsgTime(msg.timestamp)}

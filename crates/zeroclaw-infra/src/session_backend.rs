@@ -157,10 +157,12 @@ impl StoredRow {
     }
 }
 
-/// What `append_turn` wrote. Both are `None` on a backend without row ids.
+/// What `append_turn` wrote. Every field is `None` on a backend without row ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppendedTurn {
     pub turn: Option<i64>,
+    /// Id of the first row written; rows of one turn get consecutive ids.
+    pub first_message_id: Option<i64>,
     pub last_message_id: Option<i64>,
 }
 
@@ -290,6 +292,7 @@ pub trait SessionBackend: Send + Sync {
         }
         Ok(Some(AppendedTurn {
             turn: None,
+            first_message_id: None,
             last_message_id: None,
         }))
     }
@@ -343,6 +346,12 @@ pub trait SessionBackend: Send + Sync {
 
     /// One row with its full content.
     fn load_message(&self, _session_key: &str, _message_id: i64) -> Option<StoredRow> {
+        None
+    }
+
+    /// Session that owns row `message_id`. `None` when no such row exists or the
+    /// backend has no row ids.
+    fn session_key_of_message(&self, _message_id: i64) -> Option<String> {
         None
     }
 

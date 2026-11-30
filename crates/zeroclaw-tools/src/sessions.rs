@@ -594,9 +594,19 @@ fn one_line(text: &str) -> String {
 fn optional_message_id(args: &serde_json::Value) -> Result<Option<i64>, ToolResult> {
     match args.get("around_message_id") {
         None | Some(serde_json::Value::Null) => Ok(None),
-        Some(value) => value.as_i64().map(Some).ok_or_else(|| {
-            parameter_error("Invalid 'around_message_id': must be an integer message id.")
-        }),
+        Some(value) => value
+            .as_i64()
+            .or_else(|| {
+                value
+                    .as_str()
+                    .and_then(|text| text.trim().trim_start_matches('#').parse().ok())
+            })
+            .map(Some)
+            .ok_or_else(|| {
+                parameter_error(
+                    "Invalid 'around_message_id': must be a message id such as 48213 or #48213.",
+                )
+            }),
     }
 }
 
@@ -646,6 +656,38 @@ impl SessionsHistoryTool {
             ownership_scope: Some(ownership_scope),
         }
     }
+
+    /// Read around `message_id` in whichever session owns it. A message of a
+    /// session outside the ownership scope reads exactly like a missing one.
+    fn render_history_for_message_id(
+        &self,
+        message_id: i64,
+        include_tools: bool,
+        lines: LineWindow,
+        args: &serde_json::Value,
+    ) -> ToolResult {
+        let not_found =
+            || parameter_error(format!("Message #{message_id} not found in this agent's sessions."));
+        let Some(key) = self.backend.session_key_of_message(message_id) else {
+            return not_found();
+        };
+        let key = match &self.ownership_scope {
+            Some(scope) => match scope.authorize(self.backend.as_ref(), &key) {
+                Ok(key) => key,
+                Err(_) => return not_found(),
+            },
+            None => key,
+        };
+        render_anchored_history(
+            self.backend.as_ref(),
+            &key,
+            &key,
+            message_id,
+            include_tools,
+            lines,
+            args,
+        )
+    }
 }
 
 #[async_trait]
@@ -660,7 +702,7 @@ impl Tool for SessionsHistoryTool {
     }
 
     fn description(&self) -> &str {
-        "Read the message history of one of this agent's own sessions by session ID. Returns the last N messages, or the messages around around_message_id when that anchor is set; an anchored read starts with the user message of the anchor's turn. Tool calls and tool results are left out unless include_tools is true; their bodies are shown 50 lines at a time (line_offset / line_limit)."
+        "Read the message history of one of this agent's own sessions. Returns the last N messages of session_id, or the messages around around_message_id when that anchor is set; an anchored read starts with the user message of the anchor's turn. A message id (shown as #12345 in the web chat, returned by session_search) is unique across all sessions, so around_message_id alone is enough: omit session_id and the owning session is found from the id. Tool calls and tool results are left out unless include_tools is true; their bodies are shown 50 lines at a time (line_offset / line_limit)."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -669,7 +711,7 @@ impl Tool for SessionsHistoryTool {
             "properties": {
                 "session_id": {
                     "type": "string",
-                    "description": "The session ID to read history from (e.g. telegram__user123)"
+                    "description": "The session ID to read history from (e.g. telegram__user123). Required unless around_message_id is set."
                 },
                 "limit": {
                     "type": "integer",
@@ -677,7 +719,7 @@ impl Tool for SessionsHistoryTool {
                 },
                 "around_message_id": {
                     "type": "integer",
-                    "description": "Message ID to anchor the read at (from session_search). Returns messages around it instead of the last N."
+                    "description": "Message ID to anchor the read at (from session_search, or the #id shown in the web chat; a leading # is accepted). Returns messages around it instead of the last N. On its own, it finds the message in any of this agent's sessions."
                 },
                 "before": {
                     "type": "integer",
@@ -700,7 +742,7 @@ impl Tool for SessionsHistoryTool {
                     "description": "Max lines to show of each tool call's arguments and each tool result's output (default: 50). Each line is cut at 2000 characters. Chat messages are never cut."
                 }
             },
-            "required": ["session_id"]
+            "required": []
         })
     }
 
@@ -716,19 +758,35 @@ impl Tool for SessionsHistoryTool {
             });
         }
 
-        let session_id = args
-            .get("session_id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"param": "session_id"})),
-                    "sessions: missing session_id parameter"
-                );
-                anyhow::Error::msg("Missing 'session_id' parameter")
-            })?;
+        let around_message_id = match optional_message_id(&args) {
+            Ok(message_id) => message_id,
+            Err(error) => return Ok(error),
+        };
+        let include_tools = args
+            .get("include_tools")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let lines = LineWindow::from_args(&args);
+
+        let session_id = match (
+            args.get("session_id").and_then(serde_json::Value::as_str),
+            around_message_id,
+        ) {
+            (None, None) => {
+                return Ok(parameter_error(
+                    "Missing 'session_id': pass session_id, or around_message_id alone to read around a message id.",
+                ));
+            }
+            (None, Some(message_id)) => {
+                return Ok(self.render_history_for_message_id(
+                    message_id,
+                    include_tools,
+                    lines,
+                    &args,
+                ));
+            }
+            (Some(session_id), _) => session_id,
+        };
 
         if let Err(error) = validate_session_id(session_id) {
             return Ok(error.into_tool_result());
@@ -739,15 +797,6 @@ impl Tool for SessionsHistoryTool {
             .get("limit")
             .and_then(serde_json::Value::as_u64)
             .map_or(20, |v| v as usize);
-        let around_message_id = match optional_message_id(&args) {
-            Ok(message_id) => message_id,
-            Err(error) => return Ok(error),
-        };
-        let include_tools = args
-            .get("include_tools")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let lines = LineWindow::from_args(&args);
 
         let mut require_existing_chat_session = false;
         if let Some(view) = &self.acp_sessions {
@@ -1889,12 +1938,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_missing_session_id() {
+    async fn history_without_session_or_message_id_is_a_parameter_error() {
         let (_tmp, backend) = test_backend();
         let tool = SessionsHistoryTool::new(backend, test_security());
-        let result = tool.execute(json!({})).await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("session_id"));
+        let result = tool.execute(json!({})).await.unwrap();
+        assert!(!result.success);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("Missing 'session_id'")),
+            "{:?}",
+            result.error
+        );
     }
 
     #[tokio::test]
@@ -1914,7 +1970,7 @@ mod tests {
         let schema = tool.parameters_schema();
         assert!(schema["properties"]["session_id"].is_object());
         assert!(
-            schema["required"]
+            !schema["required"]
                 .as_array()
                 .unwrap()
                 .contains(&json!("session_id"))
@@ -2041,6 +2097,124 @@ mod tests {
             with_tools.output
         );
         assert!(with_tools.output.contains("[user] list the files"));
+    }
+
+    /// Two one-turn sessions, `telegram__alice` owned by `rowan` and
+    /// `telegram__bob` owned by `bob_owner`; returns bob's answer row id.
+    fn two_owner_backend(
+        tmp: &TempDir,
+        bob_owner: &str,
+    ) -> (zeroclaw_infra::session_sqlite::SqliteSessionBackend, i64) {
+        use zeroclaw_infra::session_backend::TranscriptRow;
+
+        let backend = zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path())
+            .expect("sqlite backend");
+        let row = |kind, role: &str, content: &str| TranscriptRow {
+            kind,
+            role: role.into(),
+            content: content.into(),
+            tool_name: None,
+            tool_call_id: None,
+        };
+        let mut bob_answer = 0;
+        for (key, owner, answer) in [
+            ("telegram__alice", "rowan", "alice answer"),
+            ("telegram__bob", bob_owner, "bob answer"),
+        ] {
+            backend.set_session_agent_alias(key, owner).unwrap();
+            let appended = backend
+                .append_turn(
+                    key,
+                    &[
+                        row(RowKind::User, "user", "question"),
+                        row(RowKind::Assistant, "assistant", answer),
+                    ],
+                )
+                .unwrap()
+                .unwrap();
+            bob_answer = appended.last_message_id.unwrap();
+        }
+        (backend, bob_answer)
+    }
+
+    #[tokio::test]
+    async fn history_by_message_id_alone_reads_the_owning_session() {
+        let tmp = TempDir::new().unwrap();
+        let (backend, id) = two_owner_backend(&tmp, "rowan");
+        let tool = SessionsHistoryTool::for_agent(
+            Arc::new(backend),
+            test_security(),
+            SessionOwnershipScope::for_agent("rowan"),
+        );
+
+        let result = tool
+            .execute(json!({"around_message_id": id}))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        assert!(result.output.contains("telegram__bob"), "{}", result.output);
+        assert!(
+            result
+                .output
+                .contains(&format!("[{id}] [assistant] bob answer")),
+            "{}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
+    async fn history_by_message_id_hides_another_agents_message() {
+        let tmp = TempDir::new().unwrap();
+        let (backend, id) = two_owner_backend(&tmp, "other");
+        let tool = SessionsHistoryTool::for_agent(
+            Arc::new(backend),
+            test_security(),
+            SessionOwnershipScope::for_agent("rowan"),
+        );
+
+        let foreign = tool
+            .execute(json!({"around_message_id": id}))
+            .await
+            .unwrap();
+        assert!(!foreign.success);
+        assert_eq!(
+            foreign.error,
+            Some(format!("Message #{id} not found in this agent's sessions."))
+        );
+
+        let missing = id + 1000;
+        let unknown = tool
+            .execute(json!({"around_message_id": missing}))
+            .await
+            .unwrap();
+        assert!(!unknown.success);
+        assert_eq!(
+            unknown.error,
+            Some(format!(
+                "Message #{missing} not found in this agent's sessions."
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn around_message_id_accepts_a_hash_prefixed_string() {
+        let tmp = TempDir::new().unwrap();
+        let (backend, id) = two_owner_backend(&tmp, "rowan");
+        let tool = SessionsHistoryTool::new(Arc::new(backend), test_security());
+
+        let numeric = tool
+            .execute(json!({"session_id": "telegram__bob", "around_message_id": id}))
+            .await
+            .unwrap();
+        let hashed = tool
+            .execute(json!({"session_id": "telegram__bob", "around_message_id": format!("#{id}")}))
+            .await
+            .unwrap();
+
+        assert!(hashed.success, "{:?}", hashed.error);
+        assert_eq!(hashed.output, numeric.output);
+        assert!(hashed.output.contains("bob answer"));
     }
 
     #[tokio::test]

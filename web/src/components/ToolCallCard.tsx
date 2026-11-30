@@ -1,12 +1,15 @@
+import { useState } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import {
   Terminal, FileText, FilePlus, FileEdit, Search, FolderSearch,
   Globe, ExternalLink, Download, Wifi, Database, GitBranch,
-  Image, Camera, Calculator, Wrench, CheckCircle2, Loader2,
+  Image, Camera, Calculator, Wrench, CheckCircle2, Loader2, Check,
 } from 'lucide-react';
 import { Card, Badge } from '@/components/ui';
 import { t } from '@/lib/i18n';
 import { isPendingCall, type ToolCall } from '@/lib/toolCall';
+import { copyText } from '@/lib/clipboard';
+import { formatMessageId, messageTooltip } from '@/lib/messageMeta.logic';
 
 interface ToolCallCardProps {
   toolCall: ToolCall;
@@ -49,6 +52,8 @@ export default function ToolCallCard({ toolCall }: ToolCallCardProps) {
   const Icon = getIcon(toolCall.name);
   // A call whose output is stored on the server is finished, fetched or not.
   const resolved = !isPendingCall(toolCall);
+  const [idCopied, setIdCopied] = useState(false);
+  const rowId = toolCall.rowId;
 
   const argsStr = toolCall.args != null
     ? JSON.stringify(toolCall.args, null, 2)
@@ -58,10 +63,34 @@ export default function ToolCallCard({ toolCall }: ToolCallCardProps) {
   const isInline = output.length <= INLINE_THRESHOLD;
 
   return (
-    <Card padded={false} className="bg-pc-elevated p-3 text-xs">
+    <Card
+      padded={false}
+      className="bg-pc-elevated p-3 text-xs"
+      title={messageTooltip({
+        id: rowId,
+        resultId: toolCall.resultRowId,
+        created: toolCall.createdAt ? new Date(toolCall.createdAt) : undefined,
+      })}
+    >
       <div className="flex items-center gap-2">
         <Icon className="h-4 w-4 flex-shrink-0 text-pc-accent" />
         <span className="font-mono text-pc-text truncate">{toolCall.name}</span>
+        {rowId !== undefined && (
+          <button
+            type="button"
+            onClick={() => {
+              void copyText(formatMessageId(rowId)).then((ok) => {
+                if (!ok) return;
+                setIdCopied(true);
+                setTimeout(() => setIdCopied(false), 2000);
+              });
+            }}
+            aria-label={t('agent.copy_message_id')}
+            className="flex-shrink-0 select-none font-mono text-[10px] leading-none tabular-nums text-pc-text-muted hover:text-pc-text"
+          >
+            {idCopied ? <Check className="h-3 w-3 text-status-success" /> : formatMessageId(rowId)}
+          </button>
+        )}
         <span className="ml-auto flex-shrink-0">
           {resolved ? (
             <Badge tone="ok">

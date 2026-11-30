@@ -15,6 +15,12 @@ export interface ToolCall {
   /** Output stored on the server but not fetched yet: the row holding it.
    *  Only hydrated cards have it; `output` stays undefined until fetched. */
   storedOutput?: { messageId: number; bytes: number; failed?: boolean };
+  /** Stored `tool_call` row id (`sessions.id`), shown as `#id`. */
+  rowId?: number;
+  /** Stored `tool_result` row id. */
+  resultRowId?: number;
+  /** RFC 3339 time the call row was stored. Only hydrated cards have it. */
+  createdAt?: string;
 }
 
 /** Whether the call is still waiting for its result. A call whose output is

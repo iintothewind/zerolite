@@ -2137,6 +2137,7 @@ impl SessionBackend for SqliteSessionBackend {
             )
             .map_err(std::io::Error::other)?;
         let now = Utc::now().to_rfc3339();
+        let mut first_id = None;
         let mut last_id = 0;
         for row in rows {
             let insert = RowInsert {
@@ -2148,6 +2149,7 @@ impl SessionBackend for SqliteSessionBackend {
             };
             last_id = Self::insert_row(&tx, session_key, &insert, turn, &now)
                 .map_err(std::io::Error::other)?;
+            first_id.get_or_insert(last_id);
         }
         let chat_rows = rows.iter().filter(|row| row.kind.is_chat()).count();
         tx.execute(
@@ -2163,6 +2165,7 @@ impl SessionBackend for SqliteSessionBackend {
         tx.commit().map_err(std::io::Error::other)?;
         Ok(Some(AppendedTurn {
             turn: Some(turn),
+            first_message_id: first_id,
             last_message_id: Some(last_id),
         }))
     }
@@ -2303,6 +2306,18 @@ impl SessionBackend for SqliteSessionBackend {
             ),
             params![session_key, message_id],
             read_stored_row,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    fn session_key_of_message(&self, message_id: i64) -> Option<String> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT session_key FROM sessions WHERE id = ?1",
+            params![message_id],
+            |row| row.get(0),
         )
         .optional()
         .ok()
@@ -4541,6 +4556,24 @@ mod tests {
         );
         assert!(!backend.session_exists("ghost"));
         assert!(backend.append_turn("s", &[]).is_err());
+    }
+
+    #[test]
+    fn session_key_of_message_finds_the_owner() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.set_session_agent_alias("a", "default").unwrap();
+        backend.set_session_agent_alias("b", "default").unwrap();
+        let rows = tool_turn("q", "out", "ans");
+
+        backend.append_turn("a", &rows).unwrap().unwrap();
+        let b = backend.append_turn("b", &rows).unwrap().unwrap();
+        let last = b.last_message_id.unwrap();
+
+        assert_eq!(backend.session_key_of_message(last).as_deref(), Some("b"));
+        assert_eq!(backend.session_key_of_message(i64::MAX), None);
+        let span = i64::try_from(rows.len()).unwrap() - 1;
+        assert_eq!(b.first_message_id, Some(last - span));
     }
 
     #[test]

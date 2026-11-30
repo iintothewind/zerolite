@@ -91,6 +91,13 @@
   tier; the approximate tier ranks every match either way (17 ms for 43
   windows at both sizes).
 
+- **R8 — A message id alone is an address.** Row ids are global, so
+  `sessions_history` takes `around_message_id` without `session_id` and
+  finds the owning session (`SessionBackend::session_key_of_message`).
+  Ownership still applies: another agent's id reads as not found. The web
+  chat shows the same id as `#id` on every stored bubble and tool card
+  (`webui.md` behavior 11).
+
 ## Where upstream conflicts
 
 | # | Upstream | ZeroLite (this page) | Grounded in |

@@ -337,6 +337,9 @@ export interface WsMessage {
   /** Stored turn number of the finished turn. Present on `done`, `aborted`
    * and turn `error` frames when the gateway persisted the turn. */
   turn?: number;
+  /** Stored rows of the finished turn, in store order: `{id, kind,
+   * tool_call_id?}`. Present with `turn` when the gateway persisted the turn. */
+  row_ids?: TurnRowId[];
   // Turn boundary (broadcast, session-scoped). See the composer plan.
   model_provider?: string;
   model?: string;
@@ -373,6 +376,13 @@ export type SessionRowKind =
   | "step"
   | "tool_call"
   | "tool_result";
+
+/** One stored row of a turn, as the terminal frame's `row_ids` lists it. */
+export interface TurnRowId {
+  id: number;
+  kind: SessionRowKind;
+  tool_call_id?: string;
+}
 
 /** Row from GET /api/sessions/{id}/messages (a page of whole turns). */
 export interface SessionMessageRow {

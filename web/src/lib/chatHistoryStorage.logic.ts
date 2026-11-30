@@ -1,5 +1,6 @@
 import type { SessionMessageRow } from '../types/api.ts';
 import { generateUUID } from './uuid.ts';
+import { storedRowId } from './messageMeta.logic.ts';
 import { resolveToolResultIndex } from './toolCardMatch.ts';
 import type { ToolCall } from './toolCall.ts';
 export type { ToolCall } from './toolCall.ts';
@@ -16,6 +17,9 @@ export interface PersistedChatBubble {
   toolCall?: ToolCall;
   /** Server turn number the bubble belongs to, when known. */
   turn?: number;
+  /** Stored row id (`sessions.id`), shown as `#id`. Set on hydrated rows
+   *  and from the terminal frame's `row_ids`; absent while unknown. */
+  serverId?: number;
   timestamp: string;
 }
 
@@ -37,7 +41,7 @@ export function mapServerMessagesToPersisted(rows: SessionMessageRow[]): Persist
   const stamped: boolean[] = [];
 
   const push = (bubble: Omit<PersistedChatBubble, 'timestamp'>, row: SessionMessageRow) => {
-    out.push({ ...bubble, turn: row.turn, timestamp: row.created_at ?? '' });
+    out.push({ ...bubble, turn: row.turn, serverId: storedRowId(row.id), timestamp: row.created_at ?? '' });
     stamped.push(row.created_at != null);
   };
 
@@ -65,6 +69,8 @@ export function mapServerMessagesToPersisted(rows: SessionMessageRow[]): Persist
               name: row.tool_name ?? 'tool',
               args: parseToolArgs(row.content),
               id: row.tool_call_id ?? undefined,
+              rowId: storedRowId(row.id),
+              createdAt: row.created_at ?? undefined,
             },
           },
           row,
@@ -78,7 +84,7 @@ export function mapServerMessagesToPersisted(rows: SessionMessageRow[]): Persist
           const existing = out[matchIdx]!;
           out[matchIdx] = {
             ...existing,
-            toolCall: { ...existing.toolCall!, storedOutput, output },
+            toolCall: { ...existing.toolCall!, storedOutput, output, resultRowId: storedRowId(row.id) },
           };
         } else {
           // Orphan result (its call row is missing) — still a card.
@@ -92,6 +98,7 @@ export function mapServerMessagesToPersisted(rows: SessionMessageRow[]): Persist
                 id: row.tool_call_id ?? undefined,
                 storedOutput,
                 output,
+                resultRowId: storedRowId(row.id),
               },
             },
             row,
@@ -121,6 +128,7 @@ export function persistedToUiMessages(
   local?: boolean;
   toolCall?: ToolCall;
   turn?: number;
+  serverId?: number;
   timestamp: Date;
 }> {
   return rows.map((m) => ({
@@ -132,6 +140,7 @@ export function persistedToUiMessages(
     local: m.local,
     toolCall: m.toolCall,
     turn: m.turn,
+    serverId: m.serverId,
     timestamp: new Date(m.timestamp),
   }));
 }
@@ -147,6 +156,7 @@ export function uiMessagesToPersisted(
     ephemeral?: boolean;
     toolCall?: ToolCall;
     turn?: number;
+    serverId?: number;
     timestamp: Date;
   }>,
 ): PersistedChatBubble[] {
@@ -169,6 +179,7 @@ export function uiMessagesToPersisted(
       local: m.local,
       toolCall: m.toolCall,
       turn: m.turn,
+      serverId: m.serverId,
       timestamp: m.timestamp.toISOString(),
     }));
 }

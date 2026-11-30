@@ -1538,6 +1538,30 @@ fn transcript_rows(new_messages: &[zeroclaw_providers::ConversationMessage]) -> 
     rows
 }
 
+/// `[{id, kind, tool_call_id?}]` for the rows `persist_turn` just wrote, in
+/// store order. `None` when nothing was stored, the backend has no ids, or
+/// the id span does not match the row count.
+fn turn_row_ids(rows: &[TranscriptRow], appended: Option<AppendedTurn>) -> Option<serde_json::Value> {
+    let appended = appended?;
+    let first = appended.first_message_id?;
+    let last = appended.last_message_id?;
+    if usize::try_from(last - first + 1).ok() != Some(rows.len()) {
+        return None;
+    }
+    let entries = rows
+        .iter()
+        .zip(first..)
+        .map(|(row, id)| {
+            let mut entry = serde_json::json!({"id": id, "kind": row.kind.as_str()});
+            if let Some(call_id) = &row.tool_call_id {
+                entry["tool_call_id"] = serde_json::Value::from(call_id.as_str());
+            }
+            entry
+        })
+        .collect();
+    Some(serde_json::Value::Array(entries))
+}
+
 /// Chat rows the agent still holds after the turn — its durable context —
 /// excluding the breadcrumb, which is a flag in the store, not a row.
 fn retained_chat_rows(
@@ -2871,6 +2895,7 @@ async fn process_chat_message(
 
     if was_cancelled {
         let mut appended = None;
+        let mut row_ids = None;
         if let Some(backend) = &state.session_backend
             && backend.session_exists(session_key)
         {
@@ -2918,10 +2943,14 @@ async fn process_chat_message(
                 // agent's chat messages and the context rows then agree again.
                 persisted_watermark.last_id = None;
             }
+            row_ids = turn_row_ids(&rows, appended);
         }
 
         // Inform the client the turn was aborted
-        let aborted = aborted_frame(&usage_fold, appended.and_then(|a| a.turn));
+        let mut aborted = aborted_frame(&usage_fold, appended.and_then(|a| a.turn));
+        if let Some(ids) = row_ids {
+            aborted["row_ids"] = ids;
+        }
         let _ = sender.send(Message::Text(aborted.to_string().into())).await;
 
         if let Some(ref backend) = state.session_backend
@@ -2966,13 +2995,14 @@ async fn process_chat_message(
 
     match result {
         Ok(outcome) => {
+            let rows = transcript_rows(&outcome.new_messages);
             let appended = state.session_backend.as_ref().and_then(|backend| {
                 let crumb = agent.history_has_trim_breadcrumb();
                 persist_turn(
                     backend.as_ref(),
                     &state.session_queue,
                     session_key,
-                    &transcript_rows(&outcome.new_messages),
+                    &rows,
                     retained_chat_rows(agent.history(), crumb),
                     crumb,
                     persisted_watermark,
@@ -3119,7 +3149,10 @@ async fn process_chat_message(
             // transcript. Privacy: only the model names cross the wire — the
             // classifier `category` (and any refusal explanation) never do.
             let safeguard_notice = outcome.safeguard_fallback.as_ref();
-            let done = build_done_frame_json(&meta, &usage_by_provider_vec);
+            let mut done = build_done_frame_json(&meta, &usage_by_provider_vec);
+            if let Some(ids) = turn_row_ids(&rows, appended) {
+                done["row_ids"] = ids;
+            }
             for frame in success_terminal_ws_frames(safeguard_notice, done)
                 .into_iter()
                 .chain(output_truncated_frame.take())
@@ -3163,13 +3196,14 @@ async fn process_chat_message(
             );
         }
         Err(e) => {
+            let rows = transcript_rows(&e.new_messages);
             let appended = state.session_backend.as_ref().and_then(|backend| {
                 let crumb = agent.history_has_trim_breadcrumb();
                 persist_turn(
                     backend.as_ref(),
                     &state.session_queue,
                     session_key,
-                    &transcript_rows(&e.new_messages),
+                    &rows,
                     retained_chat_rows(agent.history(), crumb),
                     crumb,
                     persisted_watermark,
@@ -3195,6 +3229,7 @@ async fn process_chat_message(
                 &e.error,
                 user_message.as_deref(),
                 appended.and_then(|a| a.turn),
+                turn_row_ids(&rows, appended),
             )
             .await;
 
@@ -3262,6 +3297,7 @@ async fn send_ws_turn_failure<S>(
     error: &anyhow::Error,
     user_message: Option<&str>,
     turn: Option<i64>,
+    row_ids: Option<serde_json::Value>,
 ) -> serde_json::Value
 where
     S: futures_util::Sink<Message> + Unpin,
@@ -3269,6 +3305,9 @@ where
     let mut frame = ws_turn_failure_frame(&error.to_string(), user_message, user_message.is_some());
     if let Some(turn) = turn {
         frame["turn"] = serde_json::Value::from(turn);
+    }
+    if let Some(ids) = row_ids {
+        frame["row_ids"] = ids;
     }
     let _ = sender.send(Message::Text(frame.to_string().into())).await;
     frame
@@ -5374,6 +5413,13 @@ data: {\"type\":\"message_stop\"}\n\n",
         );
         assert!(page.iter().all(|row| row.turn == 1));
         assert_eq!(page[1].content, PARKED_TURN_RESPONSE);
+        assert_eq!(
+            done["row_ids"],
+            serde_json::json!([
+                {"id": page[0].message_id, "kind": "user"},
+                {"id": page[1].message_id, "kind": "assistant"}
+            ])
+        );
         let first_last_id = fixture.backend.last_message_id(&session_key).unwrap();
 
         let done = run_turn_to_done(&mut fixture, &mut client, "second").await;

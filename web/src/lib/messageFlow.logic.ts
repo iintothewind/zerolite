@@ -37,6 +37,9 @@ export interface FlowMessage {
   segments?: TurnSegments;
   /** Server turn number, when known. */
   turn?: number;
+  /** Stored row id (`sessions.id`), shown as `#id`. Set on hydrated rows
+   *  and from the terminal frame's `row_ids`; absent while unknown. */
+  serverId?: number;
 }
 
 export type RenderBlock =

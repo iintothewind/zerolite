@@ -5,6 +5,7 @@ import type {
   PendingQuestion,
   SessionMessageResponse,
   SessionMessagesResponse,
+  TurnRowId,
   WsMessage,
 } from '@/types/api';
 import {
@@ -56,6 +57,7 @@ import {
   questionFromFrame,
 } from '@/lib/pendingQuestions.logic';
 import { emptyLiveTurn, type LiveTurn, type TurnSegments } from '@/lib/turnSegments';
+import { firstRowIdOfKind, lastRowIdOfKind, stampToolRowIds } from '@/lib/messageMeta.logic';
 import { resolveToolResultIndex } from '@/lib/toolCardMatch';
 import {
   errorEndsTurn,
@@ -120,6 +122,9 @@ export interface ChatMessage {
   /** Server turn number: set on hydrated rows and stamped from the terminal
    *  frame of a turn finished on this page. Undefined while unknown. */
   turn?: number;
+  /** Stored row id (`sessions.id`), shown as `#id`. Set on hydrated rows
+   *  and from the terminal frame's `row_ids`; absent while unknown. */
+  serverId?: number;
 }
 
 /**
@@ -673,17 +678,24 @@ export function AgentProvider({
    *  the trajectory, or a trajectory carrier (empty content + segments) when the
    *  turn produced no answer. `turn` is the stored turn number from the
    *  terminal frame: it lands on the committed bubble and on the turn's user
-   *  bubble, even when nothing else is committed. */
+   *  bubble, even when nothing else is committed. `rowIds` (the frame's
+   *  `row_ids`) gives those bubbles and the trajectory's tool cards their
+   *  stored row ids. */
   const commitTurn = useCallback(
     (
       bubble: { content: string; thinking?: string } | null,
       segments: TurnSegments,
       turn?: number,
+      rowIds?: readonly TurnRowId[],
     ) => {
       // An empty group would show a header reading `0 次工具调用`.
-      const trajectory = segments.steps.length > 0 ? segments : undefined;
+      const trajectory = segments.steps.length > 0
+        ? (rowIds ? stampToolRowIds(segments, rowIds) : segments)
+        : undefined;
       const committed = bubble || trajectory;
       if (!committed && turn === undefined) return;
+      const userServerId = rowIds ? firstRowIdOfKind(rowIds, 'user') : undefined;
+      const answerServerId = bubble && rowIds ? lastRowIdOfKind(rowIds, 'assistant') : undefined;
       localMessageMutationVersionRef.current += 1;
       setMessages((prev) => {
         let next = prev;
@@ -697,7 +709,7 @@ export function AgentProvider({
           }
           if (userIndex !== -1) {
             next = [...prev];
-            next[userIndex] = { ...prev[userIndex]!, turn };
+            next[userIndex] = { ...prev[userIndex]!, turn, serverId: userServerId };
           }
         }
         if (!committed) return next;
@@ -712,6 +724,7 @@ export function AgentProvider({
             timestamp: new Date(),
             segments: trajectory,
             turn,
+            serverId: answerServerId,
           },
         ];
       });
@@ -859,15 +872,15 @@ export function AgentProvider({
         if (outcome?.kind === 'commit') {
           // `commit` includes reasoning-only turns: empty content but present
           // thinking, so the turn renders instead of vanishing silently.
-          commitTurn({ content: outcome.content, thinking: outcome.thinking }, segments, msg.turn);
+          commitTurn({ content: outcome.content, thinking: outcome.thinking }, segments, msg.turn, msg.row_ids);
         } else if (outcome?.kind === 'skip') {
           // Ended on a tool call: no answer, the trajectory is the record.
-          commitTurn(null, segments, msg.turn);
+          commitTurn(null, segments, msg.turn, msg.row_ids);
         } else if (outcome?.kind === 'diagnostic') {
           // Clean completion with nothing at all — surface a one-off notice so
           // the turn does not disappear. Mirrors zerocode's zc-turn-no-output
           // fallback (#8779). The turn number still lands on its user bubble.
-          commitTurn(null, segments, msg.turn);
+          commitTurn(null, segments, msg.turn, msg.row_ids);
           localMessageMutationVersionRef.current += 1;
           setMessages((prev) => [
             ...prev,
@@ -1148,6 +1161,7 @@ export function AgentProvider({
             : { content: marker },
           segments,
           msg.turn,
+          msg.row_ids,
         );
         setTyping(false);
         setPendingApproval(null);
@@ -1161,7 +1175,7 @@ export function AgentProvider({
         if (perSocket && msg.code === 'CONVERSATION_LIMIT') break;
         // The trajectory lands before the error bubble it explains.
         const { segments } = foldTurnStream({ type: 'error' });
-        commitTurn(null, segments, msg.turn);
+        commitTurn(null, segments, msg.turn, msg.row_ids);
         const friendlyMessage = msg.code === 'TURN_RESULT_LOST'
           ? t('agent.turn_result_lost')
           : friendlyAgentError(msg.message);

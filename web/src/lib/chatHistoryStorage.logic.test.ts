@@ -64,6 +64,24 @@ test('mapServerMessagesToPersisted folds kind rows into bubbles and cards', () =
   assert.ok(bubbles.every((b) => b.timestamp === at));
 });
 
+test('hydrated bubbles and cards keep their stored row ids', () => {
+  const at = '2026-11-10T01:02:03.000Z';
+  const bubbles = mapServerMessagesToPersisted([
+    row({ id: 5, kind: 'user', content: 'q' }),
+    row({ id: 6, kind: 'tool_call', content: '{}', tool_name: 'shell', tool_call_id: 'c1', created_at: at }),
+    row({ id: 7, kind: 'tool_result', content: 'out', tool_name: 'shell', tool_call_id: 'c1' }),
+    row({ id: 8, kind: 'assistant', content: 'a' }),
+    row({ id: 0, kind: 'assistant', content: 'jsonl' }),
+  ]);
+
+  assert.equal(bubbles[0]!.serverId, 5);
+  assert.equal(bubbles[1]!.toolCall!.rowId, 6);
+  assert.equal(bubbles[1]!.toolCall!.resultRowId, 7);
+  assert.equal(bubbles[1]!.toolCall!.createdAt, at);
+  assert.equal(bubbles[2]!.serverId, 8);
+  assert.equal(bubbles[3]!.serverId, undefined);
+});
+
 test('an orphan tool_result still becomes a card', () => {
   const bubbles = mapServerMessagesToPersisted([
     row({
