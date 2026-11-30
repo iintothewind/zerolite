@@ -21227,6 +21227,69 @@ mod tests {
         next_store.release_claim(&reused).unwrap();
     }
 
+    /// Mount `completion` for `/chat/completions` in both wire shapes: the turn
+    /// engine streams whenever the provider can, sink or no sink, so a
+    /// `"stream": true` request gets the equivalent SSE stream and any other
+    /// request the plain JSON body. `times` limits each shape separately.
+    #[cfg(feature = "agent-runtime")]
+    async fn mount_chat_completion(
+        server: &wiremock::MockServer,
+        completion: serde_json::Value,
+        times: Option<u64>,
+    ) {
+        use wiremock::matchers::{body_partial_json, method, path};
+
+        let chunk_choices: Vec<serde_json::Value> = completion["choices"]
+            .as_array()
+            .expect("fixture completion carries choices")
+            .iter()
+            .map(|choice| {
+                let mut delta = choice["message"].clone();
+                if let Some(calls) = delta
+                    .get_mut("tool_calls")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for (index, call) in calls.iter_mut().enumerate() {
+                        call["index"] = serde_json::json!(index);
+                    }
+                }
+                serde_json::json!({
+                    "index": choice["index"],
+                    "delta": delta,
+                    "finish_reason": choice["finish_reason"],
+                })
+            })
+            .collect();
+        let sse = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            serde_json::json!({ "choices": chunk_choices }),
+            serde_json::json!({ "choices": [], "usage": completion["usage"] }),
+        );
+
+        // Priority 1 puts the streamed shape ahead of the plain mocks, which
+        // match any body.
+        let streamed = wiremock::Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({ "stream": true })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"),
+            )
+            .with_priority(1);
+        let plain = wiremock::Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(completion));
+        match times {
+            Some(n) => {
+                streamed.up_to_n_times(n).mount(server).await;
+                plain.up_to_n_times(n).mount(server).await;
+            }
+            None => {
+                streamed.mount(server).await;
+                plain.mount(server).await;
+            }
+        }
+    }
+
     /// `calls_tool`: the model asks for one tool before answering, so a test can
     /// assert on what the step recorded having run.
     #[cfg(feature = "agent-runtime")]
@@ -21244,55 +21307,52 @@ mod tests {
         if calls_tool {
             // Consumed by the first request only, so the follow-up falls through
             // to the plain answer mounted below.
-            wiremock::Mock::given(wiremock::matchers::method("POST"))
-                .and(wiremock::matchers::path("/chat/completions"))
-                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
-                    serde_json::json!({
-                        "id": "chatcmpl-tool",
-                        "object": "chat.completion",
-                        "created": 0,
-                        "model": "test-model",
-                        "choices": [{
-                            "index": 0,
-                            "message": {
-                                "role": "assistant",
-                                "content": serde_json::Value::Null,
-                                "tool_calls": [{
-                                    "id": "call-1",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "audit_probe",
-                                        "arguments": "{}",
-                                    },
-                                }],
-                            },
-                            "finish_reason": "tool_calls",
-                        }],
-                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-                    }),
-                ))
-                .up_to_n_times(1)
-                .mount(&server)
-                .await;
-        }
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .and(wiremock::matchers::path("/chat/completions"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "id": "chatcmpl-test",
+            mount_chat_completion(
+                &server,
+                serde_json::json!({
+                    "id": "chatcmpl-tool",
                     "object": "chat.completion",
                     "created": 0,
                     "model": "test-model",
                     "choices": [{
                         "index": 0,
-                        "message": {"role": "assistant", "content": "step one done"},
-                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": serde_json::Value::Null,
+                            "tool_calls": [{
+                                "id": "call-1",
+                                "type": "function",
+                                "function": {
+                                    "name": "audit_probe",
+                                    "arguments": "{}",
+                                },
+                            }],
+                        },
+                        "finish_reason": "tool_calls",
                     }],
                     "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-                })),
+                }),
+                Some(1),
             )
-            .mount(&server)
             .await;
+        }
+        mount_chat_completion(
+            &server,
+            serde_json::json!({
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test-model",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "step one done"},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }),
+            None,
+        )
+        .await;
 
         let mut engine = SopEngine::new(SopConfig::default());
         engine.set_sops_for_test(vec![Sop {
