@@ -508,7 +508,7 @@ mod tests {
         assert!(output.contains("[REDACTED]"));
         assert!(!output.contains(secret));
         assert!(output.chars().count() <= MAX_STEP_LOG_OUTPUT_CHARS + 64);
-        assert!(output.contains("truncated"));
+        assert!(output.contains("bytes omitted"));
 
         zeroclaw_log::clear_broadcast_hook();
     }

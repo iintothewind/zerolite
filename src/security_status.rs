@@ -570,7 +570,8 @@ mod tests {
 
         let report = build_report(&config, "ops").expect("agent report");
 
-        assert_eq!(report.workspace.read_only_roots_count, 2);
+        // Includes the agent's own tool-output spill dir.
+        assert_eq!(report.workspace.read_only_roots_count, 3);
         assert_eq!(report.workspace.write_only_roots_count, 1);
         assert_eq!(report.workspace.read_write_roots_count, 0);
     }
