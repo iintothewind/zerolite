@@ -59,7 +59,8 @@ The script already fingerprints the dashboard. Manual checks:
 file dist/bin/aarch64-unknown-linux-gnu/zeroclaw
 # ELF 64-bit LSB pie executable, ARM aarch64, … ld-linux-aarch64.so.1
 
-docker run --rm -v "$PWD":/build -w /build rust:1-bookworm \
+. scripts/dev/lib/host-env.sh   # Git Bash needs a C:/… bind source
+docker run --rm -v "$(zc_docker_path "$PWD")":/build -w /build rust:1-bookworm \
   readelf -V dist/bin/aarch64-unknown-linux-gnu/zeroclaw \
   | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1
 # expect: GLIBC_2.34 (Raspberry Pi OS has glibc 2.36+, Ubuntu 24.04 has 2.39)
@@ -83,9 +84,11 @@ systemctl start zeroclaw
 
 Install where `which zeroclaw` resolves (usually `~/.cargo/bin`, **not** `/usr/local/bin`), then hard-refresh the browser. With `embedded-web` there is no separate `web/dist` tree to sync: embedded assets win for `/_app/*` even when `gateway.web_dist_dir` is set (`crates/zeroclaw-gateway/src/static_files.rs`).
 
-## Windows
+## Windows Git Bash and Linux hosts
 
-Run under Git Bash, never WSL: WSL and Git Bash hand Docker different repo paths. `build-cli-local.cmd` launches Git Bash and clears `CARGO_TARGET_DIR`. The `.sh` re-execs under Git Bash when started from WSL, unsets `CARGO_TARGET_DIR` so `collect-dist` reads the tree Docker wrote, and sets `MSYS_NO_PATHCONV=1` / `MSYS2_ARG_CONV_EXCL='*'` so `-w /build` is not rewritten to a host path.
+The same script runs under Windows Git Bash and Linux/macOS bash with no edits: `scripts/dev/lib/host-env.sh` detects the host (`ZC_HOST_KIND`: `gitbash`, `wsl`, `linux`, `macos`) and the build prints it with the mount path as `host: …, docker mount: …`. Under Git Bash it converts the repo path to `C:/…` for `docker run -v` (`cygpath -m`) and sets `MSYS_NO_PATHCONV=1` / `MSYS2_ARG_CONV_EXCL='*'` so `-w /build` is not rewritten to a host path; a Git Bash `/c/…` bind source would mount an empty directory inside the Docker VM. On Linux the container hands written files back to the caller.
+
+Run under Git Bash, never WSL: WSL and Git Bash hand Docker different repo paths. `build-cli-local.cmd` launches Git Bash and clears `CARGO_TARGET_DIR`. The `.sh` re-execs under Git Bash when started from WSL, and unsets `CARGO_TARGET_DIR` so `collect-dist` reads the tree Docker wrote.
 
 ## Local vs CI
 
@@ -104,7 +107,8 @@ Run under Git Bash, never WSL: WSL and Git Bash hand Docker different repo paths
 | WebUI unchanged after binary deploy | Built **without** `embedded-web`; device still serves the old `web_dist_dir` | Use `scripts/dev/build-cli-local.sh` only |
 | WebUI still stale despite embed | Stale `web/dist`, or gateway not cleaned | Do not use `--skip-web`; let the script wipe, rebuild and `cargo clean -p zeroclaw-gateway` |
 | Script: fingerprint assert failed | Embed path broken or stale `web/dist` | Check `--features embedded-web`; read the printed embedded list and `dist/bin/<triple>/fingerprint-report.txt` |
-| Container: `working directory … is invalid` | MSYS path rewrite on Git Bash | Use the script (sets `MSYS_NO_PATHCONV`), or export it yourself |
+| Container: `working directory … is invalid` | MSYS path rewrite on Git Bash | Use the script, or source `scripts/dev/lib/host-env.sh` before a hand-run `docker run` |
+| Container: `ENOENT … /build/web/package.json`, or an empty `/build` | Git Bash `/c/…` path used as the bind source | Use the script; by hand, pass `$(zc_docker_path "$PWD")` from `scripts/dev/lib/host-env.sh` |
 | `docker run` mounts an empty or wrong repo | WSL bash, not Git Bash | Use `scripts\dev\build-cli-local.cmd`, or let the `.sh` re-exec under Git Bash |
 | `build dir not found: …\cursor-sandbox-cache\…\cargo-target` | Host `CARGO_TARGET_DIR` differs from Docker's `$REPO_ROOT/target` | The script unsets it; `collect-dist` also falls back to repo `target/` |
 | `cargo web build` fails | OpenAPI / `openapi-typescript` step | Never substitute `cd web && npm run build` |

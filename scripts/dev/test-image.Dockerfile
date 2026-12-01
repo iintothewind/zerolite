@@ -6,8 +6,10 @@
 #
 #   docker build -f scripts/dev/test-image.Dockerfile -t zeroclaw-test .
 #
-#   MSYS_NO_PATHCONV=1 docker run --rm \
-#     -v "$PWD:/work" -v "$HOME/.cargo:/cargo-host" \
+#   . scripts/dev/lib/host-env.sh   # Git Bash: C:/… bind paths, MSYS off
+#   docker run --rm \
+#     -v "$(zc_docker_path "$PWD"):/work" \
+#     -v "$(zc_docker_path "$HOME/.cargo"):/cargo-host" \
 #     -e CARGO_HOME=/cargo-host -e CARGO_TARGET_DIR=/work/target-docker \
 #     -w /work zeroclaw-test \
 #     cargo test -p zeroclaw-runtime --lib -- --test-threads=1

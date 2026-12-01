@@ -31,6 +31,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
+. "$REPO_ROOT/scripts/dev/lib/host-env.sh"
+DOCKER_REPO_ROOT="$(zc_docker_path "$REPO_ROOT")"
 
 removed_any=0
 
@@ -61,9 +63,8 @@ _reclaim_rm_in_container() {
     return 1
   fi
   echo "    (still there after the host-side rm — removing $rel from inside $image)"
-  # MSYS_NO_PATHCONV: Git Bash must not rewrite /work/<rel> into a Windows path.
-  MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' docker run --rm \
-    -v "$REPO_ROOT:/work" -w /work "$image" \
+  docker run --rm \
+    -v "$DOCKER_REPO_ROOT:/work" -w /work "$image" \
     rm -rf -- "/work/$rel" >/dev/null 2>&1 || true
   [ ! -e "$path" ]
 }

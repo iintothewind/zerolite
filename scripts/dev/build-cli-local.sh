@@ -46,22 +46,18 @@
 #
 # Docs: docs/maintainers/build-cli-local.md
 #
-# Windows: always run under Git Bash (not WSL). Docker volume mounts from WSL
-# and Git Bash diverge, and the repo path must be the one Docker Desktop
-# shares. Re-exec before `set -euo` so a missing Git Bash still prints a clear
-# error.
-_zc_already_git_bash() {
-  case "$(uname -s 2>/dev/null || true)" in
-    MINGW*|MSYS*|CYGWIN*) return 0 ;;
-  esac
-  return 1
-}
+# Host detection (Git Bash vs Linux/macOS vs WSL) lives in lib/host-env.sh:
+# it picks the Docker bind-source path form and the MSYS settings, so the
+# same script runs unchanged under Windows Git Bash and Linux bash.
+#
+# WSL re-execs under Git Bash: Docker volume mounts from WSL and Git Bash
+# diverge, and the repo path must be the one Docker Desktop shares. Re-exec
+# before `set -euo` so a missing Git Bash still prints a clear error.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/host-env.sh"
 
 _zc_needs_git_bash() {
-  _zc_already_git_bash && return 1
-  if [ -n "${WSL_DISTRO_NAME:-}${WSL_INTEROP:-}" ]; then
-    return 0
-  fi
+  [ "$ZC_HOST_KIND" = gitbash ] && return 1
+  [ "$ZC_HOST_KIND" = wsl ] && return 0
   case "${OS:-}" in
     Windows_NT) return 0 ;;
   esac
@@ -155,6 +151,7 @@ fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
+DOCKER_REPO_ROOT="$(zc_docker_path "$REPO_ROOT")"
 
 # Docker mounts REPO_ROOT and writes into $REPO_ROOT/target. Cursor (and
 # similar) sandboxes inject CARGO_TARGET_DIR elsewhere; host cargo + collect
@@ -250,10 +247,6 @@ case "$TARGET" in
     ;;
 esac
 
-# Git Bash on Windows rewrites /build unless path conversion is disabled.
-export MSYS_NO_PATHCONV=1
-export MSYS2_ARG_CONV_EXCL='*'
-
 # The web build needs Node in the image, at the major .nvmrc names. A local
 # copy of the default tag from before Node was baked in still resolves, so a
 # miss re-pulls once before failing.
@@ -291,9 +284,11 @@ fi
 # hand them back to the caller; Docker Desktop's Windows/macOS mounts already
 # map ownership to the host user.
 HOST_OWNER=""
-if ! _zc_already_git_bash && [ "$(uname -s)" = "Linux" ]; then
+if [ "$ZC_HOST_KIND" = linux ]; then
   HOST_OWNER="$(id -u):$(id -g)"
 fi
+
+step "host: $ZC_HOST_KIND, docker mount: $DOCKER_REPO_ROOT -> /build"
 
 step "docker build ($TARGET, features=$FEATURES, web=$([ "$SKIP_WEB" -eq 1 ] && echo skip || echo rebuild)) via $RUST_IMAGE"
 
@@ -306,7 +301,7 @@ step "docker build ($TARGET, features=$FEATURES, web=$([ "$SKIP_WEB" -eq 1 ] && 
 # that resume from the npm cache volume. `cargo web build` then finds the
 # tree current and skips its own install.
 docker run --rm \
-  -v "$REPO_ROOT:/build" \
+  -v "$DOCKER_REPO_ROOT:/build" \
   -v zeroclaw-web-node-modules:/build/web/node_modules \
   -v zeroclaw-npm-cache:/root/.npm \
   -w /build \
@@ -388,7 +383,7 @@ _ZC_SCAN="$(mktemp "${TMPDIR:-/tmp}/zeroclaw-fingerprint-strings.XXXXXX")"
 if command -v strings >/dev/null 2>&1; then
   strings "$BIN" > "$_ZC_SCAN"
 else
-  docker run --rm -v "$REPO_ROOT:/build" -w /build "$RUST_IMAGE" \
+  docker run --rm -v "$DOCKER_REPO_ROOT:/build" -w /build "$RUST_IMAGE" \
     bash -c "strings \"$BIN\"" > "$_ZC_SCAN"
 fi
 
@@ -444,7 +439,7 @@ if command -v sha256sum >/dev/null 2>&1; then
 elif command -v shasum >/dev/null 2>&1; then
   SUM="$(shasum -a 256 "$DIST_BIN")"
 else
-  SUM="$(docker run --rm -v "$REPO_ROOT:/build" -w /build "$RUST_IMAGE" sha256sum "$DIST_BIN")"
+  SUM="$(docker run --rm -v "$DOCKER_REPO_ROOT:/build" -w /build "$RUST_IMAGE" sha256sum "$DIST_BIN")"
 fi
 
 # ── 7. Reclaim disk after a successful collect ────────────────────────────
