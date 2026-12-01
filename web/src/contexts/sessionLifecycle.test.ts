@@ -151,8 +151,8 @@ const { deleteSession, HttpError, ApiError } = await import('@/lib/api');
 const { DraftContext } = await import('@/hooks/useDraft');
 const { AgentChatInner } = await import('@/pages/AgentChat');
 const { MemoryRouter } = await import('react-router-dom');
-const { setOidcSession } = await import('../lib/auth.ts');
-const { loadChatHistory, saveChatHistory } = await import('../lib/chatHistoryStorage.ts');
+const { setOidcSession } = await import('@/lib/auth');
+const { loadChatHistory, saveChatHistory } = await import('@/lib/chatHistoryStorage');
 
 class Deferred<T> {
   readonly promise: Promise<T>;
