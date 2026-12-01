@@ -127,7 +127,10 @@ pub fn canonical_china_provider_name(name: &str) -> Option<&'static str> {
 }
 
 pub fn family_honors_wire_api(family: &str) -> bool {
-    matches!(family, "openai" | "llamacpp" | "custom")
+    matches!(
+        family,
+        "openai" | "llamacpp" | "custom" | "opencode" | "xai"
+    )
 }
 
 #[cfg(test)]
@@ -316,7 +319,7 @@ mod tests {
 
     #[test]
     fn wire_api_honored_only_by_byo_endpoint_families() {
-        for family in ["openai", "llamacpp", "custom"] {
+        for family in ["openai", "llamacpp", "custom", "opencode", "xai"] {
             assert!(family_honors_wire_api(family), "{family} honors wire_api");
         }
         for family in [

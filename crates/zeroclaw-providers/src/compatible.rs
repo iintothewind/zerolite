@@ -911,29 +911,10 @@ impl OpenAiCompatibleBuilder {
             .native_tool_calling_override
             .unwrap_or(!self.merge_system_into_user);
         // Read the PEM bytes now so later HTTP clients incur no per-request I/O.
-        // A read error is logged at WARN and TLS falls back to system roots —
-        // preserving the established warning-and-fallback semantics.
-        let tls_ca_cert_pem =
-            self.tls_ca_cert_path
-                .as_deref()
-                .and_then(|path| match std::fs::read(path) {
-                    Ok(bytes) => Some(bytes),
-                    Err(e) => {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(
-                                ::serde_json::json!({"path": path, "error": format!("{}", e)})
-                            ),
-                            "Failed to read CA certificate file — TLS will use system roots"
-                        );
-                        None
-                    }
-                });
+        let tls_ca_cert_pem = self
+            .tls_ca_cert_path
+            .as_deref()
+            .and_then(read_tls_ca_cert_pem);
         let deepseek_contract =
             OpenAiCompatibleModelProvider::targets_deepseek_contract(&name, &base_url);
         let extra_body = match self.thinking_enabled {
@@ -1084,24 +1065,6 @@ impl OpenAiCompatibleModelProvider {
             auth_profile_override: None,
         }
     }
-    /// Add the configured custom CA certificate to a reqwest builder.
-    /// The PEM bytes were loaded at construction, so this performs no disk I/O.
-    fn add_tls_cert_to_builder(&self, builder: ClientBuilder) -> ClientBuilder {
-        if let Some(ref pem) = self.tls_ca_cert_pem {
-            match reqwest::Certificate::from_pem(pem) {
-                Ok(cert) => return builder.add_root_certificate(cert),
-                Err(e) => ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                    "Failed to parse CA certificate — TLS will use system roots"
-                ),
-            }
-        }
-        builder
-    }
-
     /// Collect all `system` role messages and keep them in a provider-safe
     /// shape. Strict OpenAI-compatible endpoints accept a leading system
     /// message but reject system messages later in the history.
@@ -1204,7 +1167,7 @@ impl OpenAiCompatibleModelProvider {
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .default_headers(headers);
             let builder = self.restrict_redirects(builder, &endpoint);
-            let builder = self.add_tls_cert_to_builder(builder);
+            let builder = add_tls_ca_cert(builder, self.tls_ca_cert_pem.as_deref());
             let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
                 builder,
                 "model_provider.compatible",
@@ -1279,7 +1242,7 @@ impl OpenAiCompatibleModelProvider {
                 .read_timeout(super::stream_idle_timeout(self.timeout_secs).duration())
                 .default_headers(headers);
             let builder = self.restrict_redirects(builder, &endpoint);
-            let builder = self.add_tls_cert_to_builder(builder);
+            let builder = add_tls_ca_cert(builder, self.tls_ca_cert_pem.as_deref());
             let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
                 builder,
                 "provider.compatible",
@@ -2378,6 +2341,43 @@ fn interrupted_finish_message(model_provider: &str, reason: &str) -> String {
     format!(
         "{model_provider} stopped generating before the reply was complete (finish_reason: {reason})"
     )
+}
+
+/// Read a custom CA certificate PEM file. A read error is logged at WARN and
+/// TLS falls back to system roots.
+pub(crate) fn read_tls_ca_cert_pem(path: &str) -> Option<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"path": path, "error": format!("{}", e)})),
+                "Failed to read CA certificate file — TLS will use system roots"
+            );
+            None
+        }
+    }
+}
+
+/// Add a custom CA certificate (PEM bytes loaded at construction) to a
+/// reqwest builder. A parse error is logged at WARN and TLS falls back to
+/// system roots.
+pub(crate) fn add_tls_ca_cert(builder: ClientBuilder, pem: Option<&[u8]>) -> ClientBuilder {
+    if let Some(pem) = pem {
+        match reqwest::Certificate::from_pem(pem) {
+            Ok(cert) => return builder.add_root_certificate(cert),
+            Err(e) => ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                "Failed to parse CA certificate — TLS will use system roots"
+            ),
+        }
+    }
+    builder
 }
 
 fn record_output_truncated(model_provider: Option<&str>, reason: &str, streaming: bool) {

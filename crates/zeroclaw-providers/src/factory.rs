@@ -371,16 +371,23 @@ pub fn apply_compat_options(
         b = b.extra_body(extra);
     }
     let p = b.build();
+    warn_non_object_body_extras(&p.alias, opts);
+    Box::new(p)
+}
+
+/// WARN when `provider_extra` / `chat_template_kwargs` is not a JSON object;
+/// `merge_extra_body` drops such values.
+fn warn_non_object_body_extras(alias: &str, opts: &ModelProviderRuntimeOptions) {
     if let Some(extra) = &opts.provider_extra
         && !extra.is_object()
     {
-        let config_path = format!("[providers.models.{}].provider_extra", p.alias);
+        let config_path = format!("[providers.models.{alias}].provider_extra");
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                 .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                 .with_attrs(::serde_json::json!({
-                    "alias": p.alias,
+                    "alias": alias,
                     "config_path": &config_path,
                 })),
             "provider_extra must be a JSON object (use TOML inline \
@@ -390,20 +397,19 @@ pub fn apply_compat_options(
     if let Some(kwargs) = &opts.chat_template_kwargs
         && !kwargs.is_object()
     {
-        let config_path = format!("[providers.models.{}].chat_template_kwargs", p.alias);
+        let config_path = format!("[providers.models.{alias}].chat_template_kwargs");
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                 .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                 .with_attrs(::serde_json::json!({
-                    "alias": p.alias,
+                    "alias": alias,
                     "config_path": &config_path,
                 })),
             "chat_template_kwargs must be a JSON object (use TOML inline \
              table syntax). Got: {kwargs}. Config path: {config_path}",
         );
     }
-    Box::new(p)
 }
 
 fn build_responses_provider_if_requested(
@@ -435,6 +441,16 @@ fn build_responses_provider_if_requested(
     if !opts.extra_headers.is_empty() {
         builder = builder.extra_headers(opts.extra_headers.clone());
     }
+    if let Some(cert_path) = &opts.tls_ca_cert_path {
+        builder = builder.tls_ca_cert_path(cert_path);
+    }
+    if let Some(extra) = merge_extra_body(
+        opts.provider_extra.as_ref(),
+        opts.chat_template_kwargs.as_ref(),
+    ) {
+        builder = builder.extra_body(extra);
+    }
+    warn_non_object_body_extras(alias, opts);
     Some(Box::new(builder.build()))
 }
 

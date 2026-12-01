@@ -108,6 +108,7 @@ pub(crate) struct ResponsesStreamState {
     pub(crate) collected_tool_calls: Vec<ProviderToolCall>,
     pub(crate) output_items: Vec<Value>,
     pub(crate) usage: Option<TokenUsage>,
+    pub(crate) incomplete_reason: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -240,6 +241,14 @@ pub(crate) fn first_nonempty(text: Option<&str>) -> Option<String> {
     })
 }
 
+fn codex_instructions(instructions: String) -> String {
+    if instructions.is_empty() {
+        DEFAULT_CODEX_INSTRUCTIONS.to_string()
+    } else {
+        instructions
+    }
+}
+
 fn normalize_model_id(model: &str) -> &str {
     model.rsplit('/').next().unwrap_or(model)
 }
@@ -297,7 +306,10 @@ fn is_replayable_responses_output_item(item: &Value) -> bool {
     )
 }
 
-fn encode_responses_history_items(output_items: &[Value], has_tool_calls: bool) -> Option<String> {
+pub(crate) fn encode_responses_history_items(
+    output_items: &[Value],
+    has_tool_calls: bool,
+) -> Option<String> {
     if !has_tool_calls {
         return None;
     }
@@ -482,11 +494,7 @@ pub(crate) fn build_responses_input(messages: &[ChatMessage]) -> (String, Vec<Va
         }
     }
 
-    let instructions = if system_parts.is_empty() {
-        DEFAULT_CODEX_INSTRUCTIONS.to_string()
-    } else {
-        system_parts.join("\n\n")
-    };
+    let instructions = system_parts.join("\n\n");
 
     (instructions, input)
 }
@@ -763,6 +771,11 @@ pub(crate) fn process_responses_stream_event(
                 emitted.push(StreamEvent::TextDelta(StreamChunk::delta(text)));
             }
         }
+        Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
+            if let Some(delta) = nonempty_preserve(event.get("delta").and_then(Value::as_str)) {
+                emitted.push(StreamEvent::ThinkingDelta(delta));
+            }
+        }
         Some("response.output_text.done") if !state.saw_text_delta => {
             state.fallback_text = nonempty_preserve(event.get("text").and_then(Value::as_str));
         }
@@ -897,9 +910,18 @@ pub(crate) fn process_responses_stream_event(
                 }
             }
         }
-        Some(event_type @ ("response.completed" | "response.done")) => {
+        Some(event_type @ ("response.completed" | "response.done" | "response.incomplete")) => {
             state.saw_completion = true;
-            let is_completed = event_type == "response.completed";
+            let reports_usage = event_type != "response.done";
+            if event_type == "response.incomplete" {
+                let reason = event
+                    .get("response")
+                    .and_then(|response| response.get("incomplete_details"))
+                    .and_then(|details| details.get("reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("incomplete");
+                state.incomplete_reason = Some(reason.to_string());
+            }
             if let Some(response) = event
                 .get("response")
                 .and_then(|value| serde_json::from_value::<ResponsesResponse>(value.clone()).ok())
@@ -913,7 +935,7 @@ pub(crate) fn process_responses_stream_event(
                         emitted.push(StreamEvent::ToolCall(tool_call));
                     }
                 }
-                if is_completed && let Some(usage) = parse_responses_usage(response.usage.as_ref())
+                if reports_usage && let Some(usage) = parse_responses_usage(response.usage.as_ref())
                 {
                     state.usage = Some(usage.clone());
                     emitted.push(StreamEvent::Usage(usage));
@@ -1398,7 +1420,7 @@ impl OpenAiCodexModelProvider {
         let mut request = ResponsesRequest {
             model: normalized_model.to_string(),
             input,
-            instructions,
+            instructions: codex_instructions(instructions),
             store: false,
             stream: true,
             text: ResponsesTextOptions {
@@ -1656,7 +1678,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
             let request = ResponsesRequest {
                 model: normalized_model.to_string(),
                 input,
-                instructions,
+                instructions: codex_instructions(instructions),
                 store: false,
                 stream: true,
                 text: ResponsesTextOptions {
@@ -1708,6 +1730,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
                 &tx,
                 count_tokens,
                 crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+                true,
             )
             .await;
         });
@@ -2626,14 +2649,51 @@ data: [DONE]
     }
 
     #[test]
-    fn build_responses_input_uses_default_instructions_without_system() {
+    fn build_responses_input_returns_empty_instructions_without_system() {
         let messages = vec![ChatMessage {
             role: "user".into(),
             content: "Hello".into(),
         }];
         let (instructions, input) = build_responses_input(&messages);
-        assert_eq!(instructions, DEFAULT_CODEX_INSTRUCTIONS);
+        assert!(instructions.is_empty());
         assert_eq!(input.len(), 1);
+    }
+
+    #[test]
+    fn codex_instructions_defaults_only_when_empty() {
+        assert_eq!(
+            codex_instructions(String::new()),
+            DEFAULT_CODEX_INSTRUCTIONS
+        );
+        assert_eq!(codex_instructions("x".into()), "x");
+    }
+
+    #[test]
+    fn sse_response_incomplete_marks_completion_with_reason_and_usage() {
+        let mut state = ResponsesStreamState::default();
+        let chunk = "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":5}}}\n\n";
+        let events = process_sse_chunk(chunk, &mut state).unwrap();
+        assert!(state.saw_completion);
+        assert_eq!(
+            state.incomplete_reason.as_deref(),
+            Some("max_output_tokens")
+        );
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            StreamEvent::Usage(usage) => assert_eq!(usage.output_tokens, Some(5)),
+            other => panic!("expected Usage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sse_reasoning_text_delta_emits_thinking_only() {
+        let mut state = ResponsesStreamState::default();
+        let chunk = "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"think\"}\n\n";
+        let events = process_sse_chunk(chunk, &mut state).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], StreamEvent::ThinkingDelta(d) if d == "think"));
+        assert!(!state.saw_text_delta);
+        assert!(state.text_accumulator.is_empty());
     }
 
     #[test]
@@ -2649,7 +2709,7 @@ data: [DONE]
             },
         ];
         let (instructions, input) = build_responses_input(&messages);
-        assert_eq!(instructions, DEFAULT_CODEX_INSTRUCTIONS);
+        assert!(instructions.is_empty());
         assert_eq!(input.len(), 2);
         assert_eq!(input[0]["type"], "function_call_output");
         assert_eq!(input[0]["call_id"], "call_123");
