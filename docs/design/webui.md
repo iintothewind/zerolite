@@ -50,31 +50,34 @@ The InputBar toolbar row renders `N turns · M steps · cache hit …% · X tok/
 from a single published `LiveStats` snapshot
 (`web/src/lib/sessionStats.logic.ts`):
 
-- **Estimator, not timer.** `X tok/s` is the reading of
-  `web/src/lib/tokenRate.ts` (`TokenRateMeter`): a decayed sliding window over
-  streamed text — three exponential half-lives (5 s / 20 s / 80 s), 250 ms
-  buckets — plus the history billed by `usage` frames. The meter is pure and
-  timer-free; `rate(now)` computes from arrival timestamps.
-- **Lower bound.** The gateway streams answer text only, so a live reading
-  counts streamed evidence; the model's unstreamed output (reasoning,
-  tool-call arguments) is invisible, so a reading is a lower bound on the true
-  speed. The first `usage` frame marks the reading billed: it adds the
-  provider's `output_tokens` against the silent span and clears the `est`
-  flag.
-- **One span per request.** `agent_start` opens the first request's span
-  and every `tool_result` reopens it (the batch's last result wins), so a
-  tool-only request that streams no text is still billed by its `usage`
-  frame against its own duration. After a request's `usage` the meter ignores
-  text until the next span opens: that text is post-hoc (a non-streamed
-  answer such as the max-iteration summary, or a notice), already billed,
-  and carries no arrival timing.
+- **Instantaneous decode speed.** `X tok/s` is the reading of
+  `web/src/lib/tokenRate.ts` (`TokenRateMeter`): while text streams, the
+  speed over a trailing 3 s window of streamed arrivals. The window's first
+  arrival is excluded (its tokens were generated before the window opened,
+  which also neutralizes a provider's large first buffered chunk). The meter
+  is pure and timer-free.
+- **Silence holds.** Prefill, tool execution, and stalls add no arrivals, so
+  they never enter the timing and the reading holds instead of decaying. A
+  long prefill after the prompt cache expires does not drag the speed down.
+- **Usage bills.** `agent_start` opens the first request's span and every
+  `tool_result` reopens it. A request's `usage` frame sets the reading to its
+  billed decode speed, `output_tokens ÷ (usage arrival − first streamed
+  token)`, and clears the `est` flag. A request that streamed no text (a
+  tool-only call) or whose span is under 1 s keeps the previous reading.
+  Unstreamed reasoning before the first streamed token inflates the billed
+  value. After a request's `usage` the meter ignores text until the next span
+  opens: that text is post-hoc (a non-streamed answer such as the
+  max-iteration summary, or a notice), already billed, and carries no
+  arrival timing.
+- **Turn starts clean.** `agent_start` blanks the reading; the previous
+  turn's speed does not carry over.
 - **Publisher.** `chunk`/`thinking` frames feed the meter and never publish.
-  A 1 Hz ticker publishes the reading while a turn is active, which is what
-  lets a stall fall visibly; terminal frames (`message`/`done`/`aborted`)
-  publish once and mute it, so the last reading stays on screen, dimmed.
-- **No placeholder.** While the meter has no evidence (gate: ≥200 estimated
-  tokens over ≥2 s of stream), the segment is absent — never `0 tok/s`.
-  Formatting: `formatRate`, integers at ≥10, one decimal below.
+  A 1 Hz ticker publishes the reading while a turn is active; terminal frames
+  (`message`/`done`/`aborted`) publish once and mute it, so the last reading
+  stays on screen, dimmed.
+- **No placeholder.** Until the meter has evidence (gate: ≥1 s of arrivals in
+  the window), the segment is absent — never `0 tok/s`. Formatting:
+  `formatRate`, integers at ≥10, one decimal below.
 - **Reset with the transcript.** Session switch, `clearAllMessages`,
   `history_trimmed`, and unmount zero the meter. The outgoing conversation's
   speed must not follow into the new one.

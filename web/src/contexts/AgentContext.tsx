@@ -521,20 +521,19 @@ export function AgentProvider({
 
   // The live throughput readout refreshes once per second while a turn streams.
   // `typing` is the turn's lifecycle flag, so `done`/`aborted`/reset stop the
-  // ticker through their own `setTyping(false)`. The meter's decayed window is
-  // what makes a stall fall visibly, so the tick is the only publisher for
-  // idle time; frames feed the meter, they never publish it. Returning the same
-  // state object when there is nothing to show makes React bail out, so the tick
-  // costs no render before the evidence gate opens.
+  // ticker through their own `setTyping(false)`. Frames feed the meter and never
+  // publish it; the 1Hz tick is the publisher. The meter's reading holds through
+  // silence (prefill, tools, stalls), and returning the same state object when
+  // nothing changed makes React skip the render.
   useEffect(() => {
     if (!typing) return;
     const tick = setInterval(() => {
-      const now = Date.now();
-      const reading = tokenRateRef.current.rate(now);
+      const reading = tokenRateRef.current.rate();
+      const billed = tokenRateRef.current.billed;
       setTokenRateState((s) =>
-        reading === null && s.rate === null
+        s.rate === reading && s.rateBilled === billed
           ? s
-          : { rate: reading, rateMuted: s.rateMuted, rateBilled: s.rateBilled },
+          : { rate: reading, rateMuted: s.rateMuted, rateBilled: billed },
       );
     }, 1000);
     return () => clearInterval(tick);
@@ -810,6 +809,7 @@ export function AgentProvider({
         // Turn boundary for token bookkeeping (`applyDone` reconciliation).
         // Displayed turns come from user bubbles in `messages`, not this frame.
         setTokenStats(turnStarted);
+        tokenRateRef.current.reset();
         tokenRateRef.current.begin(Date.now());
         setTokenRateState({ rate: null, rateMuted: false, rateBilled: false });
         break;
@@ -824,9 +824,9 @@ export function AgentProvider({
         setTokenStats((s) => applyUsage(s, msg));
         tokenRateRef.current.end(msg.output_tokens, Date.now());
         setTokenRateState((s) => ({
-          rate: tokenRateRef.current.rate(Date.now()),
+          rate: tokenRateRef.current.rate(),
           rateMuted: s.rateMuted,
-          rateBilled: true,
+          rateBilled: tokenRateRef.current.billed,
         }));
         // (The meter moves through `meterUpdateFromFrame` above.)
         break;
@@ -905,8 +905,11 @@ export function AgentProvider({
           // call from being undone here.
         }
         tokenRateRef.current.end(undefined, Date.now());
-        const _rateNow = tokenRateRef.current.rate(Date.now());
-        setTokenRateState((s) => ({ rate: _rateNow, rateMuted: true, rateBilled: s.rateBilled }));
+        setTokenRateState({
+          rate: tokenRateRef.current.rate(),
+          rateMuted: true,
+          rateBilled: tokenRateRef.current.billed,
+        });
         setTyping(false);
         // A finished turn has no tool left waiting for an answer.
         setPendingQuestions([]);
@@ -1147,8 +1150,11 @@ export function AgentProvider({
         // spent the steps and tokens it spent, so the stats row keeps them.
         setTokenStats((s) => applyDone(s, msg));
         tokenRateRef.current.end(undefined, Date.now());
-        const _rateAborted = tokenRateRef.current.rate(Date.now());
-        setTokenRateState((s) => ({ rate: _rateAborted, rateMuted: true, rateBilled: s.rateBilled }));
+        setTokenRateState({
+          rate: tokenRateRef.current.rate(),
+          rateMuted: true,
+          rateBilled: tokenRateRef.current.billed,
+        });
         const { completion, segments } = foldTurnStream({ type: 'aborted' });
         // Same marker the gateway persists, so a reload shows the same bubble.
         const marker = t('agent.turn_interrupted');

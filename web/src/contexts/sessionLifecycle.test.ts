@@ -1389,9 +1389,9 @@ test('the stats row recounts the message list and keeps token totals live', asyn
     },
     { turns: 1, steps: 1, input: 17214, output: 32, cached: 1536 },
   );
-  // The turn's first `usage` frame bills the reading and `done` snapshots it
-  // muted. Without streamed evidence there is nothing to show.
-  assert.equal(stats.rateBilled, true);
+  // No text streamed, so the `usage` frame has no decode span to bill and the
+  // meter keeps its (empty) reading; `done` snapshots it muted.
+  assert.equal(stats.rateBilled, false);
   assert.equal(stats.rateMuted, true);
   assert.equal(stats.rate, null, 'no streamed evidence, so no rate to mute');
   assert.match(renderedText(mounted), /1 turns 1 steps/);
@@ -2217,7 +2217,7 @@ test('terminal frames stamp the turn onto the finished turn', async () => {
 // ── Live throughput meter ───────────────────────────────────────────────────
 //
 // The composer row's `X tok/s` segment comes only from WebSocket frames. The
-// meter's evidence gate (≥200 tokens over ≥2s of stream) and the 1Hz publisher
+// meter's evidence gate (≥1s of arrivals in a 3s window) and the 1Hz publisher
 // both key on wall time, so the fake clock owns `Date` and the ticker's
 // `setInterval` together: one `tick()` advances the stream, the gate, and the
 // publish cycle. `setTimeout` stays real, so `settle()` keeps working.
@@ -2262,7 +2262,7 @@ async function publishOnce(): Promise<void> {
   });
 }
 
-test('the composer rate publishes from streamed chunks, bills on usage, and mutes at the terminal', async () => {
+test('the composer rate ignores silent prefill, bills decode speed on usage, holds, and mutes at the terminal', async () => {
   const { mounted, socket } = await mountLiveChat();
   mock.timers.enable({ apis: ['Date', 'setInterval'] });
 
@@ -2278,17 +2278,25 @@ test('the composer rate publishes from streamed chunks, bills on usage, and mute
     'a new turn starts the meter clean',
   );
 
-  // Four ~30-token frames across 2s stay below the evidence gate (~120 of 200
-  // tokens): the row carries no rate segment, and no `0 tok/s` placeholder.
-  await streamFrames(socket, 'chunk', 4, 500);
+  // A minute of silent prefill (an expired prompt cache) yields no reading.
+  await act(async () => {
+    mock.timers.tick(60_000);
+  });
+  await publishOnce();
+  assert.equal(mounted.context().liveStats.rate, null, 'silence is not a reading');
+
+  // Two frames 500ms apart span less than the 1s gate: no segment, and no
+  // `0 tok/s` placeholder.
+  await streamFrames(socket, 'chunk', 2, 500);
   assert.equal(mounted.context().liveStats.rate, null, 'below the gate there is no reading');
   assert.doesNotMatch(renderedText(mounted), /tok\/s/);
 
-  // Past the gate the 1Hz ticker publishes the decayed-window reading.
-  await streamFrames(socket, 'chunk', 4, 500);
+  // Past the gate the 1Hz ticker publishes the windowed speed: 30 tokens per
+  // 500ms, undragged by the prefill.
+  await streamFrames(socket, 'chunk', 6, 500);
   await publishOnce();
   const live = mounted.context().liveStats.rate;
-  assert.ok(live !== null && live > 40 && live < 65, `the crossed gate reads ${live}`);
+  assert.ok(live !== null && live > 55 && live < 65, `the streamed speed reads ${live}`);
   assert.equal(rateSegment(mounted)?.style, undefined, 'an active reading is not dimmed');
 
   await act(async () => {
@@ -2296,12 +2304,22 @@ test('the composer rate publishes from streamed chunks, bills on usage, and mute
     socket.emitMessage({ type: 'usage', input_tokens: 900, output_tokens: 300 });
   });
   const billed = mounted.context().liveStats;
-  assert.equal(billed.rateBilled, true, 'the first usage frame bills the reading');
-  assert.ok(billed.rate !== null && billed.rate > (live ?? 0),
-    'the billed total lifts the local estimate: pre-delta reasoning is charged against the silent span');
+  assert.equal(billed.rateBilled, true, 'the usage frame bills the reading');
+  // First streamed token at prefill + 500ms; usage 4.7s later.
+  assert.ok(billed.rate !== null && Math.abs(billed.rate - 300 / 4.7) < 0.5,
+    `usage bills output tokens over the decode span (${billed.rate})`);
   assert.equal(rateSegment(mounted)?.title, undefined, 'a billed reading carries no est flag');
   assert.match(renderedText(mounted), /cache hit \d+% · \d+(?:\.\d+)? tok\/s/,
     'the rate sits after cache hit, so the counts prefix never shifts');
+
+  // A stall holds the reading instead of decaying it.
+  await act(async () => {
+    mock.timers.tick(10_000);
+  });
+  await publishOnce();
+  const held = mounted.context().liveStats;
+  assert.equal(held.rate, billed.rate, 'silence holds the reading');
+  assert.equal(held.rateMuted, false);
 
   await act(async () => {
     mock.timers.tick(100);
@@ -2309,7 +2327,7 @@ test('the composer rate publishes from streamed chunks, bills on usage, and mute
   });
   const terminal = mounted.context().liveStats;
   assert.equal(terminal.rateMuted, true);
-  assert.ok(terminal.rate !== null && Math.abs(terminal.rate - (billed.rate ?? 0)) < 2,
+  assert.ok(terminal.rate !== null && Math.abs(terminal.rate - (billed.rate ?? 0)) < 0.01,
     'the terminal keeps the last reading on screen');
   assert.equal(rateSegment(mounted)?.style?.color, 'var(--pc-text-faint)',
     'the retained reading is dimmed');
@@ -2349,7 +2367,7 @@ test('reasoning-only streams count toward the rate and stay flagged as estimated
   await unmount(mounted.renderer);
 });
 
-test('tool-only steps bill the rate and a post-hoc answer does not move it', async () => {
+test('tool-only steps leave no reading; a streamed step bills; a post-hoc answer does not move it', async () => {
   const { mounted, socket } = await mountLiveChat();
   mock.timers.enable({ apis: ['Date', 'setInterval'] });
 
@@ -2359,8 +2377,8 @@ test('tool-only steps bill the rate and a post-hoc answer does not move it', asy
   await act(async () => {
     socket.emitMessage({ type: 'agent_start', session_id: socket.sessionId });
   });
-  // Five requests that stream no text: 120 billed tokens over 3s each (40
-  // tok/s), then a 2s tool. Each tool result opens the next request's span.
+  // Five requests that stream no text, then a 2s tool each. Each tool result
+  // opens the next request's span.
   for (let i = 0; i < 5; i += 1) {
     await act(async () => {
       mock.timers.tick(3000);
@@ -2373,17 +2391,23 @@ test('tool-only steps bill the rate and a post-hoc answer does not move it', asy
     });
   }
   const tools = mounted.context().liveStats;
-  assert.ok(tools.rate !== null && tools.rate > 35 && tools.rate < 45,
-    `every tool-only request is billed against its own span (${tools.rate})`);
-  assert.equal(tools.rateBilled, true);
+  assert.equal(tools.rate, null, 'a request with no streamed text has no decode span');
+  assert.equal(tools.rateBilled, false);
+  assert.doesNotMatch(renderedText(mounted), /tok\/s/);
 
-  // A non-streamed final answer: its usage first, then the whole text as one
-  // post-hoc chunk. The usage bills it; the chunk carries no timing.
+  // A streamed step: first token 500ms after the tool result, usage 3.7s later.
+  await streamFrames(socket, 'chunk', 8, 500);
   await act(async () => {
-    mock.timers.tick(3000);
-    socket.emitMessage({ type: 'usage', input_tokens: 900, output_tokens: 120 });
+    mock.timers.tick(200);
+    socket.emitMessage({ type: 'usage', input_tokens: 900, output_tokens: 300 });
   });
-  const billed = mounted.context().liveStats.rate;
+  const billed = mounted.context().liveStats;
+  assert.ok(billed.rate !== null && Math.abs(billed.rate - 300 / 3.7) < 0.5,
+    `the streamed step bills its decode span (${billed.rate})`);
+  assert.equal(billed.rateBilled, true);
+
+  // A non-streamed final answer delivered after its usage: one post-hoc chunk
+  // that carries no timing.
   await act(async () => {
     socket.emitMessage({ type: 'chunk', content: '合'.repeat(2000) });
     mock.timers.tick(5);
@@ -2391,8 +2415,8 @@ test('tool-only steps bill the rate and a post-hoc answer does not move it', asy
   });
   const terminal = mounted.context().liveStats;
   assert.equal(terminal.rateMuted, true);
-  assert.ok(terminal.rate !== null && Math.abs(terminal.rate - (billed ?? 0)) < 2,
-    `the post-hoc chunk leaves the reading alone (${billed} → ${terminal.rate})`);
+  assert.ok(terminal.rate !== null && Math.abs(terminal.rate - (billed.rate ?? 0)) < 0.01,
+    `the post-hoc chunk leaves the reading alone (${billed.rate} → ${terminal.rate})`);
 
   await unmount(mounted.renderer);
 });
