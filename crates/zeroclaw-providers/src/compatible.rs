@@ -6,6 +6,7 @@ use crate::auth::AuthService;
 use crate::multimodal;
 use crate::openai::{NativeToolFunctionSpec, NativeToolSpec};
 use crate::opencode_session::OPENCODE_SESSION_HEADER;
+use crate::opencode_session::SessionHeaders;
 use crate::stream_guard::AbortOnDrop;
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
@@ -39,24 +40,6 @@ pub async fn scope_exact_request_replay<F: std::future::Future>(future: F) -> F:
 
 fn exact_request_replay_active() -> bool {
     EXACT_REQUEST_REPLAY.try_with(|_| ()).is_ok()
-}
-
-/// Affinity headers for one request, resolved in the caller's task.
-struct SessionHeaders {
-    opencode: Option<String>,
-    configured: Option<(reqwest::header::HeaderName, String)>,
-}
-
-impl SessionHeaders {
-    fn apply(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if let Some(value) = &self.opencode {
-            req = req.header(OPENCODE_SESSION_HEADER, value.as_str());
-        }
-        if let Some((name, value)) = &self.configured {
-            req = req.header(name.clone(), value.as_str());
-        }
-        req
-    }
 }
 
 /// A model_provider that speaks the OpenAI-compatible chat completions API.

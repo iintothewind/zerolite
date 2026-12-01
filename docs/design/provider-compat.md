@@ -41,7 +41,9 @@
 | 17 | `custom` aliases send their own `think` as `chat_template_kwargs.enable_thinking` (chat-template backends behind LiteLLM ignore a top-level `enable_thinking`); an operator `chat_template_kwargs.enable_thinking` wins; `[runtime] reasoning_enabled` is not mapped; skipped under `thinking_passthrough` | `OpenAiCompatibleBuilder::chat_template_thinking`; test `custom_think_reaches_chat_template_kwargs` |
 | 18 | `custom` aliases probe `GET {uri}/models` for a context window; LiteLLM's `max_input_tokens` is read after `context_length` and `context_window` | `MODEL_CONTEXT_CATALOG_AUTH` on `CustomModelProviderConfig`; tests `custom_reads_litellm_max_input_tokens`, `custom_probes_with_the_same_auth_its_request_path_uses` |
 | 19 | Per-turn reasoning effort: a surface scopes `REASONING_EFFORT_OVERRIDE` with `REASONING_EFFORT_REJECTED` (`scope_reasoning_effort`; web chat `effort`; none scoped = configured behavior), and each provider maps it for the levels its `reasoning_support` lists. A level the serving model does not list is ignored. Anthropic 4.7+: adaptive `thinking` plus `output_config.effort`; older Claude (also on Bedrock): `low`/`medium`/`high` as 2,048/8,192/16,384 thinking-budget tokens; OpenAI Responses, Codex, Azure: `reasoning_effort`; DeepSeek: `reasoning_effort` verbatim plus the `thinking` toggle. Any other OpenAI-compatible model is assumed to take every level as `reasoning_effort` (`off` → `"none"`, or `chat_template_kwargs.enable_thinking: false` on a chat-template `think` alias); alias key `reasoning_levels` replaces the assumption. When a compatible endpoint answers such a request with an error status other than 401/403/429, it is retried once without the effort, the rest of the turn runs without it, and the surface is told (`reasoning.rejected`); nothing is remembered past the turn | `crates/zeroclaw-providers/src/reasoning.rs`, `ModelProvider::reasoning_support`, `drop_rejected_effort`; tests named `reasoning_*` in each provider |
-| 20 | Per-conversation session-affinity header: `session_header = "<name>"` on a provider entry sends the OpenCode-domain 128-bit digest of `TOOL_LOOP_SESSION_KEY` on every compatible chat-completions request (all 7 paths), no host gate; an `extra_headers` pin of the same name wins; `/models` and warmup do not carry it; clients carrying it follow same-host redirects only. Responses wire not covered. First use: LiteLLM `x-litellm-session-id` session affinity | `session_headers`, `configured_session_header`, `opencode_session::conversation_token`; tests `session_header_reaches_every_chat_completions_path`, `extra_headers_pin_of_session_header_wins` |
+| 20 | Per-conversation session-affinity header: `session_header = "<name>"` on a provider entry sends the OpenCode-domain 128-bit digest of `TOOL_LOOP_SESSION_KEY` on every compatible chat-completions request (all 7 paths), no host gate; an `extra_headers` pin of the same name wins; `/models` and warmup do not carry it; clients carrying it follow same-host redirects only. Responses wire (`OpenAiResponsesModelProvider`) carries it on all 3 inference paths. First use: LiteLLM `x-litellm-session-id` session affinity | `session_headers`, `configured_session_header`, `opencode_session::conversation_token`; tests `session_header_reaches_every_chat_completions_path`, `extra_headers_pin_of_session_header_wins`, `responses_wire_carries_session_header_on_every_path` |
+| 21 | Responses SSE: a whole reasoning output item (no reasoning deltas; LiteLLM-style gateways send `content[].reasoning_text` in `output_item.added`/`done`) streams as thinking from `output_item.done`; skipped when reasoning deltas were seen | `reasoning_text_from_event_item`, `saw_reasoning_delta`; tests `sse_reasoning_output_item_without_deltas_emits_thinking`, `sse_reasoning_output_item_after_deltas_is_not_repeated` |
+| 22 | Responses usage `input_tokens: 0` is treated as unreported, so the context meter falls back to the runtime estimate. LiteLLM gateways (seen on `nv-step5`, NVIDIA NIM upstream) stream `input_tokens: 0` whenever `instructions` is set; a non-zero undercount (tools and instructions left out) cannot be detected on the client | `parse_responses_usage`; test `parses_responses_usage_without_synthesizing_missing_fields` |
 
 ## Merge notes
 
@@ -87,10 +89,12 @@
   `max_input_tokens`. No Qwen detection by model name and no Qwen family
   shim: the toggle keys off the `custom` family and the alias's `think`.
 - **Session affinity (row 20):** `opencode_session.rs` is upstream; the
-  fork adds `conversation_token` / `pinned_header` there and replaced
-  `apply_opencode_session_header` with `apply_session_headers` in
-  compatible.rs. An upstream change to those call sites must keep both
-  headers on all 7 paths.
+  fork adds `conversation_token` / `pinned_header` and the shared
+  `SessionHeaders` bundle there (used by both compatible.rs and openai.rs),
+  and replaced `apply_opencode_session_header` with
+  `apply_session_headers` in compatible.rs and openai.rs. An upstream
+  change to those call sites must keep both headers on all 7
+  chat-completions paths and all 3 Responses inference paths.
 - **Code anchors:** `crates/zeroclaw-providers/src/`,
   `crates/zeroclaw-runtime/src/agent/turn/` (seam sanitizers, media).
 

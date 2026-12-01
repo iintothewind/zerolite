@@ -707,7 +707,8 @@ pub struct ModelProviderRuntimeOptions {
     /// Extra HTTP headers to include in model_provider API requests.
     pub extra_headers: std::collections::HashMap<String, String>,
     /// Header name carrying the per-conversation affinity digest on compatible
-    /// chat-completions requests. Propagated from `ModelProviderConfig::session_header`.
+    /// chat-completions and Responses-wire requests. Propagated from
+    /// `ModelProviderConfig::session_header`.
     pub session_header: Option<String>,
     /// Custom API path suffix for OpenAI-compatible model_providers
     /// (e.g. "/v2/generate" instead of the default "/chat/completions").

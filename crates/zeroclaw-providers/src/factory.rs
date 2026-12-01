@@ -287,6 +287,24 @@ fn merge_extra_body(
     (!merged.is_empty()).then_some(serde_json::Value::Object(merged))
 }
 
+/// Parsed `session_header` name; an invalid name is logged and skipped.
+fn session_header_name(opts: &ModelProviderRuntimeOptions) -> Option<reqwest::header::HeaderName> {
+    let name = opts.session_header.as_deref()?;
+    match reqwest::header::HeaderName::from_bytes(name.as_bytes()) {
+        Ok(header) => Some(header),
+        Err(_) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"header": name})),
+                "Skipping invalid session_header name"
+            );
+            None
+        }
+    }
+}
+
 /// Apply cross-cutting compat overrides (timeout, headers, api_path,
 /// max_tokens, reasoning effort, native-tool, TLS CA, `provider_extra`,
 /// `chat_template_kwargs`) to a compat builder before calling `.build()` and
@@ -314,19 +332,8 @@ pub fn apply_compat_options(
     if !opts.extra_headers.is_empty() {
         b = b.extra_headers(opts.extra_headers.clone());
     }
-    if let Some(name) = opts.session_header.as_deref() {
-        match reqwest::header::HeaderName::from_bytes(name.as_bytes()) {
-            Ok(header) => b = b.session_header(header),
-            Err(_) => {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"header": name})),
-                    "Skipping invalid session_header name"
-                );
-            }
-        }
+    if let Some(header) = session_header_name(opts) {
+        b = b.session_header(header);
     }
     if opts.api_path.is_some() {
         b = b.api_path(opts.api_path.clone());
@@ -440,6 +447,9 @@ fn build_responses_provider_if_requested(
     }
     if !opts.extra_headers.is_empty() {
         builder = builder.extra_headers(opts.extra_headers.clone());
+    }
+    if let Some(header) = session_header_name(opts) {
+        builder = builder.session_header(header);
     }
     if let Some(cert_path) = &opts.tls_ca_cert_path {
         builder = builder.tls_ca_cert_path(cert_path);
@@ -3546,6 +3556,200 @@ mod tests {
             auth_values[0], "Bearer test-key",
             "the surviving Authorization must be the built-in bearer credential, not the dropped extra_headers entry"
         );
+    }
+
+    #[tokio::test]
+    async fn responses_wire_carries_session_header_on_every_path() {
+        use axum::{
+            Json, Router,
+            extract::State,
+            http::HeaderMap,
+            response::{IntoResponse, Response},
+            routing::{get, post},
+        };
+        use futures_util::StreamExt as _;
+        use serde_json::json;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use zeroclaw_config::schema::{CustomModelProviderConfig, ModelProviderConfig, WireApi};
+
+        const AFFINITY_HEADER: &str = "x-litellm-session-id";
+        type Captured = Arc<Mutex<Vec<(&'static str, HeaderMap)>>>;
+
+        async fn responses(
+            State(captured): State<Captured>,
+            headers: HeaderMap,
+            Json(body): Json<serde_json::Value>,
+        ) -> Response {
+            captured
+                .lock()
+                .expect("captured headers mutex")
+                .push(("/v1/responses", headers));
+            if body.get("stream").and_then(serde_json::Value::as_bool) == Some(true) {
+                (
+                    [("content-type", "text/event-stream")],
+                    "data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"output_text\":\"ok\"}}\n\n",
+                )
+                    .into_response()
+            } else {
+                Json(json!({"output_text": "ok", "output": []})).into_response()
+            }
+        }
+
+        async fn models(
+            State(captured): State<Captured>,
+            headers: HeaderMap,
+        ) -> Json<serde_json::Value> {
+            captured
+                .lock()
+                .expect("captured headers mutex")
+                .push(("/v1/models", headers));
+            Json(json!({"data": []}))
+        }
+
+        /// The single affinity header value on one request; panics when the
+        /// header is sent more than once.
+        fn affinity_value(headers: &HeaderMap) -> Option<String> {
+            let values: Vec<_> = headers.get_all(AFFINITY_HEADER).iter().collect();
+            assert!(
+                values.len() <= 1,
+                "affinity header sent {} times",
+                values.len()
+            );
+            values
+                .first()
+                .map(|value| value.to_str().expect("ascii header").to_string())
+        }
+
+        let captured: Captured = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        let app = Router::new()
+            .route("/v1/responses", post(responses))
+            .route("/v1/models", get(models))
+            .with_state(Arc::clone(&captured));
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.expect("serve test server");
+        });
+
+        let base_url = format!("http://{addr}/v1");
+        let build = |session_header: Option<&str>, extra_headers: HashMap<String, String>| {
+            let cfg = CustomModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some(base_url.clone()),
+                    wire_api: Some(WireApi::Responses),
+                    ..Default::default()
+                },
+            };
+            let opts = ModelProviderRuntimeOptions {
+                session_header: session_header.map(ToString::to_string),
+                extra_headers,
+                ..Default::default()
+            };
+            cfg.create_provider("litellm", Some("test-key"), Some(&base_url), &opts)
+                .expect("openai responses provider should build")
+        };
+        let take = || std::mem::take(&mut *captured.lock().expect("captured headers mutex"));
+
+        // A: session_header reaches every inference path, not model listing.
+        let provider = build(Some(AFFINITY_HEADER), HashMap::new());
+        let messages = vec![crate::traits::ChatMessage::user("hello")];
+        let tools = vec![zeroclaw_api::tool::ToolSpec::new(
+            "echo",
+            "Echo a value",
+            json!({"type": "object", "properties": {}}),
+        )];
+        zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            .scope(Some("conv-a".to_string()), async {
+                provider
+                    .chat_with_system(None, "hello", "gpt-5", None)
+                    .await
+                    .expect("chat_with_system");
+                provider
+                    .chat(
+                        crate::traits::ChatRequest {
+                            messages: &messages,
+                            tools: Some(&tools),
+                            thinking: None,
+                        },
+                        "gpt-5",
+                        None,
+                    )
+                    .await
+                    .expect("chat");
+                let streamed = provider
+                    .stream_chat(
+                        crate::traits::ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                        },
+                        "gpt-5",
+                        None,
+                        crate::traits::StreamOptions {
+                            enabled: true,
+                            count_tokens: false,
+                        },
+                    )
+                    .collect::<Vec<_>>()
+                    .await;
+                assert!(
+                    streamed.iter().all(Result::is_ok),
+                    "stream_chat: {streamed:?}"
+                );
+            })
+            .await;
+        provider.list_models().await.expect("list_models");
+        let requests = take();
+        let values: Vec<String> = requests
+            .iter()
+            .filter(|(path, _)| *path == "/v1/responses")
+            .map(|(_, headers)| {
+                affinity_value(headers).expect("every inference path carries the header")
+            })
+            .collect();
+        assert_eq!(values.len(), 3, "one request per inference path");
+        assert!(values.iter().all(|value| value == &values[0]));
+        assert_eq!(values[0].len(), 32);
+        assert!(
+            values[0]
+                .chars()
+                .all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+        );
+        assert!(!values[0].contains("conv-a"));
+        let model_requests: Vec<_> = requests
+            .iter()
+            .filter(|(path, _)| *path == "/v1/models")
+            .collect();
+        assert_eq!(model_requests.len(), 1);
+        assert_eq!(affinity_value(&model_requests[0].1), None);
+
+        // B: an extra_headers pin of the same name wins and is sent once.
+        let provider = build(
+            Some(AFFINITY_HEADER),
+            HashMap::from([(AFFINITY_HEADER.to_string(), "pinned".to_string())]),
+        );
+        provider
+            .chat_with_system(None, "hello", "gpt-5", None)
+            .await
+            .expect("chat_with_system");
+        let requests = take();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(affinity_value(&requests[0].1).as_deref(), Some("pinned"));
+
+        // C: no session_header, no header.
+        let provider = build(None, HashMap::new());
+        provider
+            .chat_with_system(None, "hello", "gpt-5", None)
+            .await
+            .expect("chat_with_system");
+        let requests = take();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(affinity_value(&requests[0].1), None);
+
+        server.abort();
     }
 
     #[test]

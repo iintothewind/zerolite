@@ -225,6 +225,24 @@ pub fn conversation_token() -> String {
     }
 }
 
+/// Affinity headers resolved for one request: the OpenCode header and the operator-configured one.
+pub(crate) struct SessionHeaders {
+    pub(crate) opencode: Option<String>,
+    pub(crate) configured: Option<(reqwest::header::HeaderName, String)>,
+}
+
+impl SessionHeaders {
+    pub(crate) fn apply(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(value) = &self.opencode {
+            req = req.header(OPENCODE_SESSION_HEADER, value.as_str());
+        }
+        if let Some((name, value)) = &self.configured {
+            req = req.header(name.clone(), value.as_str());
+        }
+        req
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

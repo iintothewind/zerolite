@@ -1087,6 +1087,9 @@ pub struct OpenAiResponsesModelProvider {
     extra_body: Option<serde_json::Value>,
     /// Custom CA certificate PEM, read once at build time.
     tls_ca_cert_pem: Option<Vec<u8>>,
+    /// Header carrying the per-conversation affinity digest on every
+    /// inference request.
+    session_header: Option<reqwest::header::HeaderName>,
 }
 
 /// Typed builder for [`OpenAiResponsesModelProvider`].
@@ -1110,6 +1113,7 @@ pub struct OpenAiResponsesBuilder {
     extra_headers: std::collections::HashMap<String, String>,
     extra_body: Option<serde_json::Value>,
     tls_ca_cert_path: Option<String>,
+    session_header: Option<reqwest::header::HeaderName>,
 }
 
 impl OpenAiResponsesBuilder {
@@ -1179,6 +1183,12 @@ impl OpenAiResponsesBuilder {
         self
     }
 
+    /// Header carrying the per-conversation affinity digest on every inference request.
+    pub fn session_header(mut self, name: reqwest::header::HeaderName) -> Self {
+        self.session_header = Some(name);
+        self
+    }
+
     pub fn build(self) -> OpenAiResponsesModelProvider {
         let responses_url = self
             .api_url
@@ -1206,6 +1216,7 @@ impl OpenAiResponsesBuilder {
                 .tls_ca_cert_path
                 .as_deref()
                 .and_then(crate::compatible::read_tls_ca_cert_pem),
+            session_header: self.session_header,
         }
     }
 }
@@ -1225,6 +1236,7 @@ impl OpenAiResponsesModelProvider {
             extra_headers: std::collections::HashMap::new(),
             extra_body: None,
             tls_ca_cert_path: None,
+            session_header: None,
         }
     }
 
@@ -1354,15 +1366,51 @@ impl OpenAiResponsesModelProvider {
         crate::opencode_session::session_token(&self.responses_url)
     }
 
-    /// Attach the OpenCode affinity header, for request paths that build in the
-    /// caller's task. The streaming path resolves the value before its spawn.
-    fn apply_opencode_session_header(
-        &self,
-        req: reqwest::RequestBuilder,
-    ) -> reqwest::RequestBuilder {
-        match self.opencode_session_value() {
-            Some(session) => req.header(OPENCODE_SESSION_HEADER, session),
-            None => req,
+    /// Configured affinity header and its value for the calling conversation,
+    /// or `None` when no `session_header` is set or `extra_headers` pins a
+    /// valid value for the same name (that pin is already a client default
+    /// header and wins).
+    ///
+    /// Same task-local placement rule as `opencode_session_value`.
+    fn configured_session_header(&self) -> Option<(reqwest::header::HeaderName, String)> {
+        let name = self.session_header.as_ref()?;
+        if crate::opencode_session::pinned_header(&self.extra_headers, name.as_str()) {
+            return None;
+        }
+        Some((name.clone(), crate::opencode_session::conversation_token()))
+    }
+
+    /// Every affinity header this provider sends, resolved for the calling
+    /// conversation. A configured name equal to the OpenCode header carries
+    /// the same value, so it is sent once.
+    fn session_headers(&self) -> crate::opencode_session::SessionHeaders {
+        let opencode = self.opencode_session_value();
+        let configured = self
+            .configured_session_header()
+            .filter(|(name, _)| opencode.is_none() || name.as_str() != OPENCODE_SESSION_HEADER);
+        crate::opencode_session::SessionHeaders {
+            opencode,
+            configured,
+        }
+    }
+
+    /// Attach the affinity headers, for request paths that build in the
+    /// caller's task.
+    ///
+    /// Streaming paths must not use this: they build inside
+    /// `zeroclaw_spawn::spawn!`, where the conversation task-local is no longer
+    /// readable. Those resolve `session_headers` before the spawn.
+    fn apply_session_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        self.session_headers().apply(req)
+    }
+
+    /// Same-host-only redirects for any client whose requests may carry an
+    /// affinity header; otherwise the OpenCode rule.
+    fn restrict_redirects(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        if self.session_header.is_some() {
+            builder.redirect(crate::opencode_session::redirect_policy())
+        } else {
+            crate::opencode_session::restrict_redirects(builder, &self.responses_url)
         }
     }
 
@@ -1375,7 +1423,7 @@ impl OpenAiResponsesModelProvider {
             builder = builder.default_headers(default_headers);
         }
         let builder = crate::compatible::add_tls_ca_cert(builder, self.tls_ca_cert_pem.as_deref());
-        let builder = crate::opencode_session::restrict_redirects(builder, &self.responses_url);
+        let builder = self.restrict_redirects(builder);
         let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
             builder,
             "model_provider.openai",
@@ -1406,7 +1454,7 @@ impl OpenAiResponsesModelProvider {
             builder = builder.default_headers(default_headers);
         }
         let builder = crate::compatible::add_tls_ca_cert(builder, self.tls_ca_cert_pem.as_deref());
-        let builder = crate::opencode_session::restrict_redirects(builder, &self.responses_url);
+        let builder = self.restrict_redirects(builder);
         let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
             builder,
             "model_provider.openai",
@@ -1511,7 +1559,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         };
         let req = self.build_request(instructions, input, None, model, temperature, false);
         let response = self
-            .apply_opencode_session_header(
+            .apply_session_headers(
                 self.http_client()
                     .post(&self.responses_url)
                     .header("Authorization", format!("Bearer {credential}")),
@@ -1585,7 +1633,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             );
         }
         let response = self
-            .apply_opencode_session_header(
+            .apply_session_headers(
                 self.http_client()
                     .post(&self.responses_url)
                     .header("Authorization", format!("Bearer {credential}")),
@@ -1672,21 +1720,18 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         let responses_url = self.responses_url.clone();
         // Resolved before the spawn: `spawn!` propagates the tracing span but
         // not task-locals, so the conversation scope is unreadable inside.
-        let opencode_session = self.opencode_session_value();
+        let session_headers = self.session_headers();
         let count_tokens = options.count_tokens;
         let client = self.streaming_client();
         let idle_timeout = super::stream_idle_timeout(self.timeout_secs);
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
         let handle = ::zeroclaw_spawn::spawn!(async move {
-            let mut request_builder = client
+            let request_builder = client
                 .post(&responses_url)
                 .header("Authorization", format!("Bearer {credential}"))
                 .header("Accept", "text/event-stream");
-            if let Some(session) = opencode_session.as_deref() {
-                request_builder = request_builder.header(OPENCODE_SESSION_HEADER, session);
-            }
-            let request_builder = request_builder.json(&body);
+            let request_builder = session_headers.apply(request_builder).json(&body);
 
             run_responses_sse(
                 request_builder,
@@ -2706,7 +2751,7 @@ mod tests {
                 .credential(Some("test-key"))
                 .build();
             let request = provider
-                .apply_opencode_session_header(reqwest::Client::new().post(&provider.responses_url))
+                .apply_session_headers(reqwest::Client::new().post(&provider.responses_url))
                 .build()
                 .expect("request must build");
             let host = request.url().host_str().expect("request must have a host");

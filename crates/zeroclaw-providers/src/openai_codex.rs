@@ -100,6 +100,7 @@ struct ResponsesResponse {
 #[derive(Debug, Default)]
 pub(crate) struct ResponsesStreamState {
     pub(crate) saw_text_delta: bool,
+    pub(crate) saw_reasoning_delta: bool,
     pub(crate) saw_completion: bool,
     pub(crate) text_accumulator: String,
     pub(crate) fallback_text: Option<String>,
@@ -651,9 +652,16 @@ fn responses_turn_from_response(response: &ResponsesResponse) -> ResponsesTurnRe
 
 /// Parses usage from a Responses response without rejecting an otherwise valid
 /// response when optional usage fields are absent or malformed.
+///
+/// `input_tokens: 0` counts as unreported: no request has an empty input, and
+/// LiteLLM-style gateways stream that zero whenever `instructions` is set,
+/// which would otherwise replace the runtime's context estimate with 0.
 pub(crate) fn parse_responses_usage(usage: Option<&Value>) -> Option<TokenUsage> {
     let usage = usage?.as_object()?;
-    let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
+    let input_tokens = usage
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .filter(|&tokens| tokens > 0);
     let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
     let cached_input_tokens = usage
         .get("input_tokens_details")
@@ -725,6 +733,22 @@ fn response_output_text_from_event_item(item: &Value) -> Option<String> {
         })
 }
 
+/// Display text of a whole `reasoning` output item: its raw `reasoning_text`
+/// parts, else its `summary_text` parts. `None` when both are empty.
+fn reasoning_text_from_event_item(item: &Value) -> Option<String> {
+    let joined = |key: &str, part_type: &str, separator: &str| {
+        let parts = item
+            .get(key)?
+            .as_array()?
+            .iter()
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some(part_type))
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>();
+        nonempty_preserve(Some(&parts.join(separator)))
+    };
+    joined("content", "reasoning_text", "").or_else(|| joined("summary", "summary_text", "\n\n"))
+}
+
 fn pending_tool_call_key(item_id: Option<&str>, output_index: Option<u64>) -> Option<String> {
     item_id
         .map(ToString::to_string)
@@ -773,6 +797,7 @@ pub(crate) fn process_responses_stream_event(
         }
         Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
             if let Some(delta) = nonempty_preserve(event.get("delta").and_then(Value::as_str)) {
+                state.saw_reasoning_delta = true;
                 emitted.push(StreamEvent::ThinkingDelta(delta));
             }
         }
@@ -883,6 +908,11 @@ pub(crate) fn process_responses_stream_event(
                 match item.get("type").and_then(Value::as_str) {
                     Some("message") if !state.saw_text_delta && state.fallback_text.is_none() => {
                         state.fallback_text = response_output_text_from_event_item(item);
+                    }
+                    Some("reasoning") if !state.saw_reasoning_delta => {
+                        if let Some(text) = reasoning_text_from_event_item(item) {
+                            emitted.push(StreamEvent::ThinkingDelta(text));
+                        }
                     }
                     Some("function_call") => {
                         if let Some(name) = item.get("name").and_then(Value::as_str) {
@@ -2028,6 +2058,15 @@ mod tests {
         assert_eq!(partial.output_tokens, Some(7));
         assert!(parse_responses_usage(None).is_none());
         assert!(parse_responses_usage(Some(&serde_json::json!({}))).is_none());
+
+        let zero_input = parse_responses_usage(Some(&serde_json::json!({
+            "input_tokens": 0,
+            "output_tokens": 109,
+            "total_tokens": 109
+        })))
+        .expect("output usage survives an unreported input count");
+        assert_eq!(zero_input.input_tokens, None);
+        assert_eq!(zero_input.output_tokens, Some(109));
     }
 
     #[test]
@@ -2694,6 +2733,43 @@ data: [DONE]
         assert!(matches!(&events[0], StreamEvent::ThinkingDelta(d) if d == "think"));
         assert!(!state.saw_text_delta);
         assert!(state.text_accumulator.is_empty());
+    }
+
+    #[test]
+    fn sse_reasoning_output_item_without_deltas_emits_thinking() {
+        let item = r#"{"id":"rs_1","summary":[],"type":"reasoning","content":[{"text":"17*23 = 391","type":"reasoning_text"}],"status":"completed"}"#;
+        let mut state = ResponsesStreamState::default();
+        let done = format!(
+            "data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{item}}}\n\n"
+        );
+        let events = process_sse_chunk(&done, &mut state).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], StreamEvent::ThinkingDelta(d) if d == "17*23 = 391"));
+
+        let mut state = ResponsesStreamState::default();
+        let added = format!(
+            "data: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{item}}}\n\n"
+        );
+        let events = process_sse_chunk(&added, &mut state).unwrap();
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn sse_reasoning_output_item_after_deltas_is_not_repeated() {
+        let mut state = ResponsesStreamState::default();
+        let delta =
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"plan\"}\n\n";
+        let events = process_sse_chunk(delta, &mut state).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], StreamEvent::ThinkingDelta(d) if d == "plan"));
+
+        let done = "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"plan\"}]}}\n\n";
+        let events = process_sse_chunk(done, &mut state).unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::ThinkingDelta(_)))
+        );
     }
 
     #[test]
