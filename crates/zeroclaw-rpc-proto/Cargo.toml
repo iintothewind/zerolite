@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Wire contract for the ZeroClaw daemon RPC: method name table, request and response types, notification payloads and error codes, shared by the daemon and every RPC client without linking the runtime."
 publish = true
 

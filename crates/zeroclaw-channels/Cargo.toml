@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 description = "Channel implementations for messaging platform integrations."
 repository.workspace = true
-homepage.workspace = true
 publish = true
 
 [dependencies]
@@ -127,7 +126,7 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = [
 ], optional = true }
 tokio-util = { version = "0.7", default-features = false }
 toml = "1.0"
-urlencoding = "2.1"
+urlencoding = { version = "2.1", optional = true }
 url = "2.5"
 uuid = { version = "1.22", default-features = false, features = ["std", "v4"] }
 hex = "0.4"
@@ -276,6 +275,7 @@ channel-wechat = [
   "dep:md5",
   "dep:mime_guess",
   "dep:qrcode",
+  "dep:urlencoding",
 ]
 channel-wecom = []
 channel-wecom-ws = ["dep:aes", "dep:cbc", "ws-transport"]

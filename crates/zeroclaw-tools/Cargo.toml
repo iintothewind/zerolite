@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 description = "Tool implementations for agent-callable capabilities."
 repository.workspace = true
-homepage.workspace = true
 publish = true
 
 [dependencies]
@@ -50,14 +49,13 @@ tempfile = "3.26"
 thiserror = "2.0"
 tokio = { version = "1.50", default-features = false, features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync", "process", "fs"] }
 tokio-stream = { version = "0.1.18", default-features = false, features = ["fs", "sync"] }
-tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", default-features = false }
 toml = "1.0"
-urlencoding = "2.1"
+urlencoding = { version = "2.1", optional = true }
 uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
 which = "8.0"
 async-imap = { version = "0.11", features = ["runtime-tokio"], default-features = false }
-mail-parser = "0.11"
+mail-parser = { version = "0.11", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1.14.0"
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
@@ -74,7 +72,7 @@ libc = "0.2"
 [features]
 default = []
 browser-native = ["tools-external", "dep:fantoccini"]
-tools-external = ["zeroclaw-config/tools-external"]
+tools-external = ["zeroclaw-config/tools-external", "dep:mail-parser", "dep:urlencoding"]
 probe = ["dep:probe-rs"]
 # SaaS and coding-CLI integrations. Each is opt-in; the root crate forwards
 # one `tool-*` feature per integration and bundles them as `tools-saas` and
@@ -85,7 +83,7 @@ tool-notion = ["zeroclaw-config/tool-notion"]
 tool-linkedin = ["zeroclaw-config/tool-linkedin"]
 tool-composio = ["zeroclaw-config/tool-composio"]
 tool-google-workspace = ["zeroclaw-config/tool-google-workspace"]
-tool-microsoft365 = ["zeroclaw-config/tool-microsoft365"]
+tool-microsoft365 = ["zeroclaw-config/tool-microsoft365", "dep:urlencoding"]
 tool-project-intel = ["zeroclaw-config/tool-project-intel"]
 tool-claude-code = ["zeroclaw-config/tool-claude-code"]
 tool-claude-code-runner = ["zeroclaw-config/tool-claude-code-runner"]

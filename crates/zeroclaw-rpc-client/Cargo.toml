@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Client for the ZeroClaw daemon RPC: dial the local socket or any byte stream, run the initialize handshake, multiplex requests, notifications and server-initiated requests, and reconnect with backoff, without linking the runtime."
 publish = true
 
