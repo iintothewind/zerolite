@@ -296,14 +296,22 @@ fn replace_in_file(
         ));
     }
 
+    let start = content.find(old_string).expect("match_count == 1");
     let new_content = content.replacen(old_string, new_string, 1);
 
     match write_file_atomic(&dir, name, new_content.as_bytes()) {
         Ok(()) => ToolResult {
             success: true,
             output: format!(
-                "Edited {display_path}: replaced 1 occurrence ({} bytes)",
-                new_content.len()
+                "Edited {display_path}: replaced 1 occurrence ({} bytes){}",
+                new_content.len(),
+                edit_location(
+                    &content,
+                    &new_content,
+                    start,
+                    old_string.len(),
+                    new_string.len()
+                )
             )
             .into(),
             error: None,
@@ -315,6 +323,70 @@ fn replace_in_file(
             failure(format!("Failed to write file: {error}"))
         }
     }
+}
+
+/// Edited lines shown in the preview before the rest are summarized.
+const PREVIEW_MAX_EDITED_LINES: usize = 30;
+/// Unchanged lines shown before and after the edited region.
+const PREVIEW_CONTEXT_LINES: usize = 2;
+/// Characters kept per preview line.
+const PREVIEW_MAX_LINE_CHARS: usize = 200;
+
+/// Describe where a single replacement landed: the old and new 1-based line
+/// ranges, plus a bounded, line-numbered preview of the edited region with a
+/// little surrounding context. `old_len` is non-empty (checked by `execute`).
+fn edit_location(
+    content: &str,
+    new_content: &str,
+    start: usize,
+    old_len: usize,
+    new_len: usize,
+) -> String {
+    let newlines = |bytes: &[u8]| bytes.iter().filter(|&&b| b == b'\n').count();
+    let first = 1 + newlines(&content.as_bytes()[..start]);
+    let old_last = first + newlines(&content.as_bytes()[start..start + old_len - 1]);
+    let new_last = if new_len == 0 {
+        first
+    } else {
+        first + newlines(&new_content.as_bytes()[start..start + new_len - 1])
+    };
+
+    let mut out = format!("; lines {first}-{old_last} -> {first}-{new_last}");
+
+    let total = new_content.lines().count();
+    let win_start = first.saturating_sub(PREVIEW_CONTEXT_LINES).max(1);
+    if win_start > total {
+        return out;
+    }
+    let win_end = (new_last + PREVIEW_CONTEXT_LINES).min(total);
+    let width = win_end.to_string().len();
+    let edited_cap = first + PREVIEW_MAX_EDITED_LINES - 1;
+
+    for (index, text) in new_content
+        .lines()
+        .enumerate()
+        .skip(win_start - 1)
+        .take(win_end + 1 - win_start)
+    {
+        let ln = index + 1;
+        let edited = (first..=new_last).contains(&ln);
+        if edited && ln > edited_cap {
+            if ln == edited_cap + 1 {
+                out.push_str(&format!(
+                    "\n… {} more edited lines (lines {ln}-{new_last}); read them with file_read",
+                    new_last - edited_cap
+                ));
+            }
+            continue;
+        }
+        let marker = if edited { '+' } else { ' ' };
+        let mut shown: String = text.chars().take(PREVIEW_MAX_LINE_CHARS).collect();
+        if shown.len() < text.len() {
+            shown.push('…');
+        }
+        out.push_str(&format!("\n{marker} {ln:>width$} | {shown}"));
+    }
+    out
 }
 
 fn localize_filesystem_boundary(error: &FilesystemBoundaryError) -> String {
@@ -574,6 +646,88 @@ mod tests {
         assert_eq!(content, "goodbye world");
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    async fn edit_in_temp_file(
+        dir_name: &str,
+        initial: &str,
+        old_string: &str,
+        new_string: &str,
+    ) -> ToolResult {
+        let dir = std::env::temp_dir().join(dir_name);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::write(dir.join("test.txt"), initial)
+            .await
+            .unwrap();
+
+        let result = test_tool(dir.clone())
+            .execute(json!({
+                "path": "test.txt",
+                "old_string": old_string,
+                "new_string": new_string
+            }))
+            .await
+            .unwrap();
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        result
+    }
+
+    #[tokio::test]
+    async fn file_edit_reports_edited_lines_with_context() {
+        let result = edit_in_temp_file(
+            "zeroclaw_test_file_edit_location",
+            "l1\nl2\nl3\nl4\nl5\nl6\nl7\n",
+            "l4",
+            "A\nB",
+        )
+        .await;
+
+        assert!(result.success, "edit should succeed: {:?}", result.error);
+        let output = result.output.as_str();
+        assert!(output.contains("lines 4-4 -> 4-5"), "{output}");
+        assert!(output.contains("+ 4 | A"), "{output}");
+        assert!(output.contains("+ 5 | B"), "{output}");
+        assert!(output.contains("  2 | l2"), "{output}");
+        assert!(output.contains("  7 | l6"), "{output}");
+        assert!(!output.contains("l1"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn file_edit_caps_preview_of_large_replacement() {
+        let replacement = (1..=100)
+            .map(|i| format!("new {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let result = edit_in_temp_file(
+            "zeroclaw_test_file_edit_large_preview",
+            "a\nb\nTARGET\nc\nd\n",
+            "TARGET",
+            &replacement,
+        )
+        .await;
+
+        assert!(result.success, "edit should succeed: {:?}", result.error);
+        let output = result.output.as_str();
+        assert!(output.contains("… 70 more edited lines"), "{output}");
+        assert!(output.lines().count() < 40, "{output}");
+    }
+
+    #[tokio::test]
+    async fn file_edit_deleting_trailing_text_reports_location() {
+        let result = edit_in_temp_file(
+            "zeroclaw_test_file_edit_trailing_delete",
+            "a\nb\n",
+            "b\n",
+            "",
+        )
+        .await;
+
+        assert!(result.success, "edit should succeed: {:?}", result.error);
+        let output = result.output.as_str();
+        assert!(output.starts_with("Edited"), "{output}");
+        assert!(output.contains("lines 2-2 -> 2-2"), "{output}");
     }
 
     #[tokio::test]

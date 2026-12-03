@@ -35,7 +35,13 @@
   handle**: a no-follow, size-bounded read (10 MiB) and `write_file_atomic`,
   the same boundary helpers as `file_write`. The replacement keeps the
   original permission bits; hard links no longer share the new content, and
-  the parent directory must be writable.
+  the parent directory must be writable. A successful edit reports where it
+  landed: `Edited <path>: replaced 1 occurrence (<n> bytes); lines a-b -> a-c`
+  followed by a line-numbered preview of the edited lines (`+` marker) with 2
+  context lines on each side. The preview is bounded: at most 30 edited lines
+  (the rest summarized with a `read them with file_read` pointer) and 200
+  characters per line, so the model can confirm the edit without re-reading
+  the file.
 
 ## Where upstream conflicts
 
@@ -46,6 +52,7 @@
 | 3 | Lines always counted over the whole file | Exact totals up to 10 MiB; larger files stop at the window | R3 |
 | 4 | Binary detected only when the whole file is invalid UTF-8; such text returned unnumbered | 8 KiB sniff decides binary; non-UTF-8 text numbered per line | R4 |
 | 5 | `file_edit` reads with `read_to_string` and writes in place with `tokio::fs::write`, no size cap | Bounded no-follow read and atomic replace through the parent handle | R5 |
+| 5a | `file_edit` success output is `Edited …: replaced 1 occurrence (n bytes)` | Same prefix, then line ranges and a bounded preview (`edit_location`) | R5 |
 | 6 | Delegate result artifacts read with unbounded `read_to_string` | `DelegateTool::read_result_artifact`, capped at 10 MiB | R1 |
 
 ## Merge notes
@@ -63,7 +70,7 @@
   `with_runtime_result_budget`) and its registration in
   `crates/zeroclaw-runtime/src/tools/mod.rs`
   (`all_tools_with_runtime_on_thread`); `crates/zeroclaw-tools/src/file_edit.rs`
-  (`replace_in_file`); `DelegateTool::read_result_artifact` in
+  (`replace_in_file`, `edit_location`); `DelegateTool::read_result_artifact` in
   `crates/zeroclaw-runtime/src/tools/delegate.rs`.
 - **Tests that must survive:** `file_read_base64_rejects_oversized_file`,
   `file_read_windows_file_larger_than_exact_total_limit`,
@@ -74,7 +81,10 @@
   `file_read_numbers_non_utf8_text`, `file_read_bounds_sizeless_device_reads`,
   `file_read_fits_output_under_runtime_result_budget`;
   `file_edit_rejects_file_over_size_limit`,
-  `file_edit_replaces_file_atomically`; the `oversized` case in
+  `file_edit_replaces_file_atomically`,
+  `file_edit_reports_edited_lines_with_context`,
+  `file_edit_caps_preview_of_large_replacement`,
+  `file_edit_deleting_trailing_text_reports_location`; the `oversized` case in
   `background_lifecycle_reports_artifact_errors_without_changing_terminal_status`.
 
 ## Sources

@@ -4335,6 +4335,83 @@ pub fn tool_output_spill_dir(agent_alias: &str) -> Option<PathBuf> {
     )
 }
 
+/// Why the command allowlist gate refused a command. Rendered after the
+/// stable `Command not allowed by security policy` prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CommandDenial {
+    NoShell,
+    ReadOnly,
+    Empty,
+    Unparseable,
+    ShellExpansion,
+    FileRedirect,
+    BackgroundAmpersand,
+    LeadingEnvAssignment,
+    NotAllowlisted(String),
+    PowerShellDynamicExecutable,
+    PowerShellBatchFile,
+    PowerShellProviderArgument,
+    Argument {
+        command: String,
+        rule: &'static str,
+        hint: &'static str,
+    },
+}
+
+impl std::fmt::Display for CommandDenial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoShell => f.write_str("the configured runtime has no shell access"),
+            Self::ReadOnly => {
+                f.write_str("autonomy level is readonly, so shell commands are disabled")
+            }
+            Self::Empty => f.write_str("the command is empty"),
+            Self::Unparseable => f.write_str(
+                "the shell policy cannot parse this command; split it into simpler commands",
+            ),
+            Self::ShellExpansion => f.write_str(
+                "command substitution, backticks, variable expansion, globbing, process \
+                 substitution and ( ) grouping are not allowed; pass literal arguments",
+            ),
+            Self::FileRedirect => f.write_str(
+                "file redirection (`>`, `<`, `tee`) is not allowed; `2>/dev/null` and `2>&1` \
+                 are allowed. Read files with file_read and write them with file_write or \
+                 file_edit",
+            ),
+            Self::BackgroundAmpersand => f.write_str(
+                "background execution with `&` is not allowed; run the command in the \
+                 foreground (`&&` chaining is allowed)",
+            ),
+            Self::LeadingEnvAssignment => {
+                f.write_str("leading environment assignments (`VAR=value cmd`) are not allowed")
+            }
+            Self::NotAllowlisted(base) => write!(
+                f,
+                "`{base}` is not in allowed_commands; only a configuration change can permit it"
+            ),
+            Self::PowerShellDynamicExecutable => f.write_str(
+                "the executable must be a literal command name, not a `$variable` or quoted path",
+            ),
+            Self::PowerShellBatchFile => {
+                f.write_str("running .bat/.cmd files from PowerShell is not allowed")
+            }
+            Self::PowerShellProviderArgument => f.write_str(
+                "PowerShell provider-qualified arguments (`env:`, `hklm:`, `::`, …) are not allowed",
+            ),
+            Self::Argument {
+                command,
+                rule,
+                hint,
+            } => write!(f, "`{command}` is allowed, but {rule} is blocked; {hint}"),
+        }
+    }
+}
+
+const PACKAGE_INSTALL_HINT: &str =
+    "package installation is not available; ask the user to install the package";
+const SCRIPT_FILE_HINT: &str =
+    "write the code to a script file in the workspace with file_write and run the script by path";
+
 impl SecurityPolicy {
     // ── Risk Classification ──────────────────────────────────────────────
     // Risk is assessed per-segment (split on shell operators), and the
@@ -4539,8 +4616,10 @@ impl SecurityPolicy {
             return Err(format!("Command blocked: forbidden path argument: {path}"));
         }
 
-        if !self.is_command_allowed_for_shell(command, dialect) {
-            return Err(format!("Command not allowed by security policy: {command}"));
+        if let Err(denial) = self.check_command_allowed_for_shell(command, dialect) {
+            return Err(format!(
+                "Command not allowed by security policy: {denial}. Command: {command}"
+            ));
         }
 
         let risk = self.command_risk_level_for_shell(command, dialect);
@@ -4667,18 +4746,27 @@ impl SecurityPolicy {
     /// platform-specific redirect safety (the Windows `nul` null device is only
     /// discard-safe under `cmd.exe`).
     pub fn is_command_allowed_for_shell(&self, command: &str, dialect: ShellDialect) -> bool {
+        self.check_command_allowed_for_shell(command, dialect)
+            .is_ok()
+    }
+
+    fn check_command_allowed_for_shell(
+        &self,
+        command: &str,
+        dialect: ShellDialect,
+    ) -> Result<(), CommandDenial> {
         match dialect {
-            ShellDialect::PowerShell => self.is_simple_powershell_command_allowed(command),
+            ShellDialect::PowerShell => self.check_powershell_command(command),
             ShellDialect::Posix | ShellDialect::WindowsCmd => {
-                self.is_posix_like_command_allowed(command, dialect)
+                self.check_posix_like_command(command, dialect)
             }
-            ShellDialect::None => false,
+            ShellDialect::None => Err(CommandDenial::NoShell),
         }
     }
 
-    fn is_simple_powershell_command_allowed(&self, command: &str) -> bool {
+    fn check_powershell_command(&self, command: &str) -> Result<(), CommandDenial> {
         if self.autonomy == AutonomyLevel::ReadOnly {
-            return false;
+            return Err(CommandDenial::ReadOnly);
         }
 
         let has_wildcard = self.allowed_commands.iter().any(|c| c.trim() == "*");
@@ -4688,11 +4776,11 @@ impl SecurityPolicy {
         // apply the complete bounded PowerShell grammar before a named command
         // can qualify for an allowlist or high-risk exemption.
         if has_wildcard && !self.block_high_risk_commands {
-            return true;
+            return Ok(());
         }
 
         let Some(segments) = split_simple_powershell_pipeline(command) else {
-            return false;
+            return Err(CommandDenial::Unparseable);
         };
 
         for segment in &segments {
@@ -4702,13 +4790,13 @@ impl SecurityPolicy {
                 || raw_executable.starts_with('$')
                 || raw_executable.starts_with(['\'', '"'])
             {
-                return false;
+                return Err(CommandDenial::PowerShellDynamicExecutable);
             }
 
             let base_owned = command_basename_for_shell(raw_executable, ShellDialect::PowerShell)
                 .to_ascii_lowercase();
             if is_powershell_batch_file(&base_owned) {
-                return false;
+                return Err(CommandDenial::PowerShellBatchFile);
             }
             let base = strip_powershell_executable_suffix(&base_owned);
             if !self
@@ -4716,7 +4804,7 @@ impl SecurityPolicy {
                 .iter()
                 .any(|allowed| is_powershell_allowlist_entry_match(allowed, raw_executable, base))
             {
-                return false;
+                return Err(CommandDenial::NotAllowlisted(base.to_string()));
             }
 
             let args_cased: Vec<String> = words.map(str::to_string).collect();
@@ -4724,23 +4812,27 @@ impl SecurityPolicy {
                 .iter()
                 .any(|argument| is_powershell_provider_argument(argument))
             {
-                return false;
+                return Err(CommandDenial::PowerShellProviderArgument);
             }
             let args: Vec<String> = args_cased
                 .iter()
                 .map(|word| word.to_ascii_lowercase())
                 .collect();
-            if !self.is_args_safe(base, &args, &args_cased) {
-                return false;
+            if let Some(denial) = self.args_denial(base, &args, &args_cased) {
+                return Err(denial);
             }
         }
 
-        true
+        Ok(())
     }
 
-    fn is_posix_like_command_allowed(&self, command: &str, dialect: ShellDialect) -> bool {
+    fn check_posix_like_command(
+        &self,
+        command: &str,
+        dialect: ShellDialect,
+    ) -> Result<(), CommandDenial> {
         if self.autonomy == AutonomyLevel::ReadOnly {
-            return false;
+            return Err(CommandDenial::ReadOnly);
         }
 
         // When the operator has explicitly opted out of all command-level
@@ -4752,7 +4844,9 @@ impl SecurityPolicy {
             // The opt-out skips syntax restrictions, but not a heredoc whose
             // body boundary cannot be proven. The path and risk checks refuse
             // that command for the same reason.
-            return split_unquoted_segments_checked(command, dialect).is_ok();
+            return split_unquoted_segments_checked(command, dialect)
+                .map(|_| ())
+                .map_err(|_| CommandDenial::Unparseable);
         }
 
         if command.contains('`')
@@ -4761,7 +4855,7 @@ impl SecurityPolicy {
             || command.contains("<(")
             || command.contains(">(")
         {
-            return false;
+            return Err(CommandDenial::ShellExpansion);
         }
 
         // POSIX subshells split into their own segments below, so `(git status)`
@@ -4775,7 +4869,7 @@ impl SecurityPolicy {
             && (contains_unquoted_char(command, '(', dialect)
                 || contains_unquoted_char(command, ')', dialect))
         {
-            return false;
+            return Err(CommandDenial::ShellExpansion);
         }
 
         // Block shell redirections that target files. Allow safe forms:
@@ -4783,10 +4877,10 @@ impl SecurityPolicy {
         //   - `2>&1`, `1>&2` (fd merging)
         //   - `<<` heredocs, `<<<` here-strings (input literals)
         if contains_unsafe_output_redirect_for_shell(command, dialect) {
-            return false;
+            return Err(CommandDenial::FileRedirect);
         }
         if contains_unquoted_input_redirect(command, dialect) {
-            return false;
+            return Err(CommandDenial::FileRedirect);
         }
 
         // Block `tee` — it can write to arbitrary files, bypassing the
@@ -4795,7 +4889,7 @@ impl SecurityPolicy {
             .split_whitespace()
             .any(|w| w == "tee" || w.ends_with("/tee"))
         {
-            return false;
+            return Err(CommandDenial::FileRedirect);
         }
 
         // Block background command chaining (`&`), which can hide extra
@@ -4804,19 +4898,22 @@ impl SecurityPolicy {
         // flagged as background chaining.
         let ampersand_check = strip_fd_merge_redirects(command);
         if contains_unquoted_single_ampersand(&ampersand_check, dialect) {
-            return false;
+            return Err(CommandDenial::BackgroundAmpersand);
         }
 
         // Split on unquoted command separators and validate each sub-command.
         // An unreadable heredoc yields no segments, which must not read as
         // "every segment is allowed".
         let Ok(segments) = split_unquoted_segments_checked(command, dialect) else {
-            return false;
+            return Err(CommandDenial::Unparseable);
         };
         for segment in &segments {
             let normalized = normalized_shell_command(segment, dialect);
-            if normalized.has_ambiguous_redirection || normalized.has_leading_env_assignment {
-                return false;
+            if normalized.has_ambiguous_redirection {
+                return Err(CommandDenial::FileRedirect);
+            }
+            if normalized.has_leading_env_assignment {
+                return Err(CommandDenial::LeadingEnvAssignment);
             }
             let words = normalized.words;
             let executable = words.first().map(String::as_str).unwrap_or_default();
@@ -4833,7 +4930,7 @@ impl SecurityPolicy {
                 .iter()
                 .any(|allowed| is_allowlist_entry_match(allowed, executable, base_cmd, dialect))
             {
-                return false;
+                return Err(CommandDenial::NotAllowlisted(base_cmd.to_string()));
             }
 
             // Validate arguments for the command.
@@ -4842,33 +4939,43 @@ impl SecurityPolicy {
             //   - `args` (lowercased) for case-insensitive matches (e.g. subcommand names)
             let args_cased: Vec<String> = words.iter().skip(1).cloned().collect();
             let args: Vec<String> = args_cased.iter().map(|w| w.to_ascii_lowercase()).collect();
-            if !self.is_args_safe(base_cmd, &args, &args_cased) {
-                return false;
+            if let Some(denial) = self.args_denial(base_cmd, &args, &args_cased) {
+                return Err(denial);
             }
         }
 
         // At least one command must be present
-        segments.iter().any(|s| {
+        if segments.iter().any(|s| {
             normalized_shell_command(s.trim(), dialect)
                 .words
                 .first()
                 .is_some_and(|w| !w.is_empty())
-        })
+        }) {
+            Ok(())
+        } else {
+            Err(CommandDenial::Empty)
+        }
     }
 
-    fn is_args_safe(&self, base: &str, args: &[String], args_cased: &[String]) -> bool {
+    fn args_denial(
+        &self,
+        base: &str,
+        args: &[String],
+        args_cased: &[String],
+    ) -> Option<CommandDenial> {
         let base = base.to_ascii_lowercase();
-        match base.as_str() {
-            "find" => {
+        let (blocked, rule, hint) = match base.as_str() {
+            "find" => (
                 // GNU/BSD find execution predicates allow arbitrary child commands.
-                !args
-                    .iter()
-                    .any(|arg| matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
-            }
-            "git" => {
-                !args_cased.iter().any(|arg| arg.starts_with("-c"))
-                    && !git_delegates_to_external_command(args_cased)
-                    && !args.iter().any(|arg| {
+                args.iter()
+                    .any(|arg| matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")),
+                "`-exec`/`-execdir`/`-ok`/`-okdir`",
+                "list the matches with find and run the follow-up command separately",
+            ),
+            "git" => (
+                args_cased.iter().any(|arg| arg.starts_with("-c"))
+                    || git_delegates_to_external_command(args_cased)
+                    || args.iter().any(|arg| {
                         arg == "--config-env"
                             || arg.starts_with("--config-env=")
                             || arg == "--exec-path"
@@ -4877,48 +4984,70 @@ impl SecurityPolicy {
                             || arg.starts_with("config.")
                             || arg == "alias"
                             || arg.starts_with("alias.")
-                    })
-            }
+                    }),
+                "`-c`, `config`, `alias`, `--config-env`, `--exec-path` and external-helper forms",
+                "use git subcommands without overriding configuration or invoking helpers",
+            ),
             // `env` is also a command carrier. Its option, assignment, and
             // child-command grammar varies across platforms, so accepting
             // arguments here would let the nested executable bypass this
             // allowlist and risk-classification boundary.
-            "env" => args.is_empty(),
-            "python" | "python3" => !args
-                .iter()
-                .any(|arg| arg.starts_with("-c") || arg.starts_with("-m")),
-            "node" => {
+            "env" => (
+                !args.is_empty(),
+                "any argument to `env`",
+                "run the target command directly; bare `env` lists the environment",
+            ),
+            "python" | "python3" => (
+                args.iter()
+                    .any(|arg| arg.starts_with("-c") || arg.starts_with("-m")),
+                "inline code (`-c`) and module execution (`-m`)",
+                SCRIPT_FILE_HINT,
+            ),
+            "node" => (
                 // -e/--eval evaluates argument as JavaScript
                 // -p/--print same as --eval but prints the result
                 // starts_with covers glued form: node -e'code' (one whitespace token)
                 // Ref: https://nodejs.org/api/cli.html
-                !args.iter().any(|arg| {
+                args.iter().any(|arg| {
                     arg.starts_with("-e")
                         || arg.starts_with("--eval")
                         || arg.starts_with("-p")
                         || arg.starts_with("--print")
-                })
-            }
-            "pip" | "pip3" => {
+                }),
+                "inline evaluation (`-e`, `--eval`, `-p`, `--print`)",
+                SCRIPT_FILE_HINT,
+            ),
+            "pip" | "pip3" => (
                 // install/download fetch external packages; setup.py runs arbitrary code
                 // Ref: https://blog.phylum.io/python-package-installation-attacks/
-                !args.iter().any(|arg| arg == "install" || arg == "download")
-            }
-            "npm" => {
+                args.iter().any(|arg| arg == "install" || arg == "download"),
+                "`install`/`download`",
+                PACKAGE_INSTALL_HINT,
+            ),
+            "npm" => (
                 // exec can fetch+run remote packages (npx behavior)
                 // install fetches external packages; lifecycle scripts run arbitrary code
                 // Ref: https://cheatsheetseries.owasp.org/cheatsheets/NPM_Security_Cheat_Sheet.html
-                !args.iter().any(|arg| {
+                args.iter().any(|arg| {
                     arg == "exec" || arg == "install" || arg == "i" || arg == "add" || arg == "ci"
-                })
-            }
-            "cargo" => {
+                }),
+                "`exec`/`install`/`i`/`add`/`ci`",
+                PACKAGE_INSTALL_HINT,
+            ),
+            "cargo" => (
                 // install fetches+builds external crate; build.rs executes arbitrary code
                 // Ref: https://shnatsel.medium.com/do-not-run-any-cargo-commands-on-untrusted-projects
-                !args.iter().any(|arg| arg == "install")
-            }
-            _ => true,
-        }
+                args.iter().any(|arg| arg == "install"),
+                "`install`",
+                PACKAGE_INSTALL_HINT,
+            ),
+            _ => return None,
+        };
+        blocked.then_some(CommandDenial::Argument {
+            command: base,
+            rule,
+            hint,
+        })
     }
 
     /// Scan `command` for forbidden path arguments against a specific shell
@@ -8036,6 +8165,43 @@ mod tests {
         assert!(
             err.contains("Command not allowed by security policy"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn command_denial_reasons_distinguish_allowlist_from_argument_form() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["python3".into(), "git".into(), "ls".into()],
+            ..SecurityPolicy::default()
+        };
+        let deny = |command: &str| {
+            p.validate_command_execution_for_shell(command, true, ShellDialect::Posix)
+                .expect_err(command)
+        };
+
+        let err = deny("python3 -c 'print(1)'");
+        assert!(
+            err.contains("Command not allowed by security policy"),
+            "{err}"
+        );
+        assert!(err.contains("inline code (`-c`)"), "{err}");
+        assert!(err.contains("run the script by path"), "{err}");
+
+        let err = deny("curl http://x");
+        assert!(err.contains("`curl` is not in allowed_commands"), "{err}");
+
+        let err = deny("ls > out.txt");
+        assert!(err.contains("file redirection"), "{err}");
+
+        let err = deny("ls & ls");
+        assert!(err.contains("background execution"), "{err}");
+
+        let err = deny("git -c core.pager=x log");
+        assert!(err.contains("`git` is allowed, but "), "{err}");
+
+        assert!(
+            p.validate_command_execution_for_shell("python3 script.py", true, ShellDialect::Posix)
+                .is_ok()
         );
     }
 
