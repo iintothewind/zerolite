@@ -331,6 +331,9 @@ pub struct SecurityPolicy {
     pub data_dir: Option<PathBuf>,
     pub workspace_only: bool,
     pub allowed_commands: Vec<String>,
+    /// Shell commands refused regardless of `allowed_commands`, approval, or
+    /// autonomy. See `RiskProfileConfig::denied_commands` for the syntax.
+    pub denied_commands: Vec<String>,
     pub forbidden_paths: Vec<String>,
     /// Directories the agent can read AND write under. Includes
     /// `RiskProfileConfig.allowed_roots` plus any cross-agent
@@ -667,6 +670,9 @@ pub enum EscalationViolation {
     /// allowlists: parent ⊆ child, so the child can ADD entries but
     /// never DROP them.
     ForbiddenPathDroppedByChild { path: String },
+    /// Child drops a denied_commands entry the parent enforces (parent ⊆ child,
+    /// same direction as forbidden_paths).
+    DeniedCommandDroppedByChild { pattern: String },
     /// Child raises `shell_env_passthrough` to leak env vars the
     /// parent declined to forward.
     ShellEnvPassthroughExpanded { variable: String },
@@ -720,6 +726,10 @@ impl std::fmt::Display for EscalationViolation {
                 f,
                 "subagent drops forbidden_paths entry {path:?} that the parent enforces"
             ),
+            Self::DeniedCommandDroppedByChild { pattern } => write!(
+                f,
+                "subagent drops denied_commands entry {pattern:?} that the parent enforces"
+            ),
             Self::ShellEnvPassthroughExpanded { variable } => write!(
                 f,
                 "subagent shell_env_passthrough entry {variable:?} is not present on the parent's list"
@@ -761,6 +771,7 @@ impl Default for SecurityPolicy {
             data_dir: None,
             workspace_only: true,
             allowed_commands: default_allowed_commands(),
+            denied_commands: Vec::new(),
             forbidden_paths: default_forbidden_paths(),
             allowed_roots: Vec::new(),
             allowed_roots_read_only: Vec::new(),
@@ -3612,6 +3623,188 @@ fn is_allowlist_entry_match(
     command_names_equivalent_for_shell(allowed, executable_base, dialect)
 }
 
+/// Deepest `sh -c` / `eval` / `cmd /c` / wrapper nesting the denylist check
+/// follows before refusing the command outright.
+const DENY_MAX_NESTING: u8 = 4;
+
+/// Commands that run their trailing arguments as another command.
+const DENY_WRAPPERS: &[&str] = &[
+    "sudo", "doas", "env", "command", "exec", "nohup", "nice", "ionice", "time", "timeout",
+    "stdbuf", "xargs", "setsid", "busybox",
+];
+
+/// Shells whose `-c <script>` argument is parsed again as a command line.
+const DENY_SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "mksh"];
+
+/// `*` = any run (possibly empty, spaces included), `?` = one char. Inputs are
+/// already ASCII-lowercased by the caller. Iterative two-pointer backtracking.
+fn wildcard_match(pattern: &[char], text: &[char]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some((p, t));
+            p += 1;
+        } else if let Some((star_p, star_t)) = star {
+            p = star_p + 1;
+            t = star_t + 1;
+            star = Some((star_p, star_t + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&c| c == '*')
+}
+
+/// Word-prefix rule: `pattern` matches `line` when it matches the whole line,
+/// or the line with a trailing ` <anything>` removed, i.e.
+/// `wildcard_match(p, line) || wildcard_match(p + " *", line)`.
+/// `line` is already ASCII-lowercased.
+fn denied_pattern_matches(pattern: &str, line: &[char]) -> bool {
+    let mut pattern: Vec<char> = strip_wrapping_quotes(pattern.trim())
+        .to_ascii_lowercase()
+        .chars()
+        .collect();
+    if wildcard_match(&pattern, line) {
+        return true;
+    }
+    pattern.extend([' ', '*']);
+    wildcard_match(&pattern, line)
+}
+
+/// Check every simple command of `command` against the denylist.
+fn denied_command_in(
+    patterns: &[String],
+    command: &str,
+    dialect: ShellDialect,
+    depth: u8,
+) -> Result<(), String> {
+    if depth > DENY_MAX_NESTING {
+        return Err(
+            "Command blocked: shell nesting too deep to check against denied_commands".into(),
+        );
+    }
+    let unreadable =
+        || "Command blocked: command cannot be checked against denied_commands".to_string();
+    let segment_words: Vec<Vec<String>> = if dialect == ShellDialect::PowerShell {
+        split_powershell_pipeline_syntax(command)
+            .ok_or_else(unreadable)?
+            .iter()
+            .map(|segment| {
+                segment
+                    .split_whitespace()
+                    .map(|word| strip_wrapping_quotes(word).to_string())
+                    .collect()
+            })
+            .collect()
+    } else {
+        split_unquoted_segments_checked(command, dialect)
+            .map_err(|_| unreadable())?
+            .iter()
+            .map(|segment| normalized_shell_command(segment, dialect).words)
+            .collect()
+    };
+    for words in &segment_words {
+        if words.first().is_some_and(|first| !first.is_empty()) {
+            denied_command_in_words(patterns, words, dialect, depth)?;
+        }
+    }
+    Ok(())
+}
+
+/// Check one simple command and, when its executable is a wrapper (`sudo`,
+/// `env`, …), every trailing suffix of it. Checking every suffix avoids
+/// modelling each wrapper's option grammar; nested wrappers are covered by the
+/// outer suffix walk, so suffixes are not expanded again.
+fn denied_command_in_words(
+    patterns: &[String],
+    words: &[String],
+    dialect: ShellDialect,
+    depth: u8,
+) -> Result<(), String> {
+    let base = denied_simple_command(patterns, words, dialect, depth)?;
+    if DENY_WRAPPERS.contains(&base.as_str()) {
+        for start in 1..words.len() {
+            denied_simple_command(patterns, &words[start..], dialect, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// Match one simple command line and follow `sh -c`, `eval`, and `cmd /c`.
+/// Returns the lowercased executable basename.
+fn denied_simple_command(
+    patterns: &[String],
+    words: &[String],
+    dialect: ShellDialect,
+    depth: u8,
+) -> Result<String, String> {
+    let Some(first) = words.first() else {
+        return Ok(String::new());
+    };
+    let lowered = command_basename_for_shell(first, dialect).to_ascii_lowercase();
+    let base = if dialect == ShellDialect::PowerShell {
+        strip_powershell_executable_suffix(&lowered)
+    } else {
+        strip_windows_exe_suffix_for_shell(&lowered, dialect)
+    }
+    .to_string();
+    if base.is_empty() {
+        return Ok(base);
+    }
+
+    let mut line = base.clone();
+    for word in &words[1..] {
+        line.push(' ');
+        line.push_str(&word.to_ascii_lowercase());
+    }
+    let line_chars: Vec<char> = line.chars().collect();
+    if let Some(pattern) = patterns
+        .iter()
+        .find(|pattern| denied_pattern_matches(pattern, &line_chars))
+    {
+        return Err(format!(
+            "Command blocked by denied_commands entry {:?}: {line}",
+            pattern.trim()
+        ));
+    }
+
+    if DENY_SHELLS.contains(&base.as_str()) {
+        let script_flag = words.iter().skip(1).position(|word| {
+            word.strip_prefix('-').is_some_and(|flags| {
+                !flags.is_empty()
+                    && flags.chars().all(|c| c.is_ascii_alphabetic())
+                    && flags.contains('c')
+            })
+        });
+        if let Some(script) = script_flag.and_then(|i| words.get(i + 2)) {
+            denied_command_in(patterns, script, ShellDialect::Posix, depth + 1)?;
+        }
+    } else if base == "eval" && words.len() > 1 {
+        denied_command_in(patterns, &words[1..].join(" "), dialect, depth + 1)?;
+    } else if base == "cmd" && dialect == ShellDialect::WindowsCmd {
+        let switch = words
+            .iter()
+            .skip(1)
+            .position(|word| word.eq_ignore_ascii_case("/c") || word.eq_ignore_ascii_case("/k"));
+        if let Some(i) = switch {
+            let rest = &words[i + 2..];
+            if !rest.is_empty() {
+                denied_command_in(
+                    patterns,
+                    &rest.join(" "),
+                    ShellDialect::WindowsCmd,
+                    depth + 1,
+                )?;
+            }
+        }
+    }
+    Ok(base)
+}
+
 /// Decide whether a completed PowerShell token must be rejected by the bounded
 /// grammar. Two shapes are rejected because the token the later provider, path,
 /// allowlist, and risk checks would inspect differs from the argument
@@ -4304,6 +4497,16 @@ impl SecurityPolicy {
         self.validate_command_execution_for_shell(command, approved, ShellDialect::Posix)
     }
 
+    /// Refuse `command` when any simple command it would run matches a
+    /// `denied_commands` entry. Unparseable input is refused only when the
+    /// list is non-empty.
+    fn check_denied_commands(&self, command: &str, dialect: ShellDialect) -> Result<(), String> {
+        if self.denied_commands.is_empty() {
+            return Ok(());
+        }
+        denied_command_in(&self.denied_commands, command, dialect, 0)
+    }
+
     /// Validate a command against the policy and the runtime's shell language.
     ///
     /// The dialect decides platform-specific redirect safety (e.g. the Windows
@@ -4318,6 +4521,10 @@ impl SecurityPolicy {
         if dialect == ShellDialect::None {
             return Err("Command blocked: configured runtime has no shell access".into());
         }
+
+        // The denylist wins over every allow path (allowlist, wildcard escape
+        // hatch, approval), so it runs first.
+        self.check_denied_commands(command, dialect)?;
 
         // Path confinement here is specific to Windows shell dialects, whose
         // relative forms (`..\x`, `C:x`) the host-default PathGuardedTool
@@ -5648,6 +5855,21 @@ impl SecurityPolicy {
             }
         }
 
+        // denied_commands follows the same direction: the child may add
+        // entries but must keep every parent entry.
+        for parent_denied in &parent.denied_commands {
+            let wanted = parent_denied.trim();
+            if !self
+                .denied_commands
+                .iter()
+                .any(|c| c.trim().eq_ignore_ascii_case(wanted))
+            {
+                return Err(EscalationViolation::DeniedCommandDroppedByChild {
+                    pattern: parent_denied.clone(),
+                });
+            }
+        }
+
         // shell_env_passthrough is a leak surface: every child entry
         // must already be on the parent's list.
         for var in &self.shell_env_passthrough {
@@ -5723,6 +5945,7 @@ impl SecurityPolicy {
             data_dir: None,
             workspace_only: effective_workspace_only,
             allowed_commands: risk_profile.allowed_commands.clone(),
+            denied_commands: risk_profile.denied_commands.clone(),
             forbidden_paths: risk_profile.forbidden_paths.clone(),
             allowed_roots: risk_profile
                 .allowed_roots
@@ -6113,6 +6336,7 @@ mod tests {
             level: AutonomyLevel::ReadOnly,
             workspace_only: true,
             allowed_commands: vec!["only_this".into()],
+            denied_commands: vec![],
             forbidden_paths: vec!["/secret".into()],
             require_approval_for_medium_risk: false,
             block_high_risk_commands: false,
@@ -6457,6 +6681,156 @@ mod tests {
         assert!(!p.is_command_allowed("wget http://evil.com"));
         assert!(!p.is_command_allowed("ruby exploit.rb"));
         assert!(!p.is_command_allowed("perl malicious.pl"));
+    }
+
+    fn denied_yolo_policy(denied: &[&str]) -> SecurityPolicy {
+        SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            require_approval_for_medium_risk: false,
+            workspace_only: false,
+            forbidden_paths: vec![],
+            denied_commands: denied.iter().map(|d| (*d).to_string()).collect(),
+            ..SecurityPolicy::default()
+        }
+    }
+
+    #[test]
+    fn denied_commands_block_direct_and_wrapped_forms() {
+        let p = denied_yolo_policy(&["docker pull*", "apt*", "pip*"]);
+        for cmd in [
+            "docker pull nginx",
+            "DOCKER PULL nginx",
+            "/usr/bin/docker pull x",
+            "docker \"pull\" x",
+            "docker  pull x",
+            "apt install -y curl",
+            "apt-get update",
+            "pip3 install requests",
+            "ls && apt update",
+            "echo $(apt list)",
+            "echo `pip list`",
+            "sudo -u root apt install x",
+            "env FOO=1 pip install x",
+            "timeout 10 docker pull x",
+            "bash -c \"docker pull x\"",
+            "sh -lc 'ls; apt update'",
+            "eval docker pull x",
+            "sudo bash -c \"pip install x\"",
+        ] {
+            let err = p
+                .validate_command_execution_for_shell(cmd, true, ShellDialect::Posix)
+                .expect_err(cmd);
+            assert!(err.contains("denied_commands"), "{cmd}: {err}");
+        }
+    }
+
+    #[test]
+    fn denied_commands_leave_other_commands_allowed() {
+        let p = denied_yolo_policy(&["docker pull*", "apt*", "pip*"]);
+        for cmd in [
+            "docker ps",
+            "docker images",
+            "ls -la",
+            "echo apt",
+            "dockerd --version",
+        ] {
+            assert!(
+                p.validate_command_execution_for_shell(cmd, true, ShellDialect::Posix)
+                    .is_ok(),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn denied_commands_plain_entries_match_whole_word_prefixes() {
+        let check = |denied: &str, cmd: &str| {
+            denied_yolo_policy(&[denied])
+                .validate_command_execution_for_shell(cmd, true, ShellDialect::Posix)
+                .is_ok()
+        };
+        assert!(!check("docker", "docker ps"));
+        assert!(check("docker", "dockerd"));
+        assert!(!check("docker pull", "docker pull nginx"));
+        assert!(!check("docker pull", "docker pull"));
+        assert!(check("docker pull", "docker pullx"));
+    }
+
+    #[test]
+    fn denied_commands_empty_list_changes_nothing() {
+        let p = denied_yolo_policy(&[]);
+        assert!(
+            p.validate_command_execution_for_shell(
+                "bash -c \"docker pull x\"",
+                true,
+                ShellDialect::Posix
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn denied_commands_win_over_explicit_allow_and_approval() {
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            allowed_commands: vec!["docker".into()],
+            denied_commands: vec!["docker pull*".into()],
+            ..SecurityPolicy::default()
+        };
+        let err = p
+            .validate_command_execution_for_shell("docker pull x", true, ShellDialect::Posix)
+            .unwrap_err();
+        assert!(err.contains("denied_commands"), "{err}");
+    }
+
+    #[test]
+    fn denied_commands_refuse_excessive_nesting() {
+        let p = denied_yolo_policy(&["apt*"]);
+        let err = p
+            .validate_command_execution_for_shell(
+                "eval eval eval eval eval ls",
+                true,
+                ShellDialect::Posix,
+            )
+            .unwrap_err();
+        assert!(err.contains("nesting too deep"), "{err}");
+    }
+
+    #[test]
+    fn denied_wildcard_match_semantics() {
+        let m = |p: &str, t: &str| {
+            wildcard_match(
+                &p.chars().collect::<Vec<_>>(),
+                &t.chars().collect::<Vec<_>>(),
+            )
+        };
+        assert!(m("a*c", "abc"));
+        assert!(m("a*c", "ac"));
+        assert!(!m("a?c", "ac"));
+        assert!(m("*", ""));
+    }
+
+    #[test]
+    fn denied_commands_child_must_keep_parent_entries() {
+        let parent = SecurityPolicy {
+            denied_commands: vec!["apt*".into()],
+            ..SecurityPolicy::default()
+        };
+        let dropped = SecurityPolicy {
+            denied_commands: vec![],
+            ..parent.clone()
+        };
+        assert!(matches!(
+            dropped.ensure_no_escalation_beyond(&parent),
+            Err(EscalationViolation::DeniedCommandDroppedByChild { ref pattern }) if pattern == "apt*"
+        ));
+        let kept = SecurityPolicy {
+            denied_commands: vec!["APT*".into(), "pip*".into()],
+            ..parent.clone()
+        };
+        assert!(kept.ensure_no_escalation_beyond(&parent).is_ok());
     }
 
     #[test]

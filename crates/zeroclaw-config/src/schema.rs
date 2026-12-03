@@ -15016,6 +15016,17 @@ pub struct RiskProfileConfig {
     pub workspace_only: bool,
     /// Allowlist of executable names for shell execution.
     pub allowed_commands: Vec<String>,
+    /// Shell commands refused under this profile, even when `allowed_commands`
+    /// permits them (including `"*"`) and even when approved. Each entry is
+    /// matched case-insensitively against every simple command the shell would
+    /// run, written as `<executable basename> <args…>` joined by single spaces.
+    /// `*` matches any run of characters (spaces included), `?` one character.
+    /// An entry also matches when it covers a leading whole-word prefix, so
+    /// `docker pull` blocks `docker pull nginx` and `docker` blocks every docker
+    /// command but not `dockerd`. Common wrappers (`sudo`, `env`, `xargs`, …),
+    /// `sh -c '…'` and `eval` are looked through. Best-effort: it cannot see
+    /// commands launched from scripts or interpreters.
+    pub denied_commands: Vec<String>,
     /// Explicit path denylist.
     pub forbidden_paths: Vec<String>,
     /// Require approval for medium-risk operations.
@@ -15107,6 +15118,7 @@ impl Default for RiskProfileConfig {
             level: AutonomyLevel::Supervised,
             workspace_only: true,
             allowed_commands: crate::policy::default_allowed_commands(),
+            denied_commands: Vec::new(),
             forbidden_paths: crate::policy::default_forbidden_paths(),
             require_approval_for_medium_risk: true,
             block_high_risk_commands: true,
@@ -25144,6 +25156,11 @@ impl Config {
                     anyhow::bail!(
                         "risk_profiles.{profile_alias}.shell_env_passthrough[{i}] is invalid ({env_name}); expected [A-Za-z_][A-Za-z0-9_]*"
                     );
+                }
+            }
+            for (i, pattern) in profile.denied_commands.iter().enumerate() {
+                if pattern.trim().is_empty() {
+                    anyhow::bail!("risk_profiles.{profile_alias}.denied_commands[{i}] is empty");
                 }
             }
             // `deny_all_tools` is the explicit deny-all gate; `allowed_tools = []`
@@ -54350,6 +54367,19 @@ group_policy = "all"
         ];
         let err = cfg.validate().expect_err("duplicate delegate must fail");
         assert!(format!("{err:#}").contains("duplicates"), "{err:#}");
+    }
+
+    #[test]
+    async fn validate_rejects_blank_denied_command() {
+        let mut cfg = delegate_roster_config();
+        cfg.risk_profiles.get_mut("shared").unwrap().denied_commands = vec!["  ".into()];
+        let err = cfg
+            .validate()
+            .expect_err("blank denied_commands entry must fail");
+        assert!(
+            format!("{err:#}").contains("denied_commands[0] is empty"),
+            "{err:#}"
+        );
     }
 
     #[test]
