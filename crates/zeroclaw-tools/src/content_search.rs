@@ -1,9 +1,9 @@
+use crate::search_process::{ProcessEnd, ProcessError, run_line_process};
 use async_trait::async_trait;
 use regex::RegexBuilder;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
@@ -251,7 +251,16 @@ impl Tool for ContentSearchTool {
 
         let formatted = match backend {
             SearchBackend::Ripgrep | SearchBackend::Grep => {
-                let raw_stdout = match self
+                // grep receives a de-verbatimized search path (see build_grep_command), so its
+                // output paths are de-verbatimized too — relativize against a matching prefix.
+                let ws = strip_verbatim_prefix(&workspace_canon);
+                let prefix_root: &Path = if backend == SearchBackend::Ripgrep {
+                    &workspace_canon
+                } else {
+                    ws.as_ref()
+                };
+                let mut collector = LineCollector::new(prefix_root, output_mode, max_results);
+                if let Err(result) = self
                     .execute_external_search(
                         backend,
                         pattern,
@@ -262,21 +271,13 @@ impl Tool for ContentSearchTool {
                         context_before,
                         context_after,
                         multiline,
+                        &mut collector,
                     )
                     .await
                 {
-                    Ok(output) => output,
-                    Err(result) => return Ok(result),
-                };
-
-                if backend == SearchBackend::Ripgrep {
-                    format_rg_output(&raw_stdout, &workspace_canon, output_mode, max_results)
-                } else {
-                    // grep receives a de-verbatimized search path (see build_grep_command), so its
-                    // output paths are de-verbatimized too — relativize against a matching prefix.
-                    let ws = strip_verbatim_prefix(&workspace_canon);
-                    format_grep_output(&raw_stdout, ws.as_ref(), output_mode, max_results)
+                    return Ok(result);
                 }
+                collector.finish()
             }
             SearchBackend::Internal => {
                 let pattern = pattern.to_string();
@@ -342,6 +343,7 @@ impl Tool for ContentSearchTool {
 }
 
 impl ContentSearchTool {
+    #[allow(clippy::too_many_arguments)]
     async fn execute_external_search(
         &self,
         backend: SearchBackend,
@@ -353,8 +355,9 @@ impl ContentSearchTool {
         context_before: usize,
         context_after: usize,
         multiline: bool,
-    ) -> Result<String, ToolResult> {
-        let mut cmd = match backend {
+        collector: &mut LineCollector<'_>,
+    ) -> Result<(), ToolResult> {
+        let cmd = match backend {
             SearchBackend::Ripgrep => build_rg_command(
                 pattern,
                 resolved_canon,
@@ -385,52 +388,30 @@ impl ContentSearchTool {
             }
         };
 
-        // Security: clear environment, keep only safe variables
-        cmd.env_clear();
-        for key in &["PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE"] {
-            if let Ok(val) = std::env::var(key) {
-                cmd.env(key, val);
-            }
-        }
-
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-
-        let output = match tokio::time::timeout(
-            std::time::Duration::from_secs(TIMEOUT_SECS),
-            tokio::process::Command::from(cmd).output(),
-        )
+        let error = match run_line_process(cmd, Duration::from_secs(TIMEOUT_SECS), |line| {
+            collector.push(line)
+        })
         .await
         {
-            Ok(Ok(out)) => out,
-            Ok(Err(e)) => {
-                return Err(ToolResult {
-                    success: false,
-                    output: ToolOutput::default(),
-                    error: Some(format!("Failed to execute search command: {e}")),
-                });
+            Ok(ProcessEnd::Stopped) => return Ok(()),
+            // Exit code: 0 = matches found, 1 = no matches (grep/rg), 2 = error
+            Ok(ProcessEnd::Exited { code, stderr }) => {
+                if code.unwrap_or(-1) < 2 {
+                    return Ok(());
+                }
+                format!("Search error: {}", stderr.trim())
             }
-            Err(_) => {
-                return Err(ToolResult {
-                    success: false,
-                    output: ToolOutput::default(),
-                    error: Some(format!("Search timed out after {TIMEOUT_SECS} seconds.")),
-                });
+            Err(ProcessError::Spawn(e)) => format!("Failed to execute search command: {e}"),
+            Err(ProcessError::Read(e)) => format!("Failed to read search output: {e}"),
+            Err(ProcessError::TimedOut) => {
+                format!("Search timed out after {TIMEOUT_SECS} seconds.")
             }
         };
-
-        // Exit code: 0 = matches found, 1 = no matches (grep/rg), 2 = error
-        let exit_code = output.status.code().unwrap_or(-1);
-        if exit_code >= 2 {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(format!("Search error: {}", stderr.trim())),
-            });
-        }
-
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Err(ToolResult {
+            success: false,
+            output: ToolOutput::default(),
+            error: Some(error),
+        })
     }
 }
 
@@ -471,12 +452,13 @@ fn run_internal_search_with_deadline(
         &mut results_seen,
     )?;
 
-    Ok(format_line_output(
-        &raw_lines.join("\n"),
-        workspace_canon,
-        output_mode,
-        max_results,
-    ))
+    let mut collector = LineCollector::new(workspace_canon, output_mode, max_results);
+    for line in &raw_lines {
+        if !collector.push(line) {
+            break;
+        }
+    }
+    Ok(collector.finish())
 }
 
 fn check_internal_deadline(deadline: Instant) -> anyhow::Result<()> {
@@ -836,58 +818,51 @@ fn build_grep_command(
     cmd
 }
 
-fn format_rg_output(
-    raw: &str,
-    workspace_canon: &std::path::Path,
-    output_mode: &str,
+/// Incremental formatter for line-oriented search output (`rg`, `grep`, and
+/// the internal backend's equivalent lines). Fed one raw line at a time so
+/// external backends can stop as soon as the result limit is reached.
+struct LineCollector<'a> {
+    workspace_prefix: std::borrow::Cow<'a, str>,
+    output_mode: &'a str,
     max_results: usize,
-) -> String {
-    format_line_output(raw, workspace_canon, output_mode, max_results)
+    lines: Vec<String>,
+    file_set: std::collections::HashSet<String>,
+    total_matches: usize,
+    truncated: bool,
+    content_limit_reached: bool,
 }
 
-fn format_grep_output(
-    raw: &str,
-    workspace_canon: &std::path::Path,
-    output_mode: &str,
-    max_results: usize,
-) -> String {
-    format_line_output(raw, workspace_canon, output_mode, max_results)
-}
-
-fn format_line_output(
-    raw: &str,
-    workspace_canon: &std::path::Path,
-    output_mode: &str,
-    max_results: usize,
-) -> String {
-    if raw.trim().is_empty() {
-        return "No matches found.".to_string();
+impl<'a> LineCollector<'a> {
+    fn new(workspace_canon: &'a Path, output_mode: &'a str, max_results: usize) -> Self {
+        Self {
+            workspace_prefix: workspace_canon.to_string_lossy(),
+            output_mode,
+            max_results,
+            lines: Vec::new(),
+            file_set: std::collections::HashSet::new(),
+            total_matches: 0,
+            truncated: false,
+            content_limit_reached: false,
+        }
     }
 
-    let workspace_prefix = workspace_canon.to_string_lossy();
-
-    let mut lines: Vec<String> = Vec::new();
-    let mut truncated = false;
-    let mut file_set = std::collections::HashSet::new();
-    let mut total_matches: usize = 0;
-    let mut content_limit_reached = false;
-
-    for line in raw.lines() {
+    /// One raw output line. Returns false once no further line can be kept.
+    fn push(&mut self, line: &str) -> bool {
         if line.is_empty() {
-            continue;
+            return true;
         }
 
         // Relativize paths: strip workspace prefix
-        let relativized = relativize_path(line, &workspace_prefix);
+        let relativized = relativize_path(line, &self.workspace_prefix);
 
-        match output_mode {
+        match self.output_mode {
             "files_with_matches" => {
                 let path = relativized.trim();
-                if !path.is_empty() && file_set.insert(path.to_string()) {
-                    lines.push(path.to_string());
-                    if lines.len() >= max_results {
-                        truncated = true;
-                        break;
+                if !path.is_empty() && self.file_set.insert(path.to_string()) {
+                    self.lines.push(path.to_string());
+                    if self.lines.len() >= self.max_results {
+                        self.truncated = true;
+                        return false;
                     }
                 }
             }
@@ -896,12 +871,12 @@ fn format_line_output(
                 if let Some((path, count)) = parse_count_line(&relativized)
                     && count > 0
                 {
-                    file_set.insert(path.to_string());
-                    total_matches += count;
-                    lines.push(format!("{path}:{count}"));
-                    if lines.len() >= max_results {
-                        truncated = true;
-                        break;
+                    self.file_set.insert(path.to_string());
+                    self.total_matches += count;
+                    self.lines.push(format!("{path}:{count}"));
+                    if self.lines.len() >= self.max_results {
+                        self.truncated = true;
+                        return false;
                     }
                 }
             }
@@ -909,80 +884,84 @@ fn format_line_output(
                 // content mode: pass through with relativized paths
                 // Track files from both match and context lines.
                 if relativized == "--" {
-                    lines.push(relativized);
-                    continue;
+                    self.lines.push(relativized);
+                    return true;
                 }
                 if let Some((path, is_match)) = parse_content_line(&relativized) {
-                    if content_limit_reached && is_match {
-                        break;
+                    if self.content_limit_reached && is_match {
+                        return false;
                     }
-                    file_set.insert(path.to_string());
+                    self.file_set.insert(path.to_string());
                     if is_match {
-                        if total_matches >= max_results {
-                            truncated = true;
-                            break;
+                        if self.total_matches >= self.max_results {
+                            self.truncated = true;
+                            return false;
                         }
-                        total_matches += 1;
-                        if total_matches >= max_results {
-                            truncated = true;
-                            content_limit_reached = true;
+                        self.total_matches += 1;
+                        if self.total_matches >= self.max_results {
+                            self.truncated = true;
+                            self.content_limit_reached = true;
                         }
                     }
                 } else {
                     // Unknown line format: keep output visible and count conservatively as a match.
-                    if total_matches >= max_results {
-                        truncated = true;
-                        break;
+                    if self.total_matches >= self.max_results {
+                        self.truncated = true;
+                        return false;
                     }
-                    total_matches += 1;
-                    if total_matches >= max_results {
-                        truncated = true;
-                        content_limit_reached = true;
+                    self.total_matches += 1;
+                    if self.total_matches >= self.max_results {
+                        self.truncated = true;
+                        self.content_limit_reached = true;
                     }
                 }
-                lines.push(relativized);
+                self.lines.push(relativized);
             }
         }
+        true
     }
 
-    if lines.is_empty() {
-        return "No matches found.".to_string();
-    }
-
-    use std::fmt::Write;
-    let mut buf = lines.join("\n");
-
-    if truncated {
-        let _ = write!(
-            buf,
-            "\n\n[Results truncated: showing first {max_results} results]"
-        );
-    }
-
-    match output_mode {
-        "files_with_matches" => {
-            let _ = write!(buf, "\n\nTotal: {} files", file_set.len());
+    fn finish(self) -> String {
+        if self.lines.is_empty() {
+            return "No matches found.".to_string();
         }
-        "count" => {
+
+        use std::fmt::Write;
+        let mut buf = self.lines.join("\n");
+
+        if self.truncated {
             let _ = write!(
                 buf,
-                "\n\nTotal: {} matches in {} files",
-                total_matches,
-                file_set.len()
+                "\n\n[Results truncated: showing first {} results]",
+                self.max_results
             );
         }
-        _ => {
-            // content mode: show summary
-            let _ = write!(
-                buf,
-                "\n\nTotal: {} matching lines in {} files",
-                total_matches,
-                file_set.len()
-            );
-        }
-    }
 
-    buf
+        match self.output_mode {
+            "files_with_matches" => {
+                let _ = write!(buf, "\n\nTotal: {} files", self.file_set.len());
+            }
+            "count" => {
+                let _ = write!(
+                    buf,
+                    "\n\nTotal: {} matches in {} files",
+                    self.total_matches,
+                    self.file_set.len()
+                );
+            }
+            _ => {
+                // content mode: show summary
+                let _ = write!(
+                    buf,
+                    "\n\nTotal: {} matching lines in {} files",
+                    self.total_matches,
+                    self.file_set.len()
+                );
+            }
+        }
+
+        buf
+    }
 }
 
 /// Strip workspace prefix from a line, converting absolute paths to relative.
@@ -1536,10 +1515,42 @@ mod tests {
     }
 
     #[test]
-    fn format_line_output_content_counts_match_lines_only() {
+    fn line_collector_content_counts_match_lines_only() {
         let raw = "src/main.rs-1-use std::fmt;\nsrc/main.rs:2:fn main() {}\n--\nsrc/lib.rs:10:pub fn f() {}";
-        let output = format_line_output(raw, std::path::Path::new("/workspace"), "content", 100);
+        let mut collector = LineCollector::new(std::path::Path::new("/workspace"), "content", 100);
+        for line in raw.lines() {
+            assert!(collector.push(line));
+        }
+        let output = collector.finish();
         assert!(output.contains("Total: 2 matching lines in 2 files"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn content_search_external_backend_stops_at_max_results() {
+        let dir = TempDir::new().unwrap();
+        let body: String = (0..20_000).map(|n| format!("hit {n}\n")).collect();
+        std::fs::write(dir.path().join("big.txt"), body).unwrap();
+
+        let tool = ContentSearchTool::new(test_security(dir.path().to_path_buf()));
+        let result = tool
+            .execute(json!({"pattern": "hit", "max_results": 5}))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        assert!(
+            result
+                .output
+                .contains("[Results truncated: showing first 5 results]"),
+            "{}",
+            result.output
+        );
+        assert!(
+            result.output.contains("Total: 5 matching lines in 1 files"),
+            "{}",
+            result.output
+        );
     }
 
     #[test]

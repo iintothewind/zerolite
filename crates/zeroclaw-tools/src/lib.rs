@@ -105,6 +105,7 @@ pub mod report_template_tool;
 pub mod report_templates;
 #[cfg(feature = "tools-external")]
 pub mod screenshot;
+mod search_process;
 pub mod send_via;
 pub mod session_memory;
 pub mod sessions;

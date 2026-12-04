@@ -1,20 +1,56 @@
+use crate::search_process::{ProcessEnd, ProcessError, run_line_process};
 use async_trait::async_trait;
 use serde_json::json;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 
 const MAX_RESULTS: usize = 1000;
+const TIMEOUT_SECS: u64 = 30;
 
 /// Search for files by glob pattern within the workspace.
 pub struct GlobSearchTool {
     security: Arc<SecurityPolicy>,
+    backend: GlobBackend,
 }
 
 impl GlobSearchTool {
     pub fn new(security: Arc<SecurityPolicy>) -> Self {
-        Self { security }
+        Self {
+            security,
+            backend: detect_glob_backend(),
+        }
     }
+
+    #[cfg(test)]
+    fn new_with_backend(security: Arc<SecurityPolicy>, backend: GlobBackend) -> Self {
+        Self { security, backend }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GlobBackend {
+    /// `fd` / `fdfind` executable name.
+    Fd(&'static str),
+    /// The `glob` crate walk on the blocking pool.
+    Internal,
+}
+
+/// fd on non-Windows hosts when installed (Debian names it `fdfind`).
+/// Windows always walks internally: fd would need verbatim-path handling.
+fn detect_glob_backend() -> GlobBackend {
+    if cfg!(windows) {
+        return GlobBackend::Internal;
+    }
+    fd_program().map_or(GlobBackend::Internal, GlobBackend::Fd)
+}
+
+fn fd_program() -> Option<&'static str> {
+    ["fdfind", "fd"]
+        .into_iter()
+        .find(|name| which::which(name).is_ok())
 }
 
 #[async_trait]
@@ -89,16 +125,13 @@ impl Tool for GlobSearchTool {
             .to_string_lossy()
             .to_string();
 
-        let entries = match glob::glob(&full_pattern) {
-            Ok(paths) => paths,
-            Err(e) => {
-                return Ok(ToolResult {
-                    success: false,
-                    output: ToolOutput::default(),
-                    error: Some(format!("Invalid glob pattern: {e}")),
-                });
-            }
-        };
+        if let Err(e) = glob::Pattern::new(&full_pattern) {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(format!("Invalid glob pattern: {e}")),
+            });
+        }
 
         let workspace = &self.security.workspace_dir;
         let workspace_canon = match std::fs::canonicalize(workspace) {
@@ -112,40 +145,35 @@ impl Tool for GlobSearchTool {
             }
         };
 
-        let mut results = Vec::new();
-        let mut truncated = false;
-
-        for entry in entries {
-            let path = match entry {
-                Ok(p) => p,
-                Err(_) => continue, // skip unreadable entries
-            };
-
-            // Canonicalize to resolve symlinks, then verify still inside workspace
-            let resolved = match std::fs::canonicalize(&path) {
-                Ok(p) => p,
-                Err(_) => continue, // skip broken symlinks / unresolvable paths
-            };
-
-            if !self.security.is_resolved_path_readable(&resolved) {
-                continue;
+        let outcome = match self.backend {
+            GlobBackend::Fd(program) => {
+                run_fd_glob(program, &full_pattern, &workspace_canon, &self.security).await
             }
-
-            // Only include files, not directories
-            if resolved.is_dir() {
-                continue;
+            GlobBackend::Internal => {
+                let security = (*self.security).clone();
+                let deadline = Instant::now() + Duration::from_secs(TIMEOUT_SECS);
+                let task = tokio::task::spawn_blocking(move || {
+                    run_internal_glob(full_pattern, workspace_canon, security, deadline)
+                });
+                match tokio::time::timeout(Duration::from_secs(TIMEOUT_SECS), task).await {
+                    Ok(Ok(Ok(found))) => Ok(found),
+                    Ok(Ok(Err(e))) => Err(format!("Search error: {e}")),
+                    Ok(Err(e)) => Err(format!("Search task failed: {e}")),
+                    Err(_) => Err(format!("Search timed out after {TIMEOUT_SECS} seconds.")),
+                }
             }
+        };
 
-            // Convert to workspace-relative path
-            if let Ok(rel) = resolved.strip_prefix(&workspace_canon) {
-                results.push(rel.to_string_lossy().to_string());
+        let (mut results, truncated) = match outcome {
+            Ok(found) => found,
+            Err(error) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(error),
+                });
             }
-
-            if results.len() >= MAX_RESULTS {
-                truncated = true;
-                break;
-            }
-        }
+        };
 
         results.sort();
 
@@ -169,6 +197,178 @@ impl Tool for GlobSearchTool {
             output: output.into(),
             error: None,
         })
+    }
+}
+
+/// Canonicalize, require readable, drop directories, relativize to the
+/// workspace. None = skip the entry.
+fn accept_entry(path: &Path, workspace_canon: &Path, security: &SecurityPolicy) -> Option<String> {
+    // Canonicalize to resolve symlinks, then verify still inside workspace;
+    // broken symlinks / unresolvable paths are skipped.
+    let resolved = std::fs::canonicalize(path).ok()?;
+    if !security.is_resolved_path_readable(&resolved) {
+        return None;
+    }
+    // Only include files, not directories
+    if resolved.is_dir() {
+        return None;
+    }
+    resolved
+        .strip_prefix(workspace_canon)
+        .ok()
+        .map(|rel| rel.to_string_lossy().to_string())
+}
+
+/// The `glob` crate walk. Runs on the blocking pool; returns `(results, truncated)`.
+fn run_internal_glob(
+    full_pattern: String,
+    workspace_canon: PathBuf,
+    security: SecurityPolicy,
+    deadline: Instant,
+) -> anyhow::Result<(Vec<String>, bool)> {
+    let check_deadline = || {
+        if Instant::now() >= deadline {
+            anyhow::bail!("Search timed out after {TIMEOUT_SECS} seconds.");
+        }
+        Ok(())
+    };
+    check_deadline()?;
+    let mut results = Vec::new();
+    for entry in glob::glob(&full_pattern)? {
+        check_deadline()?;
+        // skip unreadable entries
+        let Ok(path) = entry else { continue };
+        if let Some(rel) = accept_entry(&path, &workspace_canon, &security) {
+            results.push(rel);
+            if results.len() >= MAX_RESULTS {
+                return Ok((results, true));
+            }
+        }
+    }
+    Ok((results, false))
+}
+
+/// How to hand a glob pattern to fd so it prunes the walk like `glob` does:
+/// walk from the literal prefix, never deeper than the pattern reaches.
+#[derive(Debug, PartialEq, Eq)]
+struct FdPlan {
+    root: PathBuf,
+    tail: String,
+    max_depth: Option<usize>,
+}
+
+fn fd_plan(full_pattern: &str) -> FdPlan {
+    let is_wild = |c: &str| c.contains(['*', '?', '[', '{']);
+    let components: Vec<&str> = full_pattern.split('/').filter(|c| !c.is_empty()).collect();
+    let mut literal = components.iter().take_while(|c| !is_wild(c)).count();
+    if literal == components.len() {
+        literal = literal.saturating_sub(1);
+    }
+
+    let mut root = PathBuf::from(if full_pattern.starts_with('/') {
+        "/"
+    } else {
+        ""
+    });
+    root.extend(&components[..literal]);
+    let tail = &components[literal..];
+    let max_depth = if tail.iter().any(|c| c.contains("**")) {
+        None
+    } else {
+        Some(tail.len())
+    };
+    FdPlan {
+        root,
+        tail: tail.join("/"),
+        max_depth,
+    }
+}
+
+/// Backslash-escape glob metacharacters so a literal path matches itself in fd's glob.
+fn escape_glob_literal(literal: &str) -> String {
+    let mut out = String::with_capacity(literal.len());
+    for c in literal.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// fd walk with flags that reproduce the `glob` crate's result set: dotfiles
+/// and ignored files included, symlinked directories followed, case-sensitive,
+/// `*` not crossing `/`. Stops (and kills fd) at `MAX_RESULTS` accepted files.
+async fn run_fd_glob(
+    program: &str,
+    full_pattern: &str,
+    workspace_canon: &Path,
+    security: &SecurityPolicy,
+) -> Result<(Vec<String>, bool), String> {
+    let plan = fd_plan(full_pattern);
+    // A trailing `**` matches only directories in `glob`, and directories are
+    // never returned, so such a pattern yields nothing on either backend.
+    if plan.tail.is_empty() || plan.tail == "**" || plan.tail.ends_with("/**") {
+        return Ok((Vec::new(), false));
+    }
+    // A missing literal prefix matches nothing, as with `glob`.
+    let Ok(root) = std::fs::canonicalize(&plan.root) else {
+        return Ok((Vec::new(), false));
+    };
+    let root_text = root.to_string_lossy();
+    let fd_glob = format!(
+        "{}/{}",
+        escape_glob_literal(root_text.trim_end_matches('/')),
+        plan.tail
+    );
+
+    let mut cmd = std::process::Command::new(program);
+    cmd.args([
+        "--glob",
+        "--full-path",
+        "--hidden",
+        "--no-ignore",
+        "--follow",
+        "--absolute-path",
+        "--case-sensitive",
+        "--type",
+        "f",
+        "--color",
+        "never",
+    ]);
+    if let Some(depth) = plan.max_depth {
+        cmd.arg("--max-depth").arg(depth.to_string());
+    }
+    cmd.arg("--").arg(fd_glob).arg(&root);
+
+    let mut results = Vec::new();
+    let mut truncated = false;
+    let end = run_line_process(cmd, Duration::from_secs(TIMEOUT_SECS), |line| {
+        if let Some(rel) = accept_entry(Path::new(line), workspace_canon, security) {
+            results.push(rel);
+            if results.len() >= MAX_RESULTS {
+                truncated = true;
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+
+    match end {
+        // fd exits 2 on usage errors; 1 covers runtime errors such as
+        // unreadable directories, which `glob` also skips.
+        Ok(ProcessEnd::Exited {
+            code: Some(2),
+            stderr,
+        }) => Err(format!("File search failed: {}", stderr.trim())),
+        Ok(_) => Ok((results, truncated)),
+        Err(ProcessError::Spawn(e) | ProcessError::Read(e)) => {
+            Err(format!("File search failed: {e}"))
+        }
+        Err(ProcessError::TimedOut) => {
+            Err(format!("Search timed out after {TIMEOUT_SECS} seconds."))
+        }
     }
 }
 
@@ -441,5 +641,122 @@ mod tests {
             "write-only root must not surface through glob_search even via a workspace symlink; got: {}",
             result.output
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glob_search_fd_backend_matches_internal_backend() {
+        let Some(fd) = fd_program() else {
+            eprintln!("skipped: fd not installed");
+            return;
+        };
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path();
+        for dir_name in ["sub/deep", ".hid", "node_modules"] {
+            std::fs::create_dir_all(ws.join(dir_name)).unwrap();
+        }
+        for file in [
+            "top.txt",
+            ".dot.txt",
+            "B.TXT",
+            "sub/b.txt",
+            "sub/deep/c.txt",
+            ".hid/h.txt",
+            "node_modules/n.txt",
+        ] {
+            std::fs::write(ws.join(file), "").unwrap();
+        }
+        std::fs::write(ws.join(".gitignore"), "node_modules\n").unwrap();
+        std::os::unix::fs::symlink(ws.join("sub"), ws.join("link")).unwrap();
+
+        let fd_tool =
+            GlobSearchTool::new_with_backend(test_security(ws.to_path_buf()), GlobBackend::Fd(fd));
+        let internal_tool = GlobSearchTool::new_with_backend(
+            test_security(ws.to_path_buf()),
+            GlobBackend::Internal,
+        );
+        for pattern in [
+            "*.txt",
+            "**/*.txt",
+            "sub/*/c.txt",
+            "*/b.txt",
+            "sub/**",
+            "top.txt",
+            "missing/*.txt",
+            "*.TXT",
+            "link/*.txt",
+        ] {
+            let args = json!({ "pattern": pattern });
+            let via_fd = fd_tool.execute(args.clone()).await.unwrap();
+            let via_glob = internal_tool.execute(args).await.unwrap();
+            assert!(via_fd.success, "{pattern}: {:?}", via_fd.error);
+            assert!(via_glob.success, "{pattern}: {:?}", via_glob.error);
+            assert_eq!(
+                via_fd.output.to_string(),
+                via_glob.output.to_string(),
+                "pattern {pattern}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glob_search_fd_backend_stops_at_max_results() {
+        let Some(fd) = fd_program() else {
+            eprintln!("skipped: fd not installed");
+            return;
+        };
+        let dir = TempDir::new().unwrap();
+        for n in 0..1005 {
+            std::fs::write(dir.path().join(format!("f{n:04}.txt")), "").unwrap();
+        }
+
+        let tool = GlobSearchTool::new_with_backend(
+            test_security(dir.path().to_path_buf()),
+            GlobBackend::Fd(fd),
+        );
+        let result = tool.execute(json!({"pattern": "*.txt"})).await.unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        let output = result.output.to_string();
+        let (paths, rest) = output.split_once("\n\n").unwrap();
+        assert!(rest.starts_with("[Results truncated"), "{rest}");
+        assert_eq!(paths.lines().count(), MAX_RESULTS);
+    }
+
+    #[test]
+    fn glob_search_internal_backend_reports_expired_deadline() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "").unwrap();
+        let pattern = format!("{}/*.txt", dir.path().display());
+        let err = run_internal_glob(
+            pattern,
+            dir.path().to_path_buf(),
+            (*test_security(dir.path().to_path_buf())).clone(),
+            Instant::now(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn fd_plan_splits_literal_root_and_depth() {
+        let cases = [
+            ("/ws/src/*/mod.rs", "/ws/src", "*/mod.rs", Some(2)),
+            ("/ws/**/*.rs", "/ws", "**/*.rs", None),
+            ("/ws/a.txt", "/ws", "a.txt", Some(1)),
+            ("/ws/{a,b}/x", "/ws", "{a,b}/x", Some(2)),
+        ];
+        for (pattern, root, tail, max_depth) in cases {
+            assert_eq!(
+                fd_plan(pattern),
+                FdPlan {
+                    root: PathBuf::from(root),
+                    tail: tail.to_string(),
+                    max_depth,
+                },
+                "{pattern}"
+            );
+        }
     }
 }
