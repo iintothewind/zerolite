@@ -1,0 +1,139 @@
+/* Progress timeline: a vertical rail through one node per task. The rail is
+   drawn per item so it starts and ends at the first and last node. */
+.timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.timeline li {
+  position: relative;
+  padding: 5px 0 5px 22px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.timeline li::before {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--pc-border-strong);
+}
+
+.timeline li:first-child::before {
+  top: 13px;
+}
+
+.timeline li:last-child::before {
+  bottom: calc(100% - 13px);
+}
+
+.timeline li:only-child::before {
+  display: none;
+}
+
+.node {
+  position: absolute;
+  left: 0;
+  top: 8px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--pc-bg-surface);
+  border: 1.5px solid var(--pc-text-faint);
+}
+
+/* Drawer and sheet: taller rows and larger text for touch. */
+.roomy li {
+  padding-top: 8px;
+  padding-bottom: 8px;
+  font-size: 14px;
+}
+
+.roomy li:first-child::before {
+  top: 16px;
+}
+
+.roomy li:last-child::before {
+  bottom: calc(100% - 16px);
+}
+
+.roomy .node {
+  top: 11px;
+}
+
+.completed {
+  color: var(--pc-text-faint);
+}
+
+.completed .node {
+  background: var(--pc-text-faint);
+  border-color: var(--pc-text-faint);
+}
+
+.completed .node::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 1px;
+  width: 2.5px;
+  height: 5px;
+  border: solid var(--pc-bg-surface);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+
+.pending {
+  color: var(--pc-text-muted);
+}
+
+.inProgress {
+  color: var(--pc-text-primary);
+  font-weight: 600;
+}
+
+.inProgress .node {
+  background: var(--pc-accent);
+  border-color: var(--pc-accent);
+  box-shadow: 0 0 0 3px var(--pc-accent-glow);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .inProgress .node {
+    animation: todo-pulse 1.8s ease-in-out infinite;
+  }
+}
+
+@keyframes todo-pulse {
+  50% {
+    box-shadow: 0 0 0 5px var(--pc-accent-glow);
+  }
+}
+
+/* Scroll area: scrollable without a visible scrollbar; edge fades show
+   there is more above or below. */
+.scroll {
+  scrollbar-width: none;
+}
+
+.scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.fadeTop {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 24px);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 24px);
+}
+
+.fadeBottom {
+  -webkit-mask-image: linear-gradient(to top, transparent 0, #000 24px);
+  mask-image: linear-gradient(to top, transparent 0, #000 24px);
+}
+
+.fadeTop.fadeBottom {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 24px, #000 calc(100% - 24px), transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 24px, #000 calc(100% - 24px), transparent 100%);
+}

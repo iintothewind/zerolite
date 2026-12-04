@@ -3,13 +3,14 @@ import type { LucideIcon } from 'lucide-react';
 import {
   Terminal, FileText, FilePlus, FileEdit, Search, FolderSearch,
   Globe, ExternalLink, Download, Wifi, Database, GitBranch,
-  Image, Camera, Calculator, Wrench, CheckCircle2, Loader2, Check,
+  Image, Camera, Calculator, Wrench, CheckCircle2, Loader2, Check, ListTodo,
 } from 'lucide-react';
 import { Card, Badge } from '@/components/ui';
 import { t } from '@/lib/i18n';
 import { isPendingCall, type ToolCall } from '@/lib/toolCall';
 import { copyText } from '@/lib/clipboard';
 import { formatMessageId, messageTooltip } from '@/lib/messageMeta.logic';
+import { TODO_WRITE_TOOL, parseTodoArgs, todoLabel, todoProgress } from '@/lib/todoPlan.logic';
 
 interface ToolCallCardProps {
   toolCall: ToolCall;
@@ -34,6 +35,7 @@ const TOOL_ICON_MAP: Record<string, LucideIcon> = {
   image_gen: Image,
   screenshot: Camera,
   calculator: Calculator,
+  TodoWrite: ListTodo,
 };
 
 const INLINE_THRESHOLD = 80;
@@ -61,6 +63,9 @@ export default function ToolCallCard({ toolCall }: ToolCallCardProps) {
 
   const output = toolCall.output ?? '';
   const isInline = output.length <= INLINE_THRESHOLD;
+  // A TodoWrite call shows its plan as one line; its output only repeats it.
+  const plan = toolCall.name === TODO_WRITE_TOOL ? parseTodoArgs(toolCall.args) : null;
+  const progress = plan && todoProgress(plan);
 
   return (
     <Card
@@ -106,6 +111,21 @@ export default function ToolCallCard({ toolCall }: ToolCallCardProps) {
         </span>
       </div>
 
+      {progress && (
+        <div className="mt-1.5 flex min-w-0 items-center gap-1.5 text-pc-text-secondary">
+          {progress.total === 0 ? (
+            t('todo.cleared')
+          ) : (
+            <>
+              <span className="tabular-nums">{progress.done}/{progress.total}</span>
+              {progress.current && (
+                <span className="truncate text-pc-text">· {todoLabel(progress.current)}</span>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
       {argsStr && (
         <details className="mt-2 group">
           <summary className="cursor-pointer select-none text-pc-text-muted hover:text-pc-text-secondary">
@@ -117,7 +137,7 @@ export default function ToolCallCard({ toolCall }: ToolCallCardProps) {
         </details>
       )}
 
-      {toolCall.output === undefined && toolCall.storedOutput ? (
+      {progress ? null : toolCall.output === undefined && toolCall.storedOutput ? (
         <div className="mt-2 text-[11px] text-pc-text-muted">
           {toolCall.storedOutput.failed
             ? t('tool_call.output_unavailable')

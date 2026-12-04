@@ -39,6 +39,8 @@ import ApprovalBanner from '@/components/ApprovalBanner';
 import QuestionBanner from '@/components/QuestionBanner';
 import SessionPicker from '@/components/SessionPicker';
 import InputBar from '@/components/InputBar';
+import { TodoPanel, TodoToggleButton, useTodoLayout } from '@/components/TodoPanel';
+import { latestTodoPlan } from '@/lib/todoPlan.logic';
 import {
   groupMessages,
   turnMembership,
@@ -374,6 +376,24 @@ export function AgentChatInner({
   // The transcript itself, not the scrollport. The port's box stays the
   // viewport height; this node's box is what grows when an image decodes.
   const contentRef = useRef<HTMLDivElement>(null);
+  // The chat pane's root: overlays anchor to it, and its width picks the
+  // Progress panel's container.
+  const rootRef = useRef<HTMLDivElement>(null);
+  // The agent's TodoWrite plan: the newest parseable call in the transcript,
+  // so live frames and a hydrated history both feed it.
+  const todoItems = useMemo(() => latestTodoPlan(messages) ?? [], [messages]);
+  const { layout: todoLayout, paneHeight } = useTodoLayout(rootRef);
+  // Docked sidebar: open unless collapsed before (persisted).
+  const [todoSidebarOpen, setTodoSidebarOpen] = useState(() => {
+    try { return localStorage.getItem('zeroclaw_todo_sidebar_open') !== '0'; } catch { return true; }
+  });
+  // Drawer / sheet: page memory only, closed by default.
+  const [todoOverlayOpen, setTodoOverlayOpen] = useState(false);
+  useEffect(() => {
+    if (todoLayout === 'sidebar' || todoItems.length === 0) setTodoOverlayOpen(false);
+  }, [todoLayout, todoItems.length]);
+  const todoOpen = todoLayout === 'sidebar' ? todoSidebarOpen : todoOverlayOpen;
+  const closeTodoOverlay = useCallback(() => setTodoOverlayOpen(false), []);
   const followRef = useRef<FollowState>(createFollowState());
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const modelDropdownRef = useRef<HTMLDivElement>(null);
@@ -832,6 +852,18 @@ export function AgentChatInner({
     });
   }, []);
 
+  const toggleTodo = useCallback(() => {
+    if (todoLayout !== 'sidebar') {
+      setTodoOverlayOpen((prev) => !prev);
+      return;
+    }
+    setTodoSidebarOpen((prev) => {
+      const next = !prev;
+      try { localStorage.setItem('zeroclaw_todo_sidebar_open', next ? '1' : '0'); } catch { /* noop */ }
+      return next;
+    });
+  }, [todoLayout]);
+
   const handleModelSwitch = async (model: string) => {
     setShowModelDropdown(false);
     if (model === currentModel) return;
@@ -855,6 +887,7 @@ export function AgentChatInner({
        with a single ancestor. Static UI chrome here localizes through
        t() i18n, so losing browser translation on it is intentional. */
     <div
+      ref={rootRef}
       translate="no"
       className="notranslate relative flex flex-col h-full min-h-0"
       onDragEnter={handleDragEnter}
@@ -1059,6 +1092,13 @@ export function AgentChatInner({
               <span className="max-w-[90px] sm:max-w-[180px] truncate">{currentModel ?? t('agent.model_loading')}</span>
             </span>
           )}
+
+          <TodoToggleButton
+            items={todoItems}
+            pressed={todoOpen}
+            touch={todoLayout !== 'sidebar'}
+            onClick={toggleTodo}
+          />
         </div>
       </div>
 
@@ -1090,10 +1130,12 @@ export function AgentChatInner({
           removes the sideways extent itself (a user bubble slides in from
           `translateX(16px)`), so neither a touch nor a focus can move the
           pane sideways. Wide code blocks and tables scroll inside their own
-          box. */}
+          box. The row beside it holds the docked Progress sidebar; it stays
+          unpositioned so the drawer and sheet overlays anchor to the pane. */}
+      <div className="flex min-h-0 flex-1">
       <div
         ref={scrollerRef}
-        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden"
+        className="min-w-0 flex-1 min-h-0 overflow-y-auto overflow-x-hidden"
       >
         <div
           ref={contentRef}
@@ -1216,6 +1258,14 @@ export function AgentChatInner({
           </div>
         )}
         </div>
+      </div>
+      <TodoPanel
+        items={todoItems}
+        layout={todoLayout}
+        paneHeight={paneHeight}
+        open={todoOpen}
+        onClose={closeTodoOverlay}
+      />
       </div>
 
       {/* Tool approval banner — supervised-mode consent prompt (#6522). */}
