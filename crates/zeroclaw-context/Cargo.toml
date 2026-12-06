@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = true
+publish = false
 description = "Context-cache economics core for ZeroClaw: stable-prefix freezing and an append-only, divergence-aware message log that keeps provider prefix caches warm."
 
 [dependencies]
