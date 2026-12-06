@@ -1373,6 +1373,18 @@ interface MessageItemProps {
   onToggleGroup?: () => void;
 }
 
+/** Row that owns a hover/tap action strip. `tabIndex={-1}` on the row makes a
+ *  tap focus it, so on touch screens (no hover) `focus-within` reveals the strip
+ *  until focus leaves the row. */
+const ACTION_ROW_CLASS = 'group relative hover:z-20 focus-within:z-20 outline-none';
+/** Strip visibility: hover on pointer devices; focus-within on touch. Hidden
+ *  strips take no taps on touch so a tap on an invisible delete button cannot fire. */
+const ACTION_STRIP_REVEAL_CLASS =
+  'opacity-0 transition-opacity duration-100 group-hover:opacity-100 [@media(hover:none)]:pointer-events-none [@media(hover:none)]:group-focus-within:pointer-events-auto [@media(hover:none)]:group-focus-within:opacity-100';
+/** Upward hit-bridge keeping desktop hover continuous; on touch it would only
+ *  swallow taps on the bubble's bottom edge (links, text). */
+const ACTION_STRIP_BRIDGE_CLASS = 'absolute bottom-full left-0 right-0 h-6 [@media(hover:none)]:hidden';
+
 const MessageItem = memo(function MessageItem({
   msg,
   idx,
@@ -1403,9 +1415,10 @@ const MessageItem = memo(function MessageItem({
   // still grazes the next bubble's top border, which is above its text.
   return (
     <div
-      className={`group relative hover:z-20 flex items-start pb-3 ${compact ? 'gap-1.5' : 'gap-2'} ${
+      className={`${ACTION_ROW_CLASS} flex items-start pb-3 ${compact ? 'gap-1.5' : 'gap-2'} ${
         msg.role === 'user' ? 'flex-row-reverse animate-slide-in-right' : 'animate-slide-in-left'
       }`}
+      tabIndex={-1}
       style={{ animationDelay: `${Math.min(idx * 30, 200)}ms` }}
     >
       {!compact && (
@@ -1462,13 +1475,14 @@ const MessageItem = memo(function MessageItem({
         </div>
         {/* Below the bubble, anchored inward (not toward the screen edge) so short
             left/right bubbles do not clip the strip. Upward hit-bridge keeps
-            hover continuous when moving onto the buttons. */}
+            hover continuous when moving onto the buttons. On touch screens a tap
+            on the row reveals the strip instead (focus-within). */}
         <div
           className={`absolute top-full z-10 ${
             msg.role === 'user' ? 'right-0' : 'left-0'
-          } opacity-0 transition-opacity duration-100 group-hover:opacity-100`}
+          } ${ACTION_STRIP_REVEAL_CLASS}`}
         >
-          <div className="absolute bottom-full left-0 right-0 h-6" aria-hidden />
+          <div className={ACTION_STRIP_BRIDGE_CLASS} aria-hidden />
           <div
             className="mt-0.5 flex items-center gap-1 whitespace-nowrap rounded-[var(--radius-sm)] border border-pc-border px-1"
             style={{
@@ -1542,7 +1556,8 @@ const GroupItem = memo(function GroupItem({
 }) {
   return (
     <div
-      className={`${onDelete ? 'group relative hover:z-20 ' : ''}flex items-start pb-3 animate-slide-in-left ${compact ? 'gap-1.5' : 'gap-2'}`}
+      className={`${onDelete ? `${ACTION_ROW_CLASS} ` : ''}flex items-start pb-3 animate-slide-in-left ${compact ? 'gap-1.5' : 'gap-2'}`}
+      tabIndex={onDelete ? -1 : undefined}
       style={{ animationDelay: `${Math.min(idx * 30, 200)}ms` }}
     >
       {!compact && (
@@ -1553,8 +1568,8 @@ const GroupItem = memo(function GroupItem({
       <div className={`relative min-w-0 ${stepsHaveChatImage(segments.steps) ? 'msg-has-image max-w-[85%]' : 'max-w-[85%]'}`}>
         <ToolCallGroup segments={segments} compact={compact} collapsed={collapsed} onToggle={onToggle} />
         {onDelete && (
-          <div className="absolute top-full left-0 z-10 opacity-0 transition-opacity duration-100 group-hover:opacity-100">
-            <div className="absolute bottom-full left-0 right-0 h-6" aria-hidden />
+          <div className={`absolute top-full left-0 z-10 ${ACTION_STRIP_REVEAL_CLASS}`}>
+            <div className={ACTION_STRIP_BRIDGE_CLASS} aria-hidden />
             <div
               className="mt-0.5 flex items-center gap-1 whitespace-nowrap rounded-[var(--radius-sm)] border border-pc-border px-1"
               style={{
