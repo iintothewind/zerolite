@@ -2770,6 +2770,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         .route("/api/sessions/{id}/turns/{turn}", delete(dashboard_core::session_turn_delete))
         .route("/api/sessions/{id}/state", get(api::handle_api_session_state))
         .route("/api/sessions/{id}/abort", post(dashboard_core::session_abort))
+        .route("/api/messages/search", get(api::handle_api_messages_search))
         .route("/api/agents/available", get(dashboard_core::agents_available))
         // ── Pairing + Device management API ──
         .route(

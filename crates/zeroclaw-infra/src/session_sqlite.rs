@@ -1,8 +1,9 @@
 //! SQLite-backed session persistence with FTS5 search.
 
 use crate::session_backend::{
-    AppendedTurn, MessageHit, MessageMatch, MessageQuery, RowKind, SessionBackend, SessionContext,
-    SessionMetadata, SessionQuery, SessionState, StoredRow, TranscriptRow, TranscriptTail,
+    AppendedTurn, MessageHit, MessageKindFilter, MessageMatch, MessageOrder, MessagePage,
+    MessagePageQuery, MessageQuery, RowKind, SessionBackend, SessionContext, SessionMetadata,
+    SessionQuery, SessionState, StoredRow, TranscriptRow, TranscriptTail,
 };
 use crate::session_fts;
 use anyhow::{Context, Result, bail};
@@ -1090,39 +1091,13 @@ fn search_messages_sql(query: &MessageQuery) -> Option<(String, Vec<rusqlite::ty
         query.session_key.clone().map_or(Value::Null, Value::Text),
     ];
     let mut next = 3_usize;
-    let push_channels = |sql: &mut String, bind: &mut Vec<Value>, next: &mut usize| {
-        for (i, channel) in query.owner_channel_ids.iter().enumerate() {
-            if i > 0 {
-                sql.push(',');
-            }
-            sql.push_str(&format!("?{next}"));
-            bind.push(Value::Text(channel.clone()));
-            *next += 1;
-        }
-    };
-    if scoped {
-        match query.owner_agent_alias.as_deref() {
-            Some(alias) if query.owner_channel_ids.is_empty() => {
-                sql.push_str(&format!(" AND m.agent_alias = ?{next}"));
-                bind.push(Value::Text(alias.to_string()));
-                next += 1;
-            }
-            Some(alias) => {
-                sql.push_str(&format!(
-                    " AND (m.agent_alias = ?{next} OR m.channel_id IN ("
-                ));
-                bind.push(Value::Text(alias.to_string()));
-                next += 1;
-                push_channels(&mut sql, &mut bind, &mut next);
-                sql.push_str("))");
-            }
-            None => {
-                sql.push_str(" AND m.channel_id IN (");
-                push_channels(&mut sql, &mut bind, &mut next);
-                sql.push(')');
-            }
-        }
-    }
+    push_owner_filter(
+        &mut sql,
+        &mut bind,
+        &mut next,
+        query.owner_agent_alias.as_slice(),
+        &query.owner_channel_ids,
+    );
     if query.chat_only {
         sql.push_str(&format!(" AND s.{CHAT_KINDS}"));
     }
@@ -1147,6 +1122,129 @@ fn search_messages_sql(query: &MessageQuery) -> Option<(String, Vec<rusqlite::ty
     };
     sql.push_str(&format!(" ORDER BY {order} LIMIT ?{next}"));
     bind.push(Value::Integer(scan));
+    Some((sql, bind))
+}
+
+/// Appends `?n` placeholders for `values` joined by commas, binding each.
+fn push_placeholders(
+    sql: &mut String,
+    bind: &mut Vec<rusqlite::types::Value>,
+    next: &mut usize,
+    values: &[String],
+) {
+    for (i, value) in values.iter().enumerate() {
+        if i > 0 {
+            sql.push(',');
+        }
+        sql.push_str(&format!("?{next}"));
+        bind.push(rusqlite::types::Value::Text(value.clone()));
+        *next += 1;
+    }
+}
+
+/// Appends the ownership predicate on `session_metadata m`: sessions owned by
+/// one of `aliases` or bound to one of `channels`. Nothing when both are empty.
+fn push_owner_filter(
+    sql: &mut String,
+    bind: &mut Vec<rusqlite::types::Value>,
+    next: &mut usize,
+    aliases: &[String],
+    channels: &[String],
+) {
+    match (aliases.is_empty(), channels.is_empty()) {
+        (true, true) => {}
+        (false, true) => {
+            sql.push_str(" AND m.agent_alias IN (");
+            push_placeholders(sql, bind, next, aliases);
+            sql.push(')');
+        }
+        (false, false) => {
+            sql.push_str(" AND (m.agent_alias IN (");
+            push_placeholders(sql, bind, next, aliases);
+            sql.push_str(") OR m.channel_id IN (");
+            push_placeholders(sql, bind, next, channels);
+            sql.push_str("))");
+        }
+        (true, false) => {
+            sql.push_str(" AND m.channel_id IN (");
+            push_placeholders(sql, bind, next, channels);
+            sql.push(')');
+        }
+    }
+}
+
+/// Terms a snippet highlights: the ones a search in `mode` matched on.
+fn snippet_terms(keyword: &str, mode: MessageMatch) -> String {
+    match mode {
+        MessageMatch::Exact => keyword.to_string(),
+        MessageMatch::Approximate => session_fts::recall_terms(keyword).join(" "),
+    }
+}
+
+/// SQL and bindings for `search_message_page`; `None` when the keyword has
+/// no terms for the query's mode. Rows with the same kind, tool name and
+/// content are folded into their newest row, which carries the count of the
+/// others; the page is cut from the folded hits and reads one extra hit to
+/// tell whether another page follows.
+fn search_message_page_sql(
+    query: &MessagePageQuery,
+) -> Option<(String, Vec<rusqlite::types::Value>)> {
+    use rusqlite::types::Value;
+
+    let fts_query = match query.mode {
+        MessageMatch::Exact => session_fts::match_query(&query.keyword),
+        MessageMatch::Approximate => session_fts::approximate_match_query(&query.keyword),
+    };
+    if fts_query.is_empty() {
+        return None;
+    }
+    let mut sql = String::from(
+        "WITH hit AS MATERIALIZED (
+           SELECT rowid AS id, rank FROM sessions_fts WHERE sessions_fts MATCH ?1
+         )
+         SELECT id, session_key, role, created_at, kind, turn, tool_name, content, duplicates FROM (
+           SELECT s.id, s.session_key, s.role, s.created_at, s.kind, s.turn, s.tool_name, s.content,
+                  length(CAST(s.content AS BLOB)) AS bytes, hit.rank AS rank,
+                  COUNT(*) OVER grp - 1 AS duplicates,
+                  ROW_NUMBER() OVER (PARTITION BY s.kind, s.tool_name, s.content ORDER BY s.id DESC) AS nth
+           FROM hit JOIN sessions s ON s.id = hit.id",
+    );
+    if !query.owner_agent_aliases.is_empty() || !query.owner_channel_ids.is_empty() {
+        sql.push_str(" JOIN session_metadata m ON m.session_key = s.session_key");
+    }
+    sql.push_str(" WHERE 1 = 1");
+    let mut bind: Vec<Value> = vec![Value::Text(fts_query)];
+    let mut next = 2_usize;
+    push_owner_filter(
+        &mut sql,
+        &mut bind,
+        &mut next,
+        &query.owner_agent_aliases,
+        &query.owner_channel_ids,
+    );
+    match query.kinds {
+        MessageKindFilter::All => {}
+        MessageKindFilter::ChatOnly => sql.push_str(&format!(" AND s.{CHAT_KINDS}")),
+        MessageKindFilter::ToolsOnly => sql.push_str(&format!(" AND NOT s.{CHAT_KINDS}")),
+    }
+    let order = match query.order {
+        MessageOrder::Relevance => "rank, id DESC",
+        MessageOrder::Newest => "id DESC",
+        MessageOrder::Oldest => "id ASC",
+        MessageOrder::Largest => "bytes DESC, id DESC",
+    };
+    sql.push_str(&format!(
+        " WINDOW grp AS (PARTITION BY s.kind, s.tool_name, s.content)
+         ) WHERE nth = 1
+         ORDER BY {order} LIMIT ?{next} OFFSET ?{}",
+        next + 1
+    ));
+    bind.push(Value::Integer(
+        i64::try_from(query.limit.saturating_add(1)).unwrap_or(i64::MAX),
+    ));
+    bind.push(Value::Integer(
+        i64::try_from(query.offset).unwrap_or(i64::MAX),
+    ));
     Some((sql, bind))
 }
 
@@ -1986,11 +2084,7 @@ impl SessionBackend for SqliteSessionBackend {
         let Some((sql, bind)) = search_messages_sql(query) else {
             return Vec::new();
         };
-        // Terms the snippet highlights: the ones the query matched on.
-        let snippet_terms = match query.mode {
-            MessageMatch::Exact => query.keyword.clone(),
-            MessageMatch::Approximate => session_fts::recall_terms(&query.keyword).join(" "),
-        };
+        let snippet_terms = snippet_terms(&query.keyword, query.mode);
         let limit = query.limit.unwrap_or(DEFAULT_MESSAGE_HITS);
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(&sql) {
@@ -2041,6 +2135,49 @@ impl SessionBackend for SqliteSessionBackend {
             }
         }
         hits
+    }
+
+    fn search_message_page(&self, query: &MessagePageQuery) -> MessagePage {
+        let Some((sql, bind)) = search_message_page_sql(query) else {
+            return MessagePage::default();
+        };
+        let terms = snippet_terms(&query.keyword, query.mode);
+        let conn = self.conn.lock();
+        let mut stmt = match conn.prepare(&sql) {
+            Ok(stmt) => stmt,
+            Err(_) => return MessagePage::default(),
+        };
+        let rows = match stmt.query_map(rusqlite::params_from_iter(bind), |row| {
+            let role: String = row.get(2)?;
+            let kind = row
+                .get::<_, Option<String>>(4)?
+                .as_deref()
+                .and_then(RowKind::parse)
+                .unwrap_or_else(|| RowKind::from_role(&role));
+            let tool_name: Option<String> = row.get(6)?;
+            let content: String = row.get(7)?;
+            Ok(MessageHit {
+                message_id: row.get(0)?,
+                session_key: row.get(1)?,
+                role,
+                created_at: row.get(3)?,
+                kind,
+                turn: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                snippet: session_fts::snippet(
+                    &session_fts::index_source(kind, tool_name.as_deref(), &content),
+                    &terms,
+                ),
+                tool_name,
+                duplicates: usize::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
+            })
+        }) {
+            Ok(rows) => rows,
+            Err(_) => return MessagePage::default(),
+        };
+        let mut hits: Vec<MessageHit> = rows.filter_map(|row| row.ok()).collect();
+        let has_more = hits.len() > query.limit;
+        hits.truncate(query.limit);
+        MessagePage { hits, has_more }
     }
 
     fn load_around(
@@ -4924,6 +5061,184 @@ mod tests {
 
     fn hit_kinds(hits: &[MessageHit]) -> Vec<RowKind> {
         hits.iter().map(|hit| hit.kind).collect()
+    }
+
+    fn page_query(keyword: &str, mode: MessageMatch) -> MessagePageQuery {
+        MessagePageQuery {
+            keyword: keyword.to_string(),
+            mode,
+            owner_agent_aliases: Vec::new(),
+            owner_channel_ids: Vec::new(),
+            kinds: MessageKindFilter::ChatOnly,
+            order: MessageOrder::Newest,
+            limit: 50,
+            offset: 0,
+        }
+    }
+
+    fn page_ids(page: &MessagePage) -> Vec<i64> {
+        page.hits.iter().map(|hit| hit.message_id).collect()
+    }
+
+    #[test]
+    fn message_page_filters_kinds_agents_and_folds_duplicates() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.set_session_agent_alias("a", "alpha").unwrap();
+        backend.set_session_agent_alias("b", "beta").unwrap();
+        backend
+            .append("a", &ChatMessage::user("苹果派食谱"))
+            .unwrap();
+        backend
+            .append("a", &ChatMessage::user("苹果派食谱"))
+            .unwrap();
+        backend
+            .append_turn(
+                "a",
+                &[
+                    row(RowKind::User, "user", "查一下库存", None),
+                    row(RowKind::ToolCall, "assistant", "{}", Some("shell")),
+                    row(
+                        RowKind::ToolResult,
+                        "tool",
+                        "库存：苹果 3 箱",
+                        Some("shell"),
+                    ),
+                    row(RowKind::Assistant, "assistant", "好的", None),
+                ],
+            )
+            .unwrap()
+            .unwrap();
+        backend.append("b", &ChatMessage::user("苹果汁")).unwrap();
+        let newest_pie = backend.search_messages(&MessageQuery {
+            keyword: "苹果派食谱".into(),
+            session_key: Some("a".into()),
+            limit: Some(1),
+            owner_agent_alias: None,
+            owner_channel_ids: Vec::new(),
+            mode: MessageMatch::Exact,
+            exclude_tools: Vec::new(),
+            chat_only: true,
+        })[0]
+            .message_id;
+
+        let chat = backend.search_message_page(&page_query("苹果", MessageMatch::Exact));
+        assert_eq!(chat.hits.len(), 2);
+        assert!(!chat.has_more);
+        let pie = chat.hits.iter().find(|hit| hit.session_key == "a").unwrap();
+        assert_eq!(pie.duplicates, 1);
+        assert_eq!(pie.message_id, newest_pie);
+        assert!(pie.snippet.contains("<b>苹果</b>"), "{}", pie.snippet);
+
+        let alpha = backend.search_message_page(&MessagePageQuery {
+            owner_agent_aliases: vec!["alpha".into()],
+            ..page_query("苹果", MessageMatch::Exact)
+        });
+        assert_eq!(alpha.hits.len(), 1);
+        assert_eq!(alpha.hits[0].session_key, "a");
+
+        let tools = backend.search_message_page(&MessagePageQuery {
+            kinds: MessageKindFilter::ToolsOnly,
+            ..page_query("苹果", MessageMatch::Exact)
+        });
+        assert_eq!(hit_kinds(&tools.hits), [RowKind::ToolResult]);
+
+        let all = backend.search_message_page(&MessagePageQuery {
+            kinds: MessageKindFilter::All,
+            ..page_query("苹果", MessageMatch::Exact)
+        });
+        assert_eq!(all.hits.len(), 3);
+
+        assert_eq!(
+            backend.search_message_page(&page_query("  ", MessageMatch::Exact)),
+            MessagePage::default()
+        );
+    }
+
+    #[test]
+    fn message_page_orders_and_pages() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.set_session_agent_alias("s", "default").unwrap();
+        for text in [
+            "kiwi a",
+            "kiwi with more text here",
+            "kiwi b c",
+            "kiwi, the longest message of them all",
+            "kiwi dd e",
+        ] {
+            backend.append("s", &ChatMessage::user(text)).unwrap();
+        }
+        let query = |order: MessageOrder| MessagePageQuery {
+            order,
+            ..page_query("kiwi", MessageMatch::Exact)
+        };
+
+        let newest = backend.search_message_page(&query(MessageOrder::Newest));
+        let newest_ids = page_ids(&newest);
+        assert_eq!(newest_ids.len(), 5);
+        assert!(newest_ids.windows(2).all(|pair| pair[0] > pair[1]));
+
+        let mut oldest_ids = page_ids(&backend.search_message_page(&query(MessageOrder::Oldest)));
+        oldest_ids.reverse();
+        assert_eq!(oldest_ids, newest_ids);
+
+        let largest = backend.search_message_page(&query(MessageOrder::Largest));
+        let lengths: Vec<usize> = largest
+            .hits
+            .iter()
+            .map(|hit| {
+                backend
+                    .load_message("s", hit.message_id)
+                    .unwrap()
+                    .content
+                    .len()
+            })
+            .collect();
+        assert_eq!(lengths.len(), 5);
+        assert!(
+            lengths.windows(2).all(|pair| pair[0] > pair[1]),
+            "{lengths:?}"
+        );
+
+        let first = backend.search_message_page(&MessagePageQuery {
+            limit: 2,
+            ..query(MessageOrder::Newest)
+        });
+        assert_eq!(page_ids(&first), newest_ids[..2]);
+        assert!(first.has_more);
+        let last = backend.search_message_page(&MessagePageQuery {
+            limit: 2,
+            offset: 4,
+            ..query(MessageOrder::Newest)
+        });
+        assert_eq!(page_ids(&last), newest_ids[4..]);
+        assert!(!last.has_more);
+
+        let mut relevance = page_ids(&backend.search_message_page(&query(MessageOrder::Relevance)));
+        relevance.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(relevance, newest_ids);
+    }
+
+    #[test]
+    fn message_page_approximate_finds_cjk_neighbours() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        write_search_fixture(&backend);
+
+        let exact = backend.search_message_page(&page_query(QUESTION, MessageMatch::Exact));
+        assert!(exact.hits.is_empty());
+        let approximate = backend.search_message_page(&MessagePageQuery {
+            order: MessageOrder::Relevance,
+            ..page_query(QUESTION, MessageMatch::Approximate)
+        });
+        assert!(
+            approximate
+                .hits
+                .iter()
+                .any(|hit| hit.snippet.replace("<b>", "").replace("</b>", "") == ANCHOR),
+            "{approximate:?}"
+        );
     }
 
     /// A user message, then a turn in which a tool read a document that

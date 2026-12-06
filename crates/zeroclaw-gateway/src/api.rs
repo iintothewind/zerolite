@@ -2020,6 +2020,183 @@ pub async fn handle_api_session_message(
     }
 }
 
+/// Query of `GET /api/messages/search`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct MessageSearchQuery {
+    pub q: Option<String>,
+    /// Comma-separated agent aliases.
+    pub agents: Option<String>,
+    /// Comma-separated: `chat`, `tool`.
+    pub kinds: Option<String>,
+    /// `relevance` | `newest` | `oldest` | `size`.
+    pub sort: Option<String>,
+    /// `exact` | `approximate`; absent = exact, then approximate on an empty
+    /// first page.
+    #[serde(rename = "match")]
+    pub match_mode: Option<String>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+/// Hits per page when the request sets no limit.
+const MESSAGE_SEARCH_PAGE: usize = 50;
+/// Most hits one page returns.
+const MESSAGE_SEARCH_PAGE_MAX: usize = 200;
+
+fn message_search_error(message: &str) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": message })),
+    )
+        .into_response()
+}
+
+/// Comma-separated values, trimmed, empties dropped.
+fn comma_list(raw: Option<&str>) -> impl Iterator<Item = &str> {
+    raw.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// GET /api/messages/search — one page of persisted messages matching a
+/// keyword, with the same exact-then-approximate tiers as `session_search`.
+pub async fn handle_api_messages_search(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<MessageSearchQuery>,
+) -> impl IntoResponse {
+    use zeroclaw_infra::session_backend::{
+        MessageKindFilter, MessageMatch, MessageOrder, MessagePageQuery,
+    };
+
+    if let Err(e) = require_auth(&state, &headers) {
+        return e.into_response();
+    }
+
+    let keyword = query.q.as_deref().map(str::trim).unwrap_or("");
+    if keyword.is_empty() {
+        return message_search_error("Query 'q' must be non-empty");
+    }
+    let (mut chat, mut tool) = (false, false);
+    for kind in comma_list(query.kinds.as_deref()) {
+        match kind {
+            "chat" => chat = true,
+            "tool" => tool = true,
+            _ => return message_search_error("Invalid 'kinds': use chat, tool"),
+        }
+    }
+    let kinds = match (chat, tool) {
+        (true, true) => MessageKindFilter::All,
+        (false, true) => MessageKindFilter::ToolsOnly,
+        _ => MessageKindFilter::ChatOnly,
+    };
+    let order = match query.sort.as_deref() {
+        None | Some("relevance") => MessageOrder::Relevance,
+        Some("newest") => MessageOrder::Newest,
+        Some("oldest") => MessageOrder::Oldest,
+        Some("size") => MessageOrder::Largest,
+        Some(_) => {
+            return message_search_error("Invalid 'sort': use relevance, newest, oldest, size");
+        }
+    };
+    let requested_mode = match query.match_mode.as_deref() {
+        None => None,
+        Some("exact") => Some(MessageMatch::Exact),
+        Some("approximate") => Some(MessageMatch::Approximate),
+        Some(_) => return message_search_error("Invalid 'match': use exact, approximate"),
+    };
+    let limit = query
+        .limit
+        .unwrap_or(MESSAGE_SEARCH_PAGE)
+        .clamp(1, MESSAGE_SEARCH_PAGE_MAX);
+    let offset = query.offset.unwrap_or(0);
+
+    let Some(backend) = &state.session_backend else {
+        return Json(serde_json::json!({
+            "messages": [],
+            "match": "exact",
+            "has_more": false,
+            "session_persistence": false,
+        }))
+        .into_response();
+    };
+
+    let mut owner_agent_aliases: Vec<String> = Vec::new();
+    for alias in comma_list(query.agents.as_deref()) {
+        if !owner_agent_aliases.iter().any(|known| known == alias) {
+            owner_agent_aliases.push(alias.to_string());
+        }
+    }
+    let mut owner_channel_ids: Vec<String> = Vec::new();
+    if !owner_agent_aliases.is_empty() {
+        let config = state.config.read().clone();
+        for alias in &owner_agent_aliases {
+            let Some(agent) = config.agents.get(alias) else {
+                continue;
+            };
+            for channel in &agent.channels {
+                if !owner_channel_ids
+                    .iter()
+                    .any(|known| known == channel.as_str())
+                {
+                    owner_channel_ids.push(channel.to_string());
+                }
+            }
+        }
+    }
+
+    let mut page_query = MessagePageQuery {
+        keyword: keyword.to_string(),
+        mode: requested_mode.unwrap_or(MessageMatch::Exact),
+        owner_agent_aliases,
+        owner_channel_ids,
+        kinds,
+        order,
+        limit,
+        offset,
+    };
+    let mut page = backend.search_message_page(&page_query);
+    if requested_mode.is_none()
+        && offset == 0
+        && page.hits.is_empty()
+        && zeroclaw_infra::session_fts::has_window_terms(keyword)
+    {
+        page_query.mode = MessageMatch::Approximate;
+        page = backend.search_message_page(&page_query);
+    }
+
+    let messages: Vec<serde_json::Value> = page
+        .hits
+        .iter()
+        .map(|hit| {
+            serde_json::json!({
+                "id": hit.message_id,
+                "session_key": hit.session_key,
+                "session_id": gateway_display_session_id(&hit.session_key),
+                "kind": hit.kind.as_str(),
+                "role": hit.role,
+                "tool_name": hit.tool_name,
+                "turn": hit.turn,
+                "created_at": hit.created_at,
+                "snippet": hit.snippet,
+                "duplicates": hit.duplicates,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "messages": messages,
+        "match": match page_query.mode {
+            MessageMatch::Exact => "exact",
+            MessageMatch::Approximate => "approximate",
+        },
+        "has_more": page.has_more,
+        "session_persistence": true,
+    }))
+    .into_response()
+}
+
 /// POST /api/sessions/{id}/messages — push a visible notification into a gateway session
 pub async fn handle_api_session_message_post(
     State(state): State<AppState>,
@@ -6902,6 +7079,75 @@ pub(crate) mod tests {
         assert_eq!(json["message"]["content"], "out");
         assert_eq!(json["message"]["kind"], "tool_result");
         assert_eq!(single(9_000_000).await.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn messages_search_validates_and_falls_back_to_approximate() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let key = "gw_operator-1";
+        backend.set_session_agent_alias(key, "default").unwrap();
+        backend
+            .append(
+                key,
+                &zeroclaw_providers::ChatMessage::user("我们上周六去斯坦利公园散步"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend);
+        let search = |query: MessageSearchQuery| {
+            let state = state.clone();
+            async move {
+                handle_api_messages_search(State(state), HeaderMap::new(), Query(query))
+                    .await
+                    .into_response()
+            }
+        };
+        let q = |text: &str| MessageSearchQuery {
+            q: Some(text.to_string()),
+            ..MessageSearchQuery::default()
+        };
+
+        assert_eq!(search(q("  ")).await.status(), StatusCode::BAD_REQUEST);
+        let bogus = MessageSearchQuery {
+            kinds: Some("bogus".into()),
+            ..q("公园")
+        };
+        assert_eq!(search(bogus).await.status(), StatusCode::BAD_REQUEST);
+
+        let response = search(q("公园")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        assert_eq!(json["match"], "exact");
+        assert_eq!(json["messages"][0]["session_id"], "operator-1");
+        assert!(
+            json["messages"][0]["snippet"]
+                .as_str()
+                .unwrap()
+                .contains("<b>公园</b>"),
+            "{json}"
+        );
+
+        let json = response_json(search(q("我上次说过要去斯坦利公园")).await).await;
+        assert_eq!(json["match"], "approximate");
+        assert_eq!(json["messages"].as_array().unwrap().len(), 1);
+
+        let paged = MessageSearchQuery {
+            match_mode: Some("exact".into()),
+            offset: Some(5),
+            ..q("公园")
+        };
+        let json = response_json(search(paged).await).await;
+        assert!(json["messages"].as_array().unwrap().is_empty());
+        assert_eq!(json["has_more"], false);
+        assert_eq!(json["match"], "exact");
     }
 
     async fn turn_delete_request(state: &AppState, turn: i64) -> axum::response::Response {

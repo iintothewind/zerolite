@@ -13,6 +13,10 @@ import type {
   ChannelDetail,
   SessionMessageResponse,
   SessionMessagesResponse,
+  MessageSearchKind,
+  MessageSearchMatch,
+  MessageSearchResponse,
+  MessageSearchSort,
   TuiEntry,
 } from "../types/api";
 import type { components } from "./api-generated";
@@ -2259,6 +2263,28 @@ export function getSessionMessage(
   return apiFetch<SessionMessageResponse>(
     `/api/sessions/${encodeURIComponent(id)}/messages/${messageId}`,
   );
+}
+
+/** One page of persisted messages matching `q` (exact, then approximate on
+ *  an empty first page unless `match` pins the tier). */
+export function searchMessages(p: {
+  q: string;
+  agents: string[];
+  kinds: MessageSearchKind[];
+  sort: MessageSearchSort;
+  match?: MessageSearchMatch;
+  limit?: number;
+  offset?: number;
+}): Promise<MessageSearchResponse> {
+  const qs = new URLSearchParams();
+  qs.set("q", p.q);
+  if (p.agents.length > 0) qs.set("agents", p.agents.join(","));
+  qs.set("kinds", p.kinds.join(","));
+  qs.set("sort", p.sort);
+  if (p.match !== undefined) qs.set("match", p.match);
+  if (p.limit !== undefined) qs.set("limit", String(p.limit));
+  if (p.offset !== undefined) qs.set("offset", String(p.offset));
+  return apiFetch<MessageSearchResponse>(`/api/messages/search?${qs}`);
 }
 
 /**

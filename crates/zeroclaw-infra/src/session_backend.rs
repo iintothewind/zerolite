@@ -235,6 +235,59 @@ pub struct MessageQuery {
     pub chat_only: bool,
 }
 
+/// Which row kinds a paged message search returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageKindFilter {
+    /// Every row kind.
+    All,
+    /// Chat rows only (`user`, `assistant`, `runtime`).
+    ChatOnly,
+    /// Tool rows only (`step`, `tool_call`, `tool_result`).
+    ToolsOnly,
+}
+
+/// Order of a paged message search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageOrder {
+    /// Best FTS5 rank first, newest first among equals.
+    Relevance,
+    /// Highest row id (latest written) first.
+    Newest,
+    /// Lowest row id (earliest written) first.
+    Oldest,
+    /// Largest content in bytes first.
+    Largest,
+}
+
+/// Keyword query for one page of message search results.
+#[derive(Debug, Clone)]
+pub struct MessagePageQuery {
+    /// Keywords matched against message content.
+    pub keyword: String,
+    /// How `keyword` is matched.
+    pub mode: MessageMatch,
+    /// Sessions whose metadata agent_alias is one of these, or whose channel_id
+    /// is one of `owner_channel_ids`. Both empty: no ownership filter.
+    pub owner_agent_aliases: Vec<String>,
+    pub owner_channel_ids: Vec<String>,
+    /// Which row kinds are returned.
+    pub kinds: MessageKindFilter,
+    /// Order of the hits.
+    pub order: MessageOrder,
+    /// Hits per page.
+    pub limit: usize,
+    /// Hits skipped before the page.
+    pub offset: usize,
+}
+
+/// One page of message search hits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MessagePage {
+    pub hits: Vec<MessageHit>,
+    /// Whether another page follows.
+    pub has_more: bool,
+}
+
 /// A caller-owned, synchronous authority hold. Storage knows no runtime policy.
 pub trait SessionEffectGuard {}
 impl<T> SessionEffectGuard for T {}
@@ -491,6 +544,15 @@ pub trait SessionBackend: Send + Sync {
     /// are counted in that hit's `duplicates` instead of being returned.
     fn search_messages(&self, _query: &MessageQuery) -> Vec<MessageHit> {
         Vec::new()
+    }
+
+    /// One page of message hits. Default returns an empty page (backends
+    /// with FTS override). A blank keyword returns an empty page. Rows with
+    /// the same kind, tool name and content are folded into one hit (the
+    /// newest row) and the others are counted in its `duplicates`;
+    /// `offset`/`limit` count folded hits.
+    fn search_message_page(&self, _query: &MessagePageQuery) -> MessagePage {
+        MessagePage::default()
     }
 
     /// Window of `before`/`after` rows around `message_id` within

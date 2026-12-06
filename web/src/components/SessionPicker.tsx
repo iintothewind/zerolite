@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Check, ChevronDown, MessagesSquare, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useAgent } from '@/contexts/AgentContext';
 import { getSessions } from '@/lib/api';
-import { formatRelative } from '@/lib/format';
+import { formatCompactDateTime } from '@/lib/format';
 import { t } from '@/lib/i18n';
 
 /**
@@ -445,7 +445,7 @@ export function SessionPicker({
                     {takenElsewhere
                       ? t('agent.session_open_elsewhere')
                       : row.persisted
-                        ? `${row.messageCount} ${t('agent.session_messages')} · ${formatRelative(row.lastActivity)}`
+                        ? `${row.messageCount} ${t('agent.session_messages')} · ${formatCompactDateTime(row.lastActivity)}`
                         : t('agent.session_unsaved')}
                   </span>
                 </button>

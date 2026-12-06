@@ -358,7 +358,7 @@ export default function AgentDrawer({
                   <span className="text-pc-text-muted">{t('agent.stat.none')}</span>
                 ) : (
                   <Link
-                    to={`/?tab=sessions&agent=${encodeURIComponent(agent.alias)}`}
+                    to={`/?tab=messages&agent=${encodeURIComponent(agent.alias)}`}
                     className="hover:text-pc-accent hover:underline"
                     title={`${t('agent.show_sessions_title')} ${agent.alias}`}
                   >

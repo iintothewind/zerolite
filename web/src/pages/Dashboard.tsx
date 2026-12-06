@@ -1,4 +1,11 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import {
+  useState,
+  useEffect,
+  useCallback,
+  useMemo,
+  useRef,
+  type CSSProperties,
+} from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import {
   Clock,
@@ -8,12 +15,10 @@ import {
   DollarSign,
   Radio,
   LayoutDashboard,
-  Users,
   MessageSquare,
   Wifi,
   Plus,
   Trash2,
-  Eye,
   X,
   Bot,
   Filter,
@@ -29,9 +34,12 @@ import {
 import type {
   StatusResponse,
   CostSummary,
-  Session,
   ChannelDetail,
   ChannelReadinessState,
+  MessageSearchHit,
+  MessageSearchKind,
+  MessageSearchMatch,
+  MessageSearchSort,
   SessionMessageRow,
   ProcessStats,
   TuiEntry,
@@ -39,10 +47,9 @@ import type {
 import {
   getStatus,
   getCost,
-  getSessions,
   getChannels,
-  getSessionMessages,
-  deleteSession,
+  getSessionMessage,
+  searchMessages,
   getMemory,
   storeMemory,
   deleteMemory,
@@ -165,10 +172,18 @@ import { useSSE } from "@/hooks/useSSE";
 import { usePolling } from "@/hooks/usePolling";
 import { t } from "@/lib/i18n";
 import { StatCard, PageHeader, ConfirmDialog } from "@/components/ui";
+import {
+  parseAgentList,
+  parseMessageKinds,
+  parseMessageSort,
+  serializeMessageKinds,
+  shortSessionId,
+  snippetParts,
+} from "./dashboardMessages.logic";
 
 type TabId =
   | "overview"
-  | "sessions"
+  | "messages"
   | "channels"
   | "memories"
   | "health"
@@ -413,7 +428,7 @@ const STATUS_CARDS = [
 
 const TABS: { id: TabId; labelKey: string; icon: typeof LayoutDashboard }[] = [
   { id: "overview", labelKey: "dashboard.tab_overview", icon: LayoutDashboard },
-  { id: "sessions", labelKey: "dashboard.tab_sessions", icon: Users },
+  { id: "messages", labelKey: "dashboard.tab_messages", icon: MessageSquare },
   { id: "channels", labelKey: "dashboard.tab_channels", icon: Wifi },
   { id: "memories", labelKey: "dashboard.tab_memories", icon: Brain },
   { id: "health", labelKey: "dashboard.tab_health", icon: Heart },
@@ -919,43 +934,68 @@ function OverviewTab({
 }
 
 // ---------------------------------------------------------------------------
-// Sessions Tab
+// Messages Tab — keyword search over persisted session messages
 // ---------------------------------------------------------------------------
 
-type SessionSort =
-  | "activity-desc"
-  | "activity-asc"
-  | "created-desc"
-  | "created-asc"
-  | "messages-desc"
-  | "messages-asc";
-
-const SESSION_SORT_OPTIONS: { value: SessionSort; labelKey: string }[] = [
-  { value: "activity-desc", labelKey: "dashboard.sort.recent_activity" },
-  { value: "activity-asc", labelKey: "dashboard.sort.oldest_activity" },
-  { value: "created-desc", labelKey: "dashboard.sort.newest_first" },
-  { value: "created-asc", labelKey: "dashboard.sort.oldest_first" },
-  { value: "messages-desc", labelKey: "dashboard.sort.busiest" },
-  { value: "messages-asc", labelKey: "dashboard.sort.quietest" },
+const MESSAGE_SORT_OPTIONS: { value: MessageSearchSort; labelKey: string }[] = [
+  { value: "relevance", labelKey: "dashboard.messages_sort.relevance" },
+  { value: "newest", labelKey: "dashboard.messages_sort.newest" },
+  { value: "oldest", labelKey: "dashboard.messages_sort.oldest" },
+  { value: "size", labelKey: "dashboard.messages_sort.size" },
 ];
 
-function isSessionSort(v: string): v is SessionSort {
-  return SESSION_SORT_OPTIONS.some((o) => o.value === v);
+const MESSAGE_KIND_OPTIONS: { value: MessageSearchKind; labelKey: string }[] = [
+  { value: "chat", labelKey: "dashboard.messages_kind_chat" },
+  { value: "tool", labelKey: "dashboard.messages_kind_tool" },
+];
+
+const MESSAGE_PAGE = 50;
+
+function chipStyle(active: boolean): CSSProperties {
+  return active
+    ? {
+        background: "rgba(var(--pc-accent-rgb), 0.10)",
+        color: "var(--pc-accent)",
+        borderColor: "rgba(var(--pc-accent-rgb), 0.30)",
+      }
+    : { color: "var(--pc-text-muted)", borderColor: "var(--pc-border)" };
 }
 
-function SessionsTab() {
-  const [sessions, setSessions] = useState<Session[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+const CHIP_CLASS =
+  "text-[11px] font-medium px-2 py-0.5 rounded-full border disabled:opacity-60 disabled:cursor-not-allowed";
+
+function MessagesTab() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const agentFilter = searchParams.get("agent") ?? "";
-  const channelFilter = searchParams.get("channel") ?? "";
   const searchQuery = searchParams.get("q") ?? "";
-  const sortRaw = searchParams.get("sort") ?? "";
-  const sortBy: SessionSort = isSessionSort(sortRaw)
-    ? sortRaw
-    : "activity-desc";
-  const setFilter = (key: "agent" | "channel" | "q" | "sort", value: string) =>
+  const agentParam = searchParams.get("agent");
+  const kindsParam = searchParams.get("kinds");
+  const sort = parseMessageSort(searchParams.get("sort"));
+  const agents = useMemo(() => parseAgentList(agentParam), [agentParam]);
+  const kinds = useMemo(() => parseMessageKinds(kindsParam), [kindsParam]);
+  // Debounced so each keystroke doesn't fire a search request.
+  const [debouncedQuery, setDebouncedQuery] = useState(searchQuery);
+  useEffect(() => {
+    const id = window.setTimeout(() => setDebouncedQuery(searchQuery), 250);
+    return () => window.clearTimeout(id);
+  }, [searchQuery]);
+  const query = debouncedQuery.trim();
+
+  const [knownAgents, setKnownAgents] = useState<string[]>([]);
+  const [hits, setHits] = useState<MessageSearchHit[]>([]);
+  const [match, setMatch] = useState<MessageSearchMatch>("exact");
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [detail, setDetail] = useState<{
+    hit: MessageSearchHit;
+    message: SessionMessageRow | null;
+    error: string | null;
+  } | null>(null);
+  // Bumped per search; a response carrying an older value is stale.
+  const requestId = useRef(0);
+
+  const setFilter = (key: "q" | "agent" | "kinds" | "sort", value: string) =>
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
@@ -965,192 +1005,128 @@ function SessionsTab() {
       },
       { replace: true },
     );
-  const setAgentFilter = (v: string) => setFilter("agent", v);
-  const setChannelFilter = (v: string) => setFilter("channel", v);
-  const setSearchQuery = (v: string) => setFilter("q", v);
-  const setSortBy = (v: SessionSort) =>
-    setFilter("sort", v === "activity-desc" ? "" : v);
-  const [inspect, setInspect] = useState<{
-    session: Session;
-    messages: SessionMessageRow[] | null;
-    error: string | null;
-  } | null>(null);
-  const [inspectNewestFirst, setInspectNewestFirst] = useState(true);
-  const [deleting, setDeleting] = useState<string | null>(null);
-  // The session queued for deletion; non-null opens the confirm dialog.
-  const [pendingDelete, setPendingDelete] = useState<Session | null>(null);
+  const toggleAgent = (alias: string) =>
+    setFilter(
+      "agent",
+      (agents.includes(alias)
+        ? agents.filter((a) => a !== alias)
+        : [...agents, alias]
+      ).join(","),
+    );
+  const toggleKind = (kind: MessageSearchKind) => {
+    const next = kinds.includes(kind)
+      ? kinds.filter((k) => k !== kind)
+      : [...kinds, kind];
+    if (next.length === 0) return;
+    setFilter("kinds", serializeMessageKinds(parseMessageKinds(next.join(","))));
+  };
 
-  const { events } = useSSE({
-    filterTypes: ["session_update", "session_created", "session_closed"],
-    autoConnect: true,
-  });
-
-  const loadSessions = useCallback(() => {
-    getSessions()
-      .then((data) => {
-        setSessions(data);
-        setLoading(false);
-      })
-      .catch((err) => {
-        setError(err.message);
-        setLoading(false);
+  useEffect(() => {
+    getMapKeys("agents")
+      .then((r) => setKnownAgents(r.keys))
+      .catch(() => {
+        /* chips fall back to the agents named in the URL */
       });
   }, []);
 
-  useEffect(() => {
-    loadSessions();
-  }, [loadSessions]);
+  // Selected agents stay visible even when the config no longer lists them.
+  const agentOptions = useMemo(
+    () => [...knownAgents, ...agents.filter((a) => !knownAgents.includes(a))],
+    [knownAgents, agents],
+  );
 
   useEffect(() => {
-    if (events.length === 0) return;
-    loadSessions();
-  }, [events.length, loadSessions]);
+    const id = ++requestId.current;
+    setError(null);
+    setHasMore(false);
+    setLoadingMore(false);
+    if (!query) {
+      setHits([]);
+      setMatch("exact");
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    searchMessages({ q: query, agents, kinds, sort, limit: MESSAGE_PAGE, offset: 0 })
+      .then((resp) => {
+        if (id !== requestId.current) return;
+        setHits(resp.messages);
+        setMatch(resp.match);
+        setHasMore(resp.has_more);
+        setLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (id !== requestId.current) return;
+        setHits([]);
+        setError(err instanceof Error ? err.message : String(err));
+        setLoading(false);
+      });
+  }, [query, agents, kinds, sort]);
 
-  const knownAgents = useMemo(() => {
-    const s = new Set<string>();
-    for (const r of sessions) if (r.agent_alias) s.add(r.agent_alias);
-    return Array.from(s).sort();
-  }, [sessions]);
+  const loadMore = () => {
+    const id = requestId.current;
+    setLoadingMore(true);
+    searchMessages({
+      q: query,
+      agents,
+      kinds,
+      sort,
+      match,
+      limit: MESSAGE_PAGE,
+      offset: hits.length,
+    })
+      .then((resp) => {
+        if (id !== requestId.current) return;
+        setHits((prev) => [...prev, ...resp.messages]);
+        setHasMore(resp.has_more);
+        setLoadingMore(false);
+      })
+      .catch((err: unknown) => {
+        if (id !== requestId.current) return;
+        setError(err instanceof Error ? err.message : String(err));
+        setLoadingMore(false);
+      });
+  };
 
-  const knownChannels = useMemo(() => {
-    const s = new Set<string>();
-    for (const r of sessions) if (r.channel_id) s.add(r.channel_id);
-    return Array.from(s).sort();
-  }, [sessions]);
-
-  const visible = useMemo(() => {
-    const needle = searchQuery.trim().toLowerCase();
-    const filtered = sessions.filter((s) => {
-      if (agentFilter && s.agent_alias !== agentFilter) return false;
-      if (channelFilter && s.channel_id !== channelFilter) return false;
-      if (needle) {
-        const haystack = [
-          s.session_id,
-          s.session_key,
-          s.name ?? "",
-          s.agent_alias ?? "",
-          s.channel_id ?? "",
-        ]
-          .join(" ")
-          .toLowerCase();
-        if (!haystack.includes(needle)) return false;
-      }
-      return true;
-    });
-    const sorted = [...filtered];
-    sorted.sort((a, b) => {
-      switch (sortBy) {
-        case "activity-asc":
-          return a.last_activity.localeCompare(b.last_activity);
-        case "created-desc":
-          return b.created_at.localeCompare(a.created_at);
-        case "created-asc":
-          return a.created_at.localeCompare(b.created_at);
-        case "messages-desc":
-          return b.message_count - a.message_count;
-        case "messages-asc":
-          return a.message_count - b.message_count;
-        case "activity-desc":
-        default:
-          return b.last_activity.localeCompare(a.last_activity);
-      }
-    });
-    return sorted;
-  }, [sessions, agentFilter, channelFilter, searchQuery, sortBy]);
-
-  const openInspect = (session: Session) => {
-    setInspect({ session, messages: null, error: null });
-    getSessionMessages(session.session_key)
+  const openDetail = (hit: MessageSearchHit) => {
+    setDetail({ hit, message: null, error: null });
+    getSessionMessage(hit.session_key, hit.id)
       .then((resp) =>
-        setInspect((curr) =>
-          curr && curr.session.session_key === session.session_key
-            ? { ...curr, messages: resp.messages }
-            : curr,
+        setDetail((curr) =>
+          curr && curr.hit.id === hit.id ? { ...curr, message: resp.message } : curr,
         ),
       )
-      .catch((err) =>
-        setInspect((curr) =>
-          curr && curr.session.session_key === session.session_key
-            ? { ...curr, error: err.message }
+      .catch((err: unknown) =>
+        setDetail((curr) =>
+          curr && curr.hit.id === hit.id
+            ? { ...curr, error: err instanceof Error ? err.message : String(err) }
             : curr,
         ),
       );
   };
-
-  // Runs once the operator confirms in the dialog; the destructive intent is
-  // gated by ConfirmDialog rather than the native window.confirm.
-  const handleDelete = async (session: Session) => {
-    if (deleting) return;
-    setPendingDelete(null);
-    setDeleting(session.session_key);
-    try {
-      await deleteSession(session.session_key);
-      setSessions((prev) =>
-        prev.filter((s) => s.session_key !== session.session_key),
-      );
-      if (inspect?.session.session_key === session.session_key)
-        setInspect(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setDeleting(null);
-    }
-  };
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-48">
-        <div className="flex items-center gap-3">
-          <div
-            className="h-6 w-6 border-2 rounded-full animate-spin"
-            style={{
-              borderColor: "var(--pc-border)",
-              borderTopColor: "var(--pc-accent)",
-            }}
-          />
-          <span className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
-            {t("dashboard.loading_sessions")}
-          </span>
-        </div>
-      </div>
-    );
-  }
-
-  if (error) {
-    return (
-      <div
-        className="rounded-2xl border p-4"
-        style={{
-          background: "var(--color-status-error-alpha-08)",
-          borderColor: "var(--color-status-error-alpha-20)",
-          color: "var(--color-status-error)",
-        }}
-      >
-        {t("dashboard.load_sessions_error")}: {error}
-      </div>
-    );
-  }
 
   return (
     <div className="card p-5 animate-slide-in-up space-y-4">
       <div className="flex items-center gap-2 flex-wrap">
-        <Users className="h-5 w-5" style={{ color: "var(--pc-accent)" }} />
+        <MessageSquare className="h-5 w-5" style={{ color: "var(--pc-accent)" }} />
         <h2
           className="text-sm font-semibold uppercase tracking-wider"
           style={{ color: "var(--pc-text-primary)" }}
         >
-          {t("dashboard.sessions_title")}
+          {t("dashboard.messages_title")}
         </h2>
-        <span
-          className="text-xs font-mono px-2 py-0.5 rounded-full"
-          style={{
-            background: "rgba(var(--pc-accent-rgb), 0.1)",
-            color: "var(--pc-accent)",
-          }}
-        >
-          {visible.length}
-          {visible.length !== sessions.length ? ` / ${sessions.length}` : ""}
-        </span>
+        {query && !loading && !error && (
+          <span
+            className="text-xs font-mono px-2 py-0.5 rounded-full"
+            style={{
+              background: "rgba(var(--pc-accent-rgb), 0.1)",
+              color: "var(--pc-accent)",
+            }}
+          >
+            {hits.length}
+            {hasMore ? "+" : ""}
+          </span>
+        )}
 
         <div className="ml-auto flex items-center gap-2 flex-wrap">
           <div className="relative">
@@ -1161,11 +1137,10 @@ function SessionsTab() {
             <input
               type="search"
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={t("dashboard.search_placeholder")}
-              className="input-electric pl-7 pr-2 py-1 text-xs w-40"
-              title={t("dashboard.session_search_title")}
-              aria-label={t("dashboard.session_search_aria")}
+              onChange={(e) => setFilter("q", e.target.value)}
+              placeholder={t("dashboard.messages_search_placeholder")}
+              className="input-electric pl-7 pr-2 py-1 text-xs w-56"
+              aria-label={t("dashboard.messages_search_placeholder")}
             />
           </div>
           <div className="relative">
@@ -1174,53 +1149,15 @@ function SessionsTab() {
               style={{ color: "var(--pc-text-faint)" }}
             />
             <select
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as SessionSort)}
+              value={sort}
+              onChange={(e) =>
+                setFilter("sort", e.target.value === "relevance" ? "" : e.target.value)
+              }
               className="input-electric pl-7 pr-6 py-1 text-xs appearance-none cursor-pointer"
-              title={t("dashboard.session_sort_title")}
-              aria-label={t("dashboard.session_sort_title")}
             >
-              {SESSION_SORT_OPTIONS.map((o) => (
+              {MESSAGE_SORT_OPTIONS.map((o) => (
                 <option key={o.value} value={o.value}>
                   {t(o.labelKey)}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="relative">
-            <Bot
-              className="absolute left-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5"
-              style={{ color: "var(--pc-text-faint)" }}
-            />
-            <select
-              value={agentFilter}
-              onChange={(e) => setAgentFilter(e.target.value)}
-              className="input-electric pl-7 pr-6 py-1 text-xs appearance-none cursor-pointer"
-              title={t("dashboard.filter_agent_title")}
-            >
-              <option value="">{t("dashboard.all_agents")}</option>
-              {knownAgents.map((a) => (
-                <option key={a} value={a}>
-                  {a}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="relative">
-            <Filter
-              className="absolute left-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5"
-              style={{ color: "var(--pc-text-faint)" }}
-            />
-            <select
-              value={channelFilter}
-              onChange={(e) => setChannelFilter(e.target.value)}
-              className="input-electric pl-7 pr-6 py-1 text-xs appearance-none cursor-pointer"
-              title={t("dashboard.filter_channel_title")}
-            >
-              <option value="">{t("dashboard.all_channels")}</option>
-              {knownChannels.map((c) => (
-                <option key={c} value={c}>
-                  {c}
                 </option>
               ))}
             </select>
@@ -1228,105 +1165,181 @@ function SessionsTab() {
         </div>
       </div>
 
-      {visible.length === 0 ? (
+      <div className="flex items-center gap-1.5 flex-wrap">
+        <Bot className="h-3.5 w-3.5" style={{ color: "var(--pc-text-faint)" }} />
+        <button
+          type="button"
+          aria-pressed={agents.length === 0}
+          onClick={() => setFilter("agent", "")}
+          className={CHIP_CLASS}
+          style={chipStyle(agents.length === 0)}
+        >
+          {t("dashboard.all_agents")}
+        </button>
+        {agentOptions.map((alias) => (
+          <button
+            key={alias}
+            type="button"
+            aria-pressed={agents.includes(alias)}
+            onClick={() => toggleAgent(alias)}
+            className={CHIP_CLASS}
+            style={chipStyle(agents.includes(alias))}
+          >
+            {alias}
+          </button>
+        ))}
+        <span className="w-3" />
+        <Filter className="h-3.5 w-3.5" style={{ color: "var(--pc-text-faint)" }} />
+        {MESSAGE_KIND_OPTIONS.map((o) => {
+          const active = kinds.includes(o.value);
+          return (
+            <button
+              key={o.value}
+              type="button"
+              aria-pressed={active}
+              disabled={active && kinds.length === 1}
+              onClick={() => toggleKind(o.value)}
+              className={CHIP_CLASS}
+              style={chipStyle(active)}
+            >
+              {t(o.labelKey)}
+            </button>
+          );
+        })}
+      </div>
+
+      {match === "approximate" && hits.length > 0 && (
+        <p className="text-xs" style={{ color: "var(--pc-text-muted)" }}>
+          {t("dashboard.messages_approximate_notice")}
+        </p>
+      )}
+
+      {error && (
+        <div
+          className="rounded-2xl border p-4"
+          style={{
+            background: "var(--color-status-error-alpha-08)",
+            borderColor: "var(--color-status-error-alpha-20)",
+            color: "var(--color-status-error)",
+          }}
+        >
+          {t("dashboard.messages_search_error")}: {error}
+        </div>
+      )}
+
+      {!query ? (
         <p
           className="text-sm py-8 text-center"
           style={{ color: "var(--pc-text-faint)" }}
         >
-          {sessions.length === 0
-            ? t("dashboard.no_sessions")
-            : t("dashboard.no_sessions_match")}
+          {t("dashboard.messages_enter_query")}
         </p>
+      ) : loading ? (
+        <div className="flex items-center justify-center h-32">
+          <div className="flex items-center gap-3">
+            <div
+              className="h-6 w-6 border-2 rounded-full animate-spin"
+              style={{
+                borderColor: "var(--pc-border)",
+                borderTopColor: "var(--pc-accent)",
+              }}
+            />
+            <span className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
+              {t("dashboard.messages_loading")}
+            </span>
+          </div>
+        </div>
+      ) : hits.length === 0 ? (
+        !error && (
+          <p
+            className="text-sm py-8 text-center"
+            style={{ color: "var(--pc-text-faint)" }}
+          >
+            {t("dashboard.messages_no_match")}
+          </p>
+        )
       ) : (
         <div className="space-y-2 overflow-y-auto max-h-[32rem]">
-          {visible.map((session) => (
-            <div
-              key={session.session_key}
-              className="flex items-center justify-between py-3 px-4 rounded-xl"
-              style={{
-                background: "var(--pc-bg-elevated)",
-                border: "1px solid transparent",
-              }}
+          {hits.map((hit) => (
+            <button
+              key={hit.id}
+              type="button"
+              onClick={() => openDetail(hit)}
+              className="w-full text-left py-2.5 px-4 rounded-xl hover:bg-[var(--pc-hover)]"
+              style={{ background: "var(--pc-bg-elevated)" }}
             >
-              <div className="flex-1 min-w-0">
-                <div className="flex items-start gap-2 mb-1 flex-wrap">
+              <div
+                className="flex items-center gap-3 text-xs mb-1 flex-wrap"
+                style={{ color: "var(--pc-text-muted)" }}
+              >
+                <span className="font-mono">#{hit.id}</span>
+                <span className="font-mono" title={hit.session_id}>
+                  {shortSessionId(hit.session_id)}
+                </span>
+                <span title={hit.created_at}>
+                  {formatLocalDateTime(hit.created_at)}
+                </span>
+                {hit.tool_name && (
                   <span
-                    className="text-sm font-medium font-mono break-all"
-                    style={{ color: "var(--pc-text-primary)" }}
+                    className="text-[10px] font-mono px-2 py-0.5 rounded-full"
+                    style={{
+                      background: "rgba(167, 139, 250, 0.10)",
+                      color: "#a78bfa",
+                    }}
                   >
-                    {session.session_id}
+                    {`${hit.kind} ${hit.tool_name}`}
                   </span>
-                  {session.agent_alias && (
-                    <EntityLink
-                      kind="agent"
-                      id={session.agent_alias}
-                      className="text-[10px] font-medium px-2 py-0.5 rounded-full flex-shrink-0 hover:underline"
-                      style={{
-                        background: "rgba(var(--pc-accent-rgb), 0.10)",
-                        color: "var(--pc-accent-light)",
-                      }}
-                      title={`${t("dashboard.open_config_prefix")}agents.${session.agent_alias}${t("dashboard.open_config_suffix")}`}
-                    >
-                      {session.agent_alias}
-                    </EntityLink>
-                  )}
-                  {session.channel_id && (
-                    <EntityLink
-                      kind="channel"
-                      id={session.channel_id}
-                      className="text-[10px] font-mono px-2 py-0.5 rounded-full flex-shrink-0 hover:underline"
-                      style={{
-                        background: "rgba(167, 139, 250, 0.10)",
-                        color: "#a78bfa",
-                      }}
-                      title={`${t("dashboard.open_config_prefix")}channels.${session.channel_id}${t("dashboard.open_config_suffix")}`}
-                    >
-                      {session.channel_id}
-                    </EntityLink>
-                  )}
-                </div>
-                <div
-                  className="flex items-center gap-3 text-xs"
-                  style={{ color: "var(--pc-text-muted)" }}
-                >
-                  <span className="flex items-center gap-1">
-                    <MessageSquare className="h-3 w-3" />
-                    {session.message_count}
-                  </span>
-                  <span>{formatRelative(session.last_activity)}</span>
-                </div>
+                )}
               </div>
-              <div className="flex items-center gap-1 flex-shrink-0">
-                <button
-                  type="button"
-                  onClick={() => openInspect(session)}
-                  className="p-1.5 rounded-lg hover:bg-[var(--pc-hover)]"
-                  title={t("dashboard.view_messages")}
-                  style={{ color: "var(--pc-text-muted)" }}
-                >
-                  <Eye className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPendingDelete(session)}
-                  disabled={deleting === session.session_key}
-                  className="p-1.5 rounded-lg hover:bg-[var(--pc-hover)] disabled:opacity-50"
-                  title={t("dashboard.delete_session")}
-                  style={{ color: "var(--color-status-error)" }}
-                >
-                  <Trash2 className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
+              <p
+                className="text-sm break-words"
+                style={{ color: "var(--pc-text-primary)" }}
+              >
+                {snippetParts(hit.snippet).map((part, i) =>
+                  part.hit ? (
+                    <mark
+                      key={i}
+                      style={{
+                        background: "rgba(var(--pc-accent-rgb), 0.18)",
+                        color: "inherit",
+                      }}
+                    >
+                      {part.text}
+                    </mark>
+                  ) : (
+                    <span key={i}>{part.text}</span>
+                  ),
+                )}
+              </p>
+            </button>
           ))}
         </div>
       )}
 
-      {inspect && (
+      {hasMore && !loading && (
+        <div className="flex justify-center">
+          <button
+            type="button"
+            onClick={loadMore}
+            disabled={loadingMore}
+            className="text-xs font-medium px-3 py-1.5 rounded-lg border hover:bg-[var(--pc-hover)] disabled:opacity-60"
+            style={{
+              color: "var(--pc-text-muted)",
+              borderColor: "var(--pc-border)",
+            }}
+          >
+            {loadingMore
+              ? t("dashboard.messages_loading")
+              : t("dashboard.messages_load_more")}
+          </button>
+        </div>
+      )}
+
+      {detail && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
           style={{ background: "rgba(0,0,0,0.5)" }}
-          onClick={() => setInspect(null)}
+          onClick={() => setDetail(null)}
         >
           <div
             className="card p-5 w-full max-w-3xl max-h-[80vh] overflow-hidden flex flex-col"
@@ -1338,151 +1351,65 @@ function SessionsTab() {
                   className="text-xs uppercase tracking-wider mb-1"
                   style={{ color: "var(--pc-text-faint)" }}
                 >
-                  {t("dashboard.session_label")}
+                  {t("dashboard.message_label")} #{detail.hit.id}
                 </p>
                 <p
                   className="text-sm font-mono break-all"
                   style={{ color: "var(--pc-text-primary)" }}
                 >
-                  {inspect.session.session_id}
+                  {detail.hit.session_id}
                 </p>
-                <div className="flex items-center gap-2 mt-1 flex-wrap">
-                  {inspect.session.agent_alias && (
-                    <EntityLink
-                      kind="agent"
-                      id={inspect.session.agent_alias}
-                      className="text-[10px] font-medium px-2 py-0.5 rounded-full hover:underline"
-                      style={{
-                        background: "rgba(var(--pc-accent-rgb), 0.10)",
-                        color: "var(--pc-accent-light)",
-                      }}
-                    >
-                      {inspect.session.agent_alias}
-                    </EntityLink>
-                  )}
-                  {inspect.session.channel_id && (
-                    <EntityLink
-                      kind="channel"
-                      id={inspect.session.channel_id}
-                      className="text-[10px] font-mono px-2 py-0.5 rounded-full hover:underline"
-                      style={{
-                        background: "rgba(167, 139, 250, 0.10)",
-                        color: "#a78bfa",
-                      }}
-                    >
-                      {inspect.session.channel_id}
-                    </EntityLink>
+                <div
+                  className="flex items-center gap-3 mt-1 flex-wrap text-[11px] font-mono"
+                  style={{ color: "var(--pc-text-faint)" }}
+                >
+                  <span>
+                    {detail.hit.tool_name
+                      ? `${detail.hit.kind} ${detail.hit.tool_name}`
+                      : `${detail.hit.kind} · ${detail.hit.role}`}
+                  </span>
+                  <span title={detail.hit.created_at}>
+                    {formatLocalDateTime(detail.hit.created_at)}
+                  </span>
+                  <span>turn {detail.hit.turn}</span>
+                  {detail.hit.duplicates > 0 && (
+                    <span>
+                      {detail.hit.duplicates} {t("dashboard.messages_duplicates")}
+                    </span>
                   )}
                 </div>
               </div>
-              <div className="flex items-center gap-2 flex-shrink-0">
-                {inspect.messages && inspect.messages.length > 1 && (
-                  <button
-                    type="button"
-                    onClick={() => setInspectNewestFirst((v) => !v)}
-                    className="text-[10px] font-medium px-2 py-1 rounded-lg hover:bg-[var(--pc-hover)] border"
-                    style={{
-                      color: "var(--pc-text-muted)",
-                      borderColor: "var(--pc-border)",
-                    }}
-                    title={t("dashboard.flip_transcript")}
-                  >
-                    {inspectNewestFirst
-                      ? t("dashboard.newest_first_short")
-                      : t("dashboard.oldest_first_short")}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setInspect(null)}
-                  className="p-1 rounded-lg hover:bg-[var(--pc-hover)]"
-                  style={{ color: "var(--pc-text-muted)" }}
-                  title={t("common.close")}
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => setDetail(null)}
+                className="p-1 rounded-lg hover:bg-[var(--pc-hover)] flex-shrink-0"
+                style={{ color: "var(--pc-text-muted)" }}
+                title={t("common.close")}
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
-            <div className="flex-1 overflow-y-auto space-y-3 pr-1">
-              {inspect.error ? (
-                <p
-                  className="text-sm"
-                  style={{ color: "var(--color-status-error)" }}
-                >
-                  {inspect.error}
+            <div className="flex-1 overflow-y-auto pr-1">
+              {detail.error ? (
+                <p className="text-sm" style={{ color: "var(--color-status-error)" }}>
+                  {detail.error}
                 </p>
-              ) : inspect.messages === null ? (
-                <p
-                  className="text-sm"
-                  style={{ color: "var(--pc-text-muted)" }}
-                >
-                  {t("dashboard.loading_transcript")}
-                </p>
-              ) : inspect.messages.length === 0 ? (
-                <p
-                  className="text-sm"
-                  style={{ color: "var(--pc-text-faint)" }}
-                >
-                  {t("dashboard.no_persisted_messages")}
+              ) : detail.message === null ? (
+                <p className="text-sm" style={{ color: "var(--pc-text-muted)" }}>
+                  {t("dashboard.loading_message")}
                 </p>
               ) : (
-                (inspectNewestFirst
-                  ? inspect.messages.slice().reverse()
-                  : inspect.messages
-                ).map((m, i) => (
-                  <div
-                    key={i}
-                    className="rounded-xl px-3 py-2"
-                    style={{ background: "var(--pc-bg-elevated)" }}
-                  >
-                    <div className="flex items-baseline justify-between gap-3 mb-1">
-                      <p
-                        className="text-[10px] uppercase tracking-wider font-mono"
-                        style={{ color: "var(--pc-text-faint)" }}
-                      >
-                        {m.tool_name ? `${m.kind} ${m.tool_name}` : m.role}
-                      </p>
-                      {m.created_at && (
-                        <p
-                          className="text-[10px] font-mono whitespace-nowrap"
-                          style={{ color: "var(--pc-text-faint)" }}
-                          title={m.created_at}
-                        >
-                          {formatLocalDateTime(m.created_at)}
-                        </p>
-                      )}
-                    </div>
-                    <p
-                      className="text-sm whitespace-pre-wrap break-words"
-                      style={{ color: "var(--pc-text-primary)" }}
-                    >
-                      {m.content ?? `(${m.content_bytes} bytes)`}
-                    </p>
-                  </div>
-                ))
+                <p
+                  className="text-sm whitespace-pre-wrap break-words"
+                  style={{ color: "var(--pc-text-primary)" }}
+                >
+                  {detail.message.content ?? `(${detail.message.content_bytes} bytes)`}
+                </p>
               )}
             </div>
           </div>
         </div>
       )}
-
-      <ConfirmDialog
-        open={pendingDelete !== null}
-        danger
-        title={t("common.delete")}
-        message={`${t("dashboard.confirm_delete_session_prefix")} ${pendingDelete?.session_id ?? ""}${t("dashboard.confirm_delete_suffix")}`}
-        confirmLabel={t("common.delete")}
-        onConfirm={() => {
-          // Close the dialog first (capturing the target): a confirm clicked
-          // while an earlier delete is still in flight would otherwise hit
-          // handleDelete's `if (deleting) return` and never clear pendingDelete,
-          // leaving the dialog stuck open.
-          const target = pendingDelete;
-          setPendingDelete(null);
-          if (target) void handleDelete(target);
-        }}
-        onClose={() => setPendingDelete(null)}
-      />
     </div>
   );
 }
@@ -1721,7 +1648,7 @@ function ChannelsTab() {
 
 const TAB_IDS: TabId[] = [
   "overview",
-  "sessions",
+  "messages",
   "channels",
   "memories",
   "health",
@@ -1750,11 +1677,12 @@ export default function Dashboard() {
         else next.set("tab", id);
         // Filters belong to specific tabs; drop them when leaving so deep
         // links don't drag a stale agent= into the wrong tab.
-        if (id !== "sessions" && id !== "memories") {
+        if (id !== "messages" && id !== "memories") {
           next.delete("agent");
         }
-        if (id !== "sessions") {
-          next.delete("channel");
+        next.delete("channel");
+        if (id !== "messages") {
+          next.delete("kinds");
         }
         if (id !== "memories") {
           next.delete("category");
@@ -1876,7 +1804,7 @@ export default function Dashboard() {
           setShowAllChannels={setShowAllChannels}
         />
       )}
-      {activeTab === "sessions" && <SessionsTab />}
+      {activeTab === "messages" && <MessagesTab />}
       {activeTab === "channels" && <ChannelsTab />}
       {activeTab === "memories" && <MemoriesTab />}
       {activeTab === "health" && <HealthTab status={status} />}
@@ -2195,8 +2123,8 @@ function CostTab({
 }
 
 // ---------------------------------------------------------------------------
-// Memories Tab — mirrors SessionsTab's shape (agent + category filters in
-// URL params, per-row Delete) but for `getMemory()` results. The fuller
+// Memories Tab — agent + category filters in URL params, per-row Delete,
+// over `getMemory()` results. The fuller
 // /memory page (with the add-entry form) stays the canonical entry point
 // for creating new rows; this tab is the cross-agent inspection surface.
 // ---------------------------------------------------------------------------

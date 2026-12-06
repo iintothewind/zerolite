@@ -413,6 +413,33 @@ export interface SessionMessageResponse {
   message: SessionMessageRow;
 }
 
+export type MessageSearchSort = "relevance" | "newest" | "oldest" | "size";
+export type MessageSearchKind = "chat" | "tool";
+export type MessageSearchMatch = "exact" | "approximate";
+
+/** One hit from GET /api/messages/search. */
+export interface MessageSearchHit {
+  id: number;
+  session_key: string;
+  session_id: string;
+  kind: SessionRowKind;
+  role: string;
+  tool_name: string | null;
+  turn: number;
+  created_at: string;
+  /** ~120 chars around the hit; matched terms wrapped in <b>…</b>. */
+  snippet: string;
+  /** Identical messages folded into this hit. */
+  duplicates: number;
+}
+
+export interface MessageSearchResponse {
+  messages: MessageSearchHit[];
+  match: MessageSearchMatch;
+  has_more: boolean;
+  session_persistence: boolean;
+}
+
 export interface TuiEntry {
   tui_id: string;
   connected_at: string;
