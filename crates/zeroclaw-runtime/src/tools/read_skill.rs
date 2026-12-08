@@ -27,7 +27,7 @@ impl Tool for ReadSkillTool {
     }
 
     fn description(&self) -> &str {
-        "Read the full source file for an available skill by name. Use this in compact skills mode when you need the complete skill instructions without remembering file paths."
+        "Read the full source file of a skill by name: any skill listed in <available_skills>, or any skill found in a configured skill-bundle directory (e.g. via find.sh). Use this in compact skills mode when you need the complete skill instructions without remembering file paths."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -66,9 +66,11 @@ impl Tool for ReadSkillTool {
         let skills =
             crate::skills::load_skills_for_agent_from_config(&self.config, &self.agent_alias);
 
-        let Some(skill) = skills
+        let assigned = skills
             .iter()
             .find(|skill| skill.name.eq_ignore_ascii_case(requested))
+            .cloned();
+        let Some(skill) = assigned.or_else(|| find_in_bundle_directories(&self.config, requested))
         else {
             let mut names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
             names.sort_unstable();
@@ -115,6 +117,23 @@ impl Tool for ReadSkillTool {
             }),
         }
     }
+}
+
+/// Skill not bound to the agent but present in a configured bundle
+/// directory (the set `shared/bin/find.sh` searches). Include/exclude
+/// filters are ignored; the directory audit still applies.
+fn find_in_bundle_directories(config: &Config, requested: &str) -> Option<crate::skills::Skill> {
+    let install_root = config.install_root_dir();
+    let mut aliases: Vec<&String> = config.skill_bundles.keys().collect();
+    aliases.sort_unstable();
+    aliases.into_iter().find_map(|alias| {
+        let dir =
+            zeroclaw_config::skill_bundles::resolve_directory(config, &install_root, alias).ok()?;
+        crate::skills::load_skills_from_directory(&dir, config.skills.allow_scripts)
+            .0
+            .into_iter()
+            .find(|skill| skill.name.eq_ignore_ascii_case(requested))
+    })
 }
 
 #[cfg(test)]
@@ -336,6 +355,102 @@ description = "Ship safely"
         // Workspace skill takes precedence
         assert!(result.output.contains("Workspace version"));
         assert!(!result.output.contains("Bundle version"));
+    }
+
+    /// Agent `default` bound to bundle `own`; bundle `other` configured but
+    /// unbound, with an include filter that matches nothing on disk.
+    fn config_with_unbound_bundle(tmp: &TempDir) -> Config {
+        use zeroclaw_config::schema::{AliasedAgentConfig, SkillBundleConfig};
+
+        let mut config = config_for_tmp(tmp);
+        config.skill_bundles.insert(
+            "own".to_string(),
+            SkillBundleConfig {
+                directory: Some(tmp.path().join("bundles/own").display().to_string()),
+                ..Default::default()
+            },
+        );
+        config.skill_bundles.insert(
+            "other".to_string(),
+            SkillBundleConfig {
+                directory: Some(tmp.path().join("bundles/other").display().to_string()),
+                include: vec!["something_else".into()],
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "default".to_string(),
+            AliasedAgentConfig {
+                skill_bundles: vec!["own".to_string()],
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    fn write_skill(tmp: &TempDir, rel: &str, body: &str) {
+        let dir = tmp.path().join(rel);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), body).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reads_skill_from_unassigned_bundle() {
+        let tmp = TempDir::new().unwrap();
+        let config = config_with_unbound_bundle(&tmp);
+        write_skill(&tmp, "bundles/other/v2ex_api", "# V2EX\n\nRead V2EX.\n");
+
+        let result = make_tool(config)
+            .execute(json!({ "name": "v2ex_api" }))
+            .await
+            .unwrap();
+
+        assert!(
+            result.success,
+            "unbound bundle skill should be readable. error={:?}",
+            result.error
+        );
+        assert!(result.output.contains("# V2EX"));
+    }
+
+    #[tokio::test]
+    async fn unknown_skill_still_errors_when_absent_from_all_bundles() {
+        let tmp = TempDir::new().unwrap();
+        let config = config_with_unbound_bundle(&tmp);
+
+        let result = make_tool(config)
+            .execute(json!({ "name": "nope" }))
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Unknown skill 'nope'"))
+        );
+    }
+
+    #[tokio::test]
+    async fn assigned_skill_wins_over_unassigned_bundle_copy() {
+        let tmp = TempDir::new().unwrap();
+        let config = config_with_unbound_bundle(&tmp);
+        write_skill(&tmp, "bundles/own/weather", "# Weather\n\nown version\n");
+        write_skill(
+            &tmp,
+            "bundles/other/weather",
+            "# Weather\n\nother version\n",
+        );
+
+        let result = make_tool(config)
+            .execute(json!({ "name": "weather" }))
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        assert!(result.output.contains("own version"));
+        assert!(!result.output.contains("other version"));
     }
 
     #[cfg(feature = "plugins-wasm")]
