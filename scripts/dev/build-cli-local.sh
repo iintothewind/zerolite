@@ -23,7 +23,7 @@
 # any image works for `--skip-web`, and the web build needs `node` whose major
 # matches .nvmrc.
 #
-# Features are always --features embedded-web,plugins-wasm-cranelift: that is
+# Features are always --features embedded-web,plugins-wasm-cranelift,tools-external: that is
 # the release shape. --plugins-wasm is accepted and is now the default.
 #
 # Pipeline (one `docker run`; steps 1–3 skipped with --skip-web):
@@ -33,7 +33,7 @@
 #      so the host's own node_modules is never touched and npm reinstalls only
 #      when web/package-lock.json changes.
 #   3. cargo clean -p zeroclaw-gateway  → force include_dir! re-embed
-#   4. cross-compile with --features embedded-web,plugins-wasm-cranelift
+#   4. cross-compile with --features embedded-web,plugins-wasm-cranelift,tools-external
 #   5. assert the binary contains the current index-*.js fingerprint
 #   6. collect into dist/bin/<target>/zeroclaw
 #   7. reclaim compile/test residue (EXIT trap + success path)
@@ -227,8 +227,9 @@ if [ "$SKIP_WEB" -eq 1 ]; then
 fi
 
 # default features do NOT include embedded-web. Passing it explicitly is what
-# makes include_dir!("…/web/dist") compile into the binary.
-FEATURES="embedded-web"
+# makes include_dir!("…/web/dist") compile into the binary. tools-external
+# carries web_search_tool and the other network/browser adapters.
+FEATURES="embedded-web,tools-external"
 if [ "$PLUGINS_WASM" -eq 1 ]; then
   FEATURES="$FEATURES,plugins-wasm-cranelift"
 fi

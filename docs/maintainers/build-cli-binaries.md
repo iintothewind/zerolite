@@ -13,7 +13,7 @@ Run from a clean `zerolite` checkout level with `origin/zerolite`. `X.Y.Z` is th
    - `cargo test --workspace --no-fail-fast -- --test-threads=1`: zero failures. Testing only the crates changed since the last tag is not enough: a crate nobody touched can fail for releases (zerocode tests failed unnoticed from the v0.9.0 merge until 1.3.8). A failure from the `AGENTS.md` shared-state set counts as passing only after it passes when re-run alone.
    - `cargo fmt --all --check`.
    - `cargo clippy --workspace --all-targets -- -D warnings`: zero warnings, test code included.
-   - `cargo build --locked --features embedded-web,plugins-wasm-cranelift --bin zeroclaw`.
+   - `cargo build --locked --features embedded-web,plugins-wasm-cranelift,tools-external --bin zeroclaw`.
    - Dashboard: `npm --prefix web test`, `npm --prefix web run test:contexts`, `npm --prefix web run typecheck`, `npm --prefix web run build`.
 
    A failure is fixed (or the test retired with its reason in the commit message) before the release, never noted and shipped. `## Build notes` reports the counts.
@@ -52,7 +52,7 @@ The run uses the workflow definition stored **in the tagged commit**. `release-c
 | Linux x64 | `x86_64-unknown-linux-gnu` | `ubuntu-22.04` | `zerolite-<version>-x86_64-unknown-linux-gnu.tar.gz` |
 | Linux arm64 | `aarch64-unknown-linux-gnu` | `ubuntu-22.04` | `zerolite-<version>-aarch64-unknown-linux-gnu.tar.gz` |
 
-Jobs: `web` (dashboard assets) → `build` (three-way matrix, `--features embedded-web,plugins-wasm-cranelift`, so `web/dist` is compiled in through `include_dir!` and the WASM plugin host is included) → `release` (attach assets).
+Jobs: `web` (dashboard assets) → `build` (three-way matrix, `--features embedded-web,plugins-wasm-cranelift,tools-external`, so `web/dist` is compiled in through `include_dir!`, the WASM plugin host is included, and `web_search_tool` and the other external adapters are compiled in) → `release` (attach assets).
 
 - Each `build` leg runs a **plugin host smoke test** before packaging: `scripts/ci/build_plugin_smoke_packages.sh` builds the `wasm32-wasip2` fixture packages and `scripts/ci/plugin_artifact_smoke.sh` installs and exercises them against the fresh binary. A binary whose plugin host cannot load a real package fails the leg and is never published. The aarch64 leg runs the smoke inside a `linux/arm64` container.
 - The `release` job checks out the repo **before** downloading artifacts: `actions/checkout` defaults to `clean: true`, which would delete archives downloaded ahead of it.

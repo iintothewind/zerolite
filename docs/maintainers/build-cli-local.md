@@ -16,7 +16,7 @@ scripts\dev\build-cli-local.cmd         # Windows PowerShell / cmd
 | `--skip-web` | Reuse the existing `web/dist`. Only when it was rebuilt in this session |
 | `--no-plugins-wasm` | Drop `plugins-wasm-cranelift`, for targets where Cranelift is unavailable (ARM32). Not a release shape: the binary has no WASM plugin host and no `zeroclaw plugin` |
 
-Features are always `embedded-web,plugins-wasm-cranelift`, the release shape. Output: `dist/bin/<triple>/zeroclaw`; deploy only this path.
+Features are always `embedded-web,plugins-wasm-cranelift,tools-external`, the release shape (`--no-plugins-wasm` drops only the plugin host). `tools-external` carries `web_search_tool`, `text_browser`, `browser*`, `image_gen`, `weather` and `email_*`; without it those tools are compiled out with no runtime error. Output: `dist/bin/<triple>/zeroclaw`; deploy only this path.
 
 Prerequisites: Docker only. Rust, the cross toolchain and Node live in the image; the host needs no `rustup`, `node` or `npm`. A local copy of the default image whose Node major differs from `.nvmrc` (for example one pulled before Node was baked in) is re-pulled once; if it still differs the script stops and names the fix.
 
@@ -26,7 +26,7 @@ All build steps run in one `docker run` of the image, with the repo mounted at `
 
 1. Runs `npm install` in `web/`, then wipes `web/dist` (keeps `.gitkeep`) and runs `cargo web build` (OpenAPI spec, `openapi-typescript`, Vite). `web/node_modules` is the Docker volume `zeroclaw-web-node-modules`, so the host's own `node_modules` is never touched and npm reinstalls only when `web/package-lock.json` changes; npm's cache is the volume `zeroclaw-npm-cache`. Docker Desktop's NAT resets a share of registry connections, so the install runs first (failing before any compile), with 4 sockets, per-request retries, and up to 5 whole-install attempts that resume from the cache.
 2. Runs `cargo clean -p zeroclaw-gateway`, so `include_dir!` re-reads `web/dist`.
-3. Compiles: `cargo build --release --locked --target <triple> --features embedded-web,plugins-wasm-cranelift --bin zeroclaw`.
+3. Compiles: `cargo build --release --locked --target <triple> --features embedded-web,plugins-wasm-cranelift,tools-external --bin zeroclaw`.
 4. Asserts the binary contains the `assets/index-*.js` fingerprint named in `web/dist/index.html`, and refuses to collect otherwise. On failure it prints the fingerprints found in the binary and on disk, and writes `dist/bin/<triple>/fingerprint-report.txt`.
 5. Copies the binary to `dist/bin/<triple>/` (`scripts/dev/collect-dist.sh`) and prints its sha256.
 6. Reclaims compile residue on EXIT (success, failure or interrupt) through `scripts/dev/reclaim-cargo-disk.sh`: repo `target/`, `%TEMP%\zc-cargo-home`, `%TEMP%\zeroclaw\`, `%TEMP%\zc-*`, a sandbox `CARGO_TARGET_DIR`, repo `.cache/npm`. Every run is therefore a cold build (10+ minutes). It never runs `docker system prune`, and keeps the two cache volumes (`docker volume rm zeroclaw-web-node-modules zeroclaw-npm-cache` drops them).

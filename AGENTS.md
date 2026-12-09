@@ -48,7 +48,7 @@
 - Local CLI build = Docker cross-compile Linux arm64 →
   `dist/bin/aarch64-unknown-linux-gnu/zeroclaw`
   (`scripts/dev/build-cli-local.sh`), always
-  `--features embedded-web,plugins-wasm-cranelift`. The host needs only
+  `--features embedded-web,plugins-wasm-cranelift,tools-external`. The host needs only
   Docker: the web build (`cargo web build`) and the compile run in one
   container of `ghcr.io/iintothewind/zeroclaw-cross-aarch64:bookworm`
   (Rust + cross gcc + Node; recipe `dev/cross/Dockerfile`, published by

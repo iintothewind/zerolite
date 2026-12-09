@@ -119,12 +119,17 @@ jobs:
       # package is not tied to one host wasmtime version or target arch. Costs
       # roughly +23% binary size; ARM32 would need plugins-wasm-pulley instead,
       # which these three targets do not cover.
+      #
+      # tools-external compiles the network/browser adapters (web_search_tool,
+      # text_browser, browser*, image_gen, weather, email_*). Since the v0.8.6
+      # merge they sit behind this feature; without it `[web_search]
+      # enabled = true` silently yields no search tool.
       - name: Build release
         shell: bash
         run: >
           cargo build --release --locked
           --target ${{ matrix.target }}
-          --features embedded-web,plugins-wasm-cranelift
+          --features embedded-web,plugins-wasm-cranelift,tools-external
           --bin zeroclaw
 
       # Upstream v0.8.6 gates release publication on a per-archive plugin
