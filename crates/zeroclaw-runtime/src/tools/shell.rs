@@ -2530,6 +2530,31 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn run_shell_command_reports_exit_status_and_keeps_exact_cap_totals() {
+        // The shared boundary the skill tool also calls: a failing command
+        // names its exit status with stderr, and the capped stdout still
+        // carries the exact total (`tool_cap_note`).
+        let mut command = tokio::process::Command::new("sh");
+        command.arg("-c").arg(
+            "awk 'BEGIN { for (i = 0; i < 1048600; i++) printf \"x\" }'; echo boom 1>&2; exit 3",
+        );
+        let result = run_shell_command(command, 10, 0).await;
+
+        assert!(!result.success);
+        assert!(
+            result
+                .output
+                .to_string()
+                .ends_with("\n\n[stdout cut at the 1048576-byte tool limit; 1048600 bytes total]"),
+            "stdout must keep the exact-total cap note"
+        );
+        let error = result.error.expect("a failed command reports an error");
+        assert!(error.contains("exit status 3"), "{error}");
+        assert!(error.contains("boom"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn shell_marks_partial_output_truncated_on_timeout() {
         let mut command = tokio::process::Command::new("sh");
         command.arg("-c").arg(
