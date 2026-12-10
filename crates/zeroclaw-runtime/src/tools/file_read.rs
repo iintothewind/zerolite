@@ -302,7 +302,8 @@ impl FileReadTool {
             .and_then(|v| v.as_u64())
             .map(|v| usize::try_from(v).unwrap_or(usize::MAX));
 
-        let read_failed = |e: std::io::Error| {
+        // An I/O failure is a recoverable tool result, not a turn error (#12424).
+        let read_failed = |e: std::io::Error| -> anyhow::Result<ToolResult> {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -313,18 +314,25 @@ impl FileReadTool {
                     })),
                 "file_read: read failed"
             );
-            anyhow::Error::msg(format!("Failed to read file: {e}"))
+            Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(format!("Failed to read file: {e}")),
+            })
         };
 
-        let mut file = tokio::fs::File::open(resolved_path)
-            .await
-            .map_err(read_failed)?;
+        let mut file = match tokio::fs::File::open(resolved_path).await {
+            Ok(file) => file,
+            Err(e) => return read_failed(e),
+        };
         let mut sniff = Vec::with_capacity(SNIFF_BYTES);
-        (&mut file)
+        if let Err(e) = (&mut file)
             .take(SNIFF_BYTES as u64)
             .read_to_end(&mut sniff)
             .await
-            .map_err(read_failed)?;
+        {
+            return read_failed(e);
+        }
 
         // Reject confident binary instead of returning lossy garbage. An
         // incomplete sequence at the sniff cut is not invalid UTF-8.
@@ -369,7 +377,10 @@ impl FileReadTool {
         let mut eof = sniff.len() < SNIFF_BYTES;
         let mut chunk = vec![0u8; READ_CHUNK_BYTES];
         while !stop && !eof {
-            let n = file.read(&mut chunk).await.map_err(read_failed)?;
+            let n = match file.read(&mut chunk).await {
+                Ok(n) => n,
+                Err(e) => return read_failed(e),
+            };
             if n == 0 {
                 eof = true;
             } else {
