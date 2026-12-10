@@ -878,6 +878,31 @@ mod tests {
         )));
     }
 
+    #[test]
+    fn max_iteration_summary_carrier_is_recognised() {
+        use zeroclaw_api::tool_carrier::render_prompt_tool_carrier;
+        // The exact row `finish_after_max_iterations` writes: the prompt rides
+        // the `[Tool results]` carrier (delegation-turn R6).
+        for exhaustion in [
+            "Agent exceeded maximum tool iterations (10)",
+            "Agent exhausted the execution-tree iteration budget",
+        ] {
+            let written = render_prompt_tool_carrier(
+                &format!("{exhaustion}{MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}"),
+                &[],
+            );
+            assert!(is_max_iteration_summary_prompt(&written), "{written}");
+        }
+        // A carrier with any other body is an ordinary tool-result row.
+        let other = render_prompt_tool_carrier("price: 42", &[]);
+        assert!(!is_max_iteration_summary_prompt(&other), "{other}");
+        let quoted = render_prompt_tool_carrier(
+            &format!("my own words{MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}"),
+            &[],
+        );
+        assert!(!is_max_iteration_summary_prompt(&quoted), "{quoted}");
+    }
+
     /// A declared native tool-result carrier for one image: the envelope the
     /// runtime writes, with the attachment at the fixed position.
     fn image_tool_carrier(target: &str) -> String {

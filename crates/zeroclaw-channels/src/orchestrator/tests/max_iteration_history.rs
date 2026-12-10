@@ -191,7 +191,9 @@ fn a_turn_stopped_at_the_iteration_cap_persists_a_clean_transcript() {
             Arc::clone(&backend) as Arc<dyn SessionBackend>,
             channel_impl.clone(),
             Arc::clone(&provider) as Arc<dyn ModelProvider>,
-            0,
+            // The fork helper reads this as `request_token_ceiling`; 0 would clamp
+            // the window to nothing and trim the turn under test away.
+            1_000_000,
         );
         let Ok(mut ctx) = Arc::try_unwrap(ctx) else {
             panic!("fresh context must be uniquely owned");
@@ -281,6 +283,21 @@ fn a_turn_stopped_at_the_iteration_cap_persists_a_clean_transcript() {
         assert!(
             pairing_violation(&stored).is_none(),
             "stored transcript must pair tool rows: {stored:?}"
+        );
+        // The summary prompt rides the `[Tool results]` carrier: no stored
+        // row carries its text in any form, and the stopped turn's user row
+        // keeps exactly what the sender wrote.
+        assert!(
+            stored
+                .iter()
+                .all(|m| !m.content.contains("Please provide your best answer")),
+            "no stored row may carry the summary prompt: {stored:?}"
+        );
+        assert!(
+            stored.iter().any(|m| {
+                m.role == "user" && m.content == "Please LOOKUP the price, one call at a time"
+            }),
+            "the stopped turn's user row keeps the raw text: {stored:?}"
         );
     });
 }
