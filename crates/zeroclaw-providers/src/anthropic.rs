@@ -10123,6 +10123,55 @@ data: {\"type\":\"message_stop\"}\n\n";
         server.abort();
     }
 
+    /// The body `chat` sends for one request under an optional per-turn effort.
+    async fn chat_body_with(
+        configured: Option<&str>,
+        per_turn: Option<zeroclaw_api::model_provider::ReasoningEffort>,
+    ) -> serde_json::Value {
+        let (addr, captured, server) = spawn_capturing_server().await;
+        let provider = AnthropicModelProvider::builder("test")
+            .credential(Some("sk-ant-api-key"))
+            .base_url(&format!("http://{addr}"))
+            .effort(configured)
+            .build();
+        let messages = [ChatMessage::user("hello")];
+        let request = ProviderChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking: None,
+        };
+        let result = zeroclaw_api::REASONING_EFFORT_OVERRIDE
+            .scope(per_turn, provider.chat(request, "claude-opus-4-7", None))
+            .await;
+        server.abort();
+        assert!(result.is_ok(), "chat failed: {:?}", result.err());
+        let (_, body) = captured.lock().unwrap().take().expect("no request");
+        body
+    }
+
+    #[tokio::test]
+    async fn per_turn_effort_overrides_configured_output_config() {
+        use zeroclaw_api::model_provider::ReasoningEffort;
+        let body = chat_body_with(Some("low"), Some(ReasoningEffort::High)).await;
+        assert_eq!(
+            body["output_config"],
+            serde_json::json!({"effort": "high"}),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_effort_applies_when_no_turn_effort_is_scoped() {
+        let body = chat_body_with(Some("low"), None).await;
+        assert_eq!(
+            body["output_config"],
+            serde_json::json!({"effort": "low"}),
+            "{body}"
+        );
+        let body = chat_body_with(None, None).await;
+        assert!(body.get("output_config").is_none(), "{body}");
+    }
+
     #[tokio::test]
     async fn oauth_credential_merges_beta_values_into_one_header() {
         let (addr, captured, server) = spawn_capturing_server().await;
