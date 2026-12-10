@@ -714,6 +714,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn glob_search_reports_read_only_root_files_absolute_on_both_backends() {
+        let workspace = TempDir::new().unwrap();
+        let shared = TempDir::new().unwrap();
+        std::fs::write(workspace.path().join("local.md"), "local").unwrap();
+        std::fs::write(shared.path().join("index.md"), "index").unwrap();
+        let workspace_canon = std::fs::canonicalize(workspace.path()).unwrap();
+        let shared_canon = std::fs::canonicalize(shared.path()).unwrap();
+        let security = || {
+            Arc::new(SecurityPolicy {
+                autonomy: AutonomyLevel::Supervised,
+                workspace_dir: workspace_canon.clone(),
+                allowed_roots_read_only: vec![shared_canon.clone()],
+                workspace_only: false,
+                ..SecurityPolicy::default()
+            })
+        };
+        let mut backends = vec![GlobBackend::Internal];
+        if let Some(fd) = fd_program() {
+            backends.push(GlobBackend::Fd(fd));
+        }
+        for backend in backends {
+            let tool = GlobSearchTool::new_with_backend(security(), backend);
+
+            // A file under the other root keeps its absolute canonical path.
+            let pattern = shared_canon.join("*.md").display().to_string();
+            let result = tool.execute(json!({ "pattern": pattern })).await.unwrap();
+            assert!(result.success, "{backend:?}: {:?}", result.error);
+            let listed: Vec<String> = result
+                .output
+                .to_string()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            let expected = shared_canon.join("index.md").display().to_string();
+            assert!(
+                listed.contains(&expected),
+                "{backend:?}: read-only root match must be listed absolute; got: {listed:?}"
+            );
+
+            // A workspace file stays workspace-relative.
+            let result = tool.execute(json!({ "pattern": "*.md" })).await.unwrap();
+            assert!(result.success, "{backend:?}: {:?}", result.error);
+            assert!(
+                result
+                    .output
+                    .to_string()
+                    .lines()
+                    .any(|line| line == "local.md"),
+                "{backend:?}: workspace match must be relative; got: {}",
+                result.output
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn glob_search_never_lists_files_under_a_write_only_root() {
         let workspace = TempDir::new().unwrap();
         let drop_box = TempDir::new().unwrap();
