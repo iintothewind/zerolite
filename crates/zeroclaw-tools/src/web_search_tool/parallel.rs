@@ -237,7 +237,7 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("search_status=unavailable, transport=redirect, stage=request"),
+                .contains("search_status=client_error, http=307"),
             "{err}"
         );
         let err = tool
@@ -246,9 +246,11 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("outcome unknown and request was not replayed"),
+                .contains("search_status=client_error, http=307"),
             "{err}"
         );
+        // Neither 307 was followed: the second server saw only the first initialize.
+        assert_eq!(redirects.received_requests().await.unwrap().len(), 1);
 
         let tool = WebSearchTool::new("parallel".into(), None, None, 1, 1);
         let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -315,12 +317,11 @@ mod tests {
         assert!(!err.contains('\u{FFFD}'), "split a codepoint");
     }
 
-    /// A transport failure during `tools/call` is as transient, and as
-    /// retryable, as one at connect time. Quoting only the outer MCP message
-    /// drops the `search_status` class the agent needs to choose between
-    /// retrying and switching provider, so both halves must survive.
+    /// A `tools/call` that redirects keeps the `search_status` class the agent
+    /// needs to choose between retrying and switching provider, and the
+    /// written call is sent once.
     #[tokio::test]
-    async fn tools_call_transport_failure_keeps_its_category_and_the_replay_warning() {
+    async fn tools_call_redirect_keeps_its_category_and_is_not_replayed() {
         let _guard = crate::test_support::RuntimeProxyStateGuard::acquire().await;
         set_runtime_proxy_config(ProxyConfig::default());
         let server = MockServer::start().await;
@@ -333,8 +334,8 @@ mod tests {
                     "tools/list" => {
                         json!({"tools":[{"name":"web_search","inputSchema":{"type":"object"}}]})
                     }
-                    // A written call that only ever redirects fails in the
-                    // transport with its outcome unknown.
+                    // Redirects are not followed (upstream #12061): a written
+                    // call that redirects surfaces its HTTP status once.
                     "tools/call" => {
                         return ResponseTemplate::new(307).insert_header("location", "/mcp");
                     }
@@ -354,13 +355,23 @@ mod tests {
             .to_string();
 
         assert!(
-            err.contains("search_status=unavailable, transport=redirect, stage=request"),
+            err.contains("search_status=client_error, http=307"),
             "{err}"
         );
-        assert!(
-            err.contains("outcome unknown and request was not replayed"),
-            "{err}"
-        );
+        let calls = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request
+                    .body_json::<Value>()
+                    .ok()
+                    .and_then(|body| body["method"].as_str().map(str::to_string))
+                    == Some("tools/call".to_string())
+            })
+            .count();
+        assert_eq!(calls, 1, "a written call is never replayed");
     }
 
     /// A result `title` is server-controlled and is rendered as the numbered
