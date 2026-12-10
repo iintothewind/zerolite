@@ -105,6 +105,24 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_is_an_accepted_search_provider() {
+        for name in [
+            "deepseek",
+            "deepseek-search",
+            "deepseek_search",
+            " DeepSeek ",
+        ] {
+            assert_eq!(
+                WebSearchProvider::from_config_name(name),
+                Some(WebSearchProvider::DeepSeek),
+                "{name:?}"
+            );
+        }
+        assert_eq!(WebSearchProvider::DeepSeek.canonical_name(), "deepseek");
+        assert!(WebSearchProvider::ALL.contains(&WebSearchProvider::DeepSeek));
+    }
+
+    #[test]
     fn unknown_names_resolve_to_none() {
         for name in ["kenable", "google", "duckduckgo2", "brave search"] {
             assert_eq!(WebSearchProvider::from_config_name(name), None, "{name}");

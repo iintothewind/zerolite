@@ -34287,6 +34287,21 @@ enabled = true
     }
 
     #[test]
+    async fn validate_accepts_the_deepseek_web_search_provider() {
+        let mut config = Config::default();
+        assert!(
+            config.web_search.enabled,
+            "the check below runs only when enabled"
+        );
+        for name in ["deepseek", "deepseek-search", "deepseek_search"] {
+            config.web_search.search_provider = name.into();
+            config
+                .validate()
+                .unwrap_or_else(|err| panic!("{name:?} must be accepted: {err}"));
+        }
+    }
+
+    #[test]
     async fn validate_global_voice_silence_timeout_bounds() {
         let mut config = Config::default();
         assert_eq!(config.gateway.voice_silence_timeout_secs, 15);
