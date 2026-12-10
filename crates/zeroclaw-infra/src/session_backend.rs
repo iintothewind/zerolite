@@ -3,6 +3,14 @@
 use chrono::{DateTime, Utc};
 use zeroclaw_api::model_provider::ChatMessage;
 
+/// One persisted message with the optional `created_at` the backend
+/// stamped on it. Backends without a per-row time return `None`.
+#[derive(Debug, Clone)]
+pub struct TimestampedMessage {
+    pub message: ChatMessage,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
 /// Metadata about a persisted session.
 #[derive(Debug, Clone)]
 pub struct SessionMetadata {
@@ -311,6 +319,19 @@ pub trait SessionBackend: Send + Sync {
     /// seeding a new-message-only cache over an existing transcript.
     fn try_load(&self, session_key: &str) -> std::io::Result<Vec<ChatMessage>> {
         Ok(self.load(session_key))
+    }
+
+    /// Same as `load`, but each row carries its persisted `created_at`
+    /// when the backend has one. The default falls back to `load` without
+    /// timestamps.
+    fn load_with_timestamps(&self, session_key: &str) -> Vec<TimestampedMessage> {
+        self.load(session_key)
+            .into_iter()
+            .map(|message| TimestampedMessage {
+                message,
+                created_at: None,
+            })
+            .collect()
     }
 
     /// Append a single message to a session.

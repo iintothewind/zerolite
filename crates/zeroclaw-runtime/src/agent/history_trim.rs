@@ -9,6 +9,37 @@ use crate::agent::history::estimate_history_tokens;
 use zeroclaw_api::model_provider::ConversationMessage;
 use zeroclaw_providers::ChatMessage;
 
+/// Fixed tail of the synthetic user-role prompt the max-iteration exit
+/// appends to the loop history to ask for a tools-free final summary (see
+/// `turn/max_iter.rs`). It is runtime scaffolding, not something the user
+/// said, so transcript owners that persist the loop history use
+/// [`is_max_iteration_summary_prompt`] to keep it out of the stored
+/// conversation.
+pub const MAX_ITERATION_SUMMARY_PROMPT_SUFFIX: &str = ". Please provide your best answer based on \
+     the work completed so far. Summarize what you accomplished and what remains to be done.";
+
+/// Openings of the exhaustion explanations the max-iteration exit puts in
+/// front of [`MAX_ITERATION_SUMMARY_PROMPT_SUFFIX`].
+const MAX_ITERATION_SUMMARY_PROMPT_OPENINGS: &[&str] = &[
+    "Agent exceeded maximum tool iterations (",
+    "Agent exhausted the execution-tree iteration budget",
+];
+
+/// Whether `content` is the synthetic summary prompt the max-iteration exit
+/// appends to the loop history. The exit writes it inside the `[Tool results]`
+/// prompt carrier (delegation-turn R6), so the carrier's body is what is
+/// matched; a bare string is matched as is.
+pub fn is_max_iteration_summary_prompt(content: &str) -> bool {
+    let carried = zeroclaw_api::tool_carrier::parse_prompt_tool_carrier(content);
+    let body = carried
+        .as_ref()
+        .map_or(content, |parts| parts.text.as_str());
+    body.ends_with(MAX_ITERATION_SUMMARY_PROMPT_SUFFIX)
+        && MAX_ITERATION_SUMMARY_PROMPT_OPENINGS
+            .iter()
+            .any(|opening| body.starts_with(opening))
+}
+
 /// Outcome of a trim pass. `trimmed` is true when any row was removed — a
 /// whole turn or an older turn's tool rounds — in which case the caller emits
 /// a user-visible event and injects a breadcrumb so the loss is never silent.
@@ -827,6 +858,24 @@ mod tests {
             .expect("kept history must retain at least one turn boundary")
             .content
             .clone()
+    }
+
+    #[test]
+    fn max_iteration_summary_prompt_is_recognised_and_nothing_else() {
+        for exhaustion in [
+            "Agent exceeded maximum tool iterations (10)",
+            "Agent exhausted the execution-tree iteration budget",
+        ] {
+            assert!(is_max_iteration_summary_prompt(&format!(
+                "{exhaustion}{MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}"
+            )));
+        }
+        assert!(!is_max_iteration_summary_prompt(
+            "Please provide your best answer based on the work completed so far."
+        ));
+        assert!(!is_max_iteration_summary_prompt(&format!(
+            "my own words{MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}"
+        )));
     }
 
     /// A declared native tool-result carrier for one image: the envelope the

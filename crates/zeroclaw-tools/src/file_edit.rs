@@ -2,6 +2,7 @@ use crate::helpers::filesystem_boundary::{
     FilesystemBoundaryError, open_absolute_dir_nofollow, open_file_nofollow, write_file_atomic,
 };
 use async_trait::async_trait;
+use cap_std::fs::Dir;
 use serde_json::json;
 use std::io::Read;
 use std::path::Path;
@@ -143,6 +144,16 @@ impl FileEditTool {
         // RateLimitedTool + PathGuardedTool wrappers at registration time
         // (see zeroclaw-runtime::tools::mod).
 
+        // This tool can also be constructed directly, so reject lexical
+        // traversal before resolving any part of the target path.
+        if !self.security.is_path_allowed(path) {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(format!("Path not allowed by security policy: {path}")),
+            });
+        }
+
         let full_path = self.security.resolve_tool_path(path);
 
         // ── 5. Canonicalise parent ─────────────────────────────────
@@ -187,7 +198,9 @@ impl FileEditTool {
 
         let resolved_target = resolved_parent.join(file_name);
 
-        if self.security.is_runtime_config_path(&resolved_target) {
+        if self.security.is_runtime_config_path(&full_path)
+            || self.security.is_runtime_config_path(&resolved_target)
+        {
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
@@ -198,43 +211,84 @@ impl FileEditTool {
             });
         }
 
-        // ── 7. Symlink check ───────────────────────────────────────
-        if let Ok(meta) = tokio::fs::symlink_metadata(&resolved_target).await
-            && meta.file_type().is_symlink()
-        {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(format!(
-                    "Refusing to edit through symlink: {}",
-                    resolved_target.display()
-                )),
-            });
-        }
-
-        // ── 9. Read → match → replace → write ─────────────────────
-        let file_name = Path::new(file_name).to_path_buf();
+        // ── 7. Bind parent handle and perform no-follow read + atomic replace ──
+        let security = Arc::clone(&self.security);
+        let file_name = file_name.to_os_string();
+        let display_path = path.to_owned();
         let old_string = old_string.to_owned();
         let new_string = new_string.to_owned();
-        let display_path = path.to_owned();
-        Ok(tokio::task::spawn_blocking(move || {
-            replace_in_file(
-                &resolved_parent,
-                &file_name,
+        tokio::task::spawn_blocking(move || {
+            let parent_dir = match open_absolute_dir_nofollow(&resolved_parent) {
+                Ok(dir) => dir,
+                Err(error) if error.is_denied() => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(localize_filesystem_boundary(&error)),
+                    });
+                }
+                Err(error) => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(format!("Failed to resolve file path: {error}")),
+                    });
+                }
+            };
+
+            // Explicit symlink check on the bound handle before readability/target
+            // checks so symlink targets get a consistent, actionable refusal and
+            // are never followed to probe out-of-scope targets. Missing/non-symlink
+            // leaves fall through to the policy checks first so a denied root does
+            // not act as an existence oracle before policy refusal.
+            if let Ok(meta) = parent_dir.symlink_metadata(&file_name)
+                && meta.is_symlink()
+            {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(format!(
+                        "Refusing to edit through symlink: {}",
+                        resolved_target.display()
+                    )),
+                });
+            }
+
+            if !security.is_resolved_path_allowed(&resolved_target) {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(security.resolved_path_violation_message(&resolved_target)),
+                });
+            }
+
+            // Editing reads existing content, including when only a match diagnostic
+            // is returned. A write-only grant must not expose that content.
+            if !security.is_resolved_path_readable(&resolved_target) {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(security.resolved_path_violation_message(&resolved_target)),
+                });
+            }
+
+            Ok(replace_in_file(
+                &parent_dir,
+                Path::new(&file_name),
                 &old_string,
                 &new_string,
                 &display_path,
-            )
+            ))
         })
-        .await?)
+        .await?
     }
 }
 
-/// Read → match → replace → write through the canonical parent's directory
-/// handle: the read is no-follow and size-bounded, the write is an atomic
-/// replace, and neither resolves the ambient pathname again.
+/// Read → match → replace → write through the canonical parent's bound
+/// directory handle: the read is no-follow and size-bounded, the write is an
+/// atomic replace, and neither resolves the ambient pathname again.
 fn replace_in_file(
-    parent: &Path,
+    dir: &Dir,
     name: &Path,
     old_string: &str,
     new_string: &str,
@@ -250,11 +304,7 @@ fn replace_in_file(
         FilesystemBoundaryError::Io(error) => format!("Failed to read file: {error}"),
     };
 
-    let dir = match open_absolute_dir_nofollow(parent) {
-        Ok(dir) => dir,
-        Err(error) => return failure(read_failure(error)),
-    };
-    let mut file = match open_file_nofollow(&dir, name) {
+    let mut file = match open_file_nofollow(dir, name) {
         Ok(file) => file,
         Err(error) => return failure(read_failure(error)),
     };
@@ -299,7 +349,7 @@ fn replace_in_file(
     let start = content.find(old_string).expect("match_count == 1");
     let new_content = content.replacen(old_string, new_string, 1);
 
-    match write_file_atomic(&dir, name, new_content.as_bytes()) {
+    match write_file_atomic(dir, name, new_content.as_bytes()) {
         Ok(()) => ToolResult {
             success: true,
             output: format!(
@@ -494,6 +544,39 @@ mod tests {
     fn file_edit_name() {
         let tool = test_tool(std::env::temp_dir());
         assert_eq!(tool.name(), "file_edit");
+    }
+
+    #[tokio::test]
+    async fn file_edit_matches_unicode_exactly_and_preserves_surrounding_bytes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("document.txt");
+        let original = "  café 🦀\r\n  cafe\u{301} 中文\r\ncafé tail\r\n";
+        std::fs::write(&path, original).unwrap();
+        let tool = test_tool(dir.path().to_path_buf());
+
+        let ambiguous = tool
+            .execute(json!({"path": "document.txt", "old_string": "café", "new_string": "changed"}))
+            .await
+            .unwrap();
+        assert!(!ambiguous.success);
+        assert!(
+            ambiguous
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("matches 2 times")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+
+        let edited = tool
+            .execute(json!({"path": "document.txt", "old_string": "cafe\u{301}", "new_string": "修正 🦀"}))
+            .await
+            .unwrap();
+        assert!(edited.success, "{:?}", edited.error);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            "  café 🦀\r\n  修正 🦀 中文\r\ncafé tail\r\n".as_bytes()
+        );
     }
 
     // ── Ephemeral-workspace warning────────────────
@@ -1273,5 +1356,161 @@ mod tests {
         assert_eq!(entries, vec![std::ffi::OsString::from("doc.txt")]);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_edit_rejects_fifo_and_preserves_permissions_on_atomic_replace() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let workspace = tokio::fs::canonicalize(&workspace).await.unwrap();
+
+        let target = workspace.join("script.sh");
+        tokio::fs::write(&target, "#!/bin/sh\necho old\n")
+            .await
+            .unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(workspace.join("pipe.txt"))
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let tool = test_tool(workspace.clone());
+
+        let fifo_result = tool
+            .execute(json!({
+                "path": "pipe.txt",
+                "old_string": "a",
+                "new_string": "b"
+            }))
+            .await
+            .unwrap();
+        assert!(!fifo_result.success, "FIFO must be rejected");
+        assert!(
+            fifo_result
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("non-regular"),
+            "unexpected FIFO error: {:?}",
+            fifo_result.error
+        );
+
+        let edit_result = tool
+            .execute(json!({
+                "path": "script.sh",
+                "old_string": "echo old",
+                "new_string": "echo new"
+            }))
+            .await
+            .unwrap();
+        assert!(
+            edit_result.success,
+            "regular file edit failed: {:?}",
+            edit_result.error
+        );
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o750,
+            "atomic replacement must preserve existing file permissions"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&workspace)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 2, "no temp staging files should remain");
+    }
+
+    #[tokio::test]
+    async fn file_edit_blocks_direct_lexical_traversal() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let outside = root.path().join("outside.txt");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        tokio::fs::write(&outside, "secret").await.unwrap();
+
+        // Direct FileEditTool without PathGuardedTool wrapper must still reject
+        // lexical traversal before canonicalizing/opening anything.
+        let tool = test_tool(workspace);
+        let result = tool
+            .execute(json!({
+                "path": "../outside.txt",
+                "old_string": "secret",
+                "new_string": "pwned"
+            }))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(tokio::fs::read_to_string(&outside).await.unwrap(), "secret");
+    }
+
+    #[tokio::test]
+    async fn file_edit_write_only_missing_file_returns_policy_violation_not_not_found() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let write_only = root.path().join("write_only");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        tokio::fs::create_dir_all(&write_only).await.unwrap();
+        let workspace = tokio::fs::canonicalize(&workspace).await.unwrap();
+        let write_only = tokio::fs::canonicalize(&write_only).await.unwrap();
+
+        let existing = write_only.join("existing.txt");
+        tokio::fs::write(&existing, "hello").await.unwrap();
+        let missing = write_only.join("missing.txt");
+
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: workspace,
+            allowed_roots_write_only: vec![write_only],
+            ..SecurityPolicy::default()
+        });
+        let tool = FileEditTool::new(security);
+
+        let existing_res = tool
+            .execute(json!({
+                "path": existing.to_string_lossy(),
+                "old_string": "hello",
+                "new_string": "world"
+            }))
+            .await
+            .unwrap();
+        let missing_res = tool
+            .execute(json!({
+                "path": missing.to_string_lossy(),
+                "old_string": "hello",
+                "new_string": "world"
+            }))
+            .await
+            .unwrap();
+
+        assert!(!existing_res.success);
+        assert!(!missing_res.success);
+        let existing_err = existing_res.error.unwrap_or_default();
+        let missing_err = missing_res.error.unwrap_or_default();
+        assert!(
+            !missing_err.contains("Failed to read file"),
+            "missing file in write-only root must fail with policy violation, got: {missing_err}"
+        );
+        assert!(
+            existing_err.contains("escapes")
+                || existing_err.contains("blocked")
+                || existing_err.contains("not allowed")
+                || existing_err.contains("read"),
+            "unexpected write-only existing error: {existing_err}"
+        );
+        assert!(
+            missing_err.contains("escapes")
+                || missing_err.contains("blocked")
+                || missing_err.contains("not allowed")
+                || missing_err.contains("read"),
+            "unexpected write-only missing error: {missing_err}"
+        );
     }
 }

@@ -4,11 +4,14 @@ import {
   type CompositionEvent,
   type KeyboardEvent,
   type RefObject,
+  useEffect,
+  useRef,
 } from 'react';
 import ContextRing from '@/components/ContextRing';
 import EffortPicker from '@/components/EffortPicker';
 import SessionStatsRow from '@/components/SessionStatsRow';
 import { t } from '@/lib/i18n';
+import { chatInputFocusOwner, nextChatInputRefocus } from '@/pages/chatInputRefocus.logic';
 import type { EffortLevel } from '@/lib/effort.logic';
 import type { LiveStats } from '@/lib/sessionStats.logic';
 import type { ContextInputSource } from '@/contexts/contextMeter.logic';
@@ -92,6 +95,31 @@ export function InputBar(props: InputBarProps) {
 
   const sendDisabled = !canSend || !hydrated || !input.trim();
 
+  // The message box is disabled for the whole turn, which drops the focus
+  // onSend gave it. Give it back when the turn ends, unless this pane is
+  // hidden or the user focused something else meanwhile.
+  const refocusArmedRef = useRef(false);
+  const composerActionRef = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const el = inputRef.current;
+    const action = nextChatInputRefocus({
+      armed: refocusArmedRef.current,
+      typing,
+      // Same readiness as the textarea's `disabled` prop, minus `typing`.
+      inputEnabled: canSend && hydrated,
+      inputVisible: el !== null && el.getClientRects().length > 0,
+      focusOwner: chatInputFocusOwner(
+        document.activeElement,
+        document.body,
+        el,
+        composerActionRef.current?.querySelector('button') ?? null,
+      ),
+    });
+    if (action === 'arm') refocusArmedRef.current = true;
+    if (action === 'focus' || action === 'skip') refocusArmedRef.current = false;
+    if (action === 'focus') el?.focus();
+  }, [typing, canSend, hydrated, inputRef]);
+
   const statusTitle = typing
     ? t('agent.running')
     : connected
@@ -173,6 +201,9 @@ export function InputBar(props: InputBarProps) {
               trimBudget={contextTrimBudgetTokens}
               source={contextInputSource}
             />
+            {/* Stop and Send render as one <button> slot; the refocus effect
+                reads it here so pressing Stop still returns focus to the box. */}
+            <span ref={composerActionRef} className="contents">
             {typing ? (
               <button
                 type="button"
@@ -194,6 +225,7 @@ export function InputBar(props: InputBarProps) {
                 <Send strokeWidth={2} />
               </button>
             )}
+            </span>
           </div>
         </div>
       </div>

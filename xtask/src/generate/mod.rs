@@ -28,7 +28,7 @@ fn registry() -> Vec<Surface> {
     vec![
         Surface {
             name: "runtime-locales",
-            file: "crates/zeroclaw-runtime/src/generated_locales.rs",
+            file: "crates/zeroclaw-i18n/src/generated_locales.rs",
             render: runtime_locales::render_file,
         },
         Surface {

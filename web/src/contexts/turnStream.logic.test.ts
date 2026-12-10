@@ -26,11 +26,11 @@ function runFrames(frames: TurnStreamFrame[]) {
   return { state, completions };
 }
 
-// ── The reasoning-only bug this PR fixes ────────────────────────────────────
+// ── Reasoning-only turn → commit with captured thinking ─────────────────────
 
 test('reasoning-only turn commits with empty content and captured thinking', () => {
   // GLM/Qwen/DeepSeek: whole answer arrives as reasoning deltas, content is
-  // empty, no tool calls. Before the fix this produced no bubble at all.
+  // empty, no tool calls. The turn must still produce a bubble.
   const { completions } = runFrames([
     { type: 'thinking', content: 'The user asks why ' },
     { type: 'thinking', content: 'the 21:00 shutdown ' },
@@ -81,7 +81,7 @@ test('normal content commits the concatenated stream', () => {
   });
 });
 
-// ── #6702: whitespace-only content alongside a tool_call → skip ─────────────
+// ── Whitespace-only content alongside a tool_call → skip ────────────────────
 
 test('whitespace-only content with a tool call skips (issue #6702)', () => {
   const { completions } = runFrames([
@@ -93,7 +93,7 @@ test('whitespace-only content with a tool call skips (issue #6702)', () => {
   assert.deepEqual(completions[0], { kind: 'skip' });
 });
 
-// ── A nameless telemetry tool_call must not flip hadToolCall (#7151) ────────
+// ── A nameless telemetry tool_call must not flip hadToolCall ────────────────
 
 test('nameless tool_call frame does not count as a tool call', () => {
   // Empty completion after only a nameless (telemetry) tool_call must still

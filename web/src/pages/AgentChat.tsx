@@ -1,4 +1,4 @@
-import { memo, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from 'react';
+import { memo, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, useId } from 'react';
 import { Link, Navigate, useParams } from 'react-router-dom';
 import { Bot, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, FolderOpen, MoreVertical } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
@@ -397,6 +397,10 @@ export function AgentChatInner({
   const followRef = useRef<FollowState>(createFollowState());
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const modelDropdownRef = useRef<HTMLDivElement>(null);
+  const modelButtonRef = useRef<HTMLButtonElement>(null);
+  const modelMenuId = useId();
+  // The menu renders only when there are models to pick from.
+  const modelMenuOpen = showModelDropdown && availableModels.length > 0;
   const moreMenuRef = useRef<HTMLDivElement>(null);
 
   // AgentChatInner stays mounted while the selected conversation changes.
@@ -547,6 +551,25 @@ export function AgentChatInner({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  // Escape closes the model menu so keyboard users can dismiss it. An Escape
+  // that a React handler or an earlier `document` listener already took
+  // (`preventDefault`), or one that ends an IME composition, is left alone.
+  // Focus goes back to the button only if it was in the picker (or nowhere),
+  // so Escape in the composer doesn't pull focus away.
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    function handleEscape(e: KeyboardEvent) {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
+      setShowModelDropdown(false);
+      const active = document.activeElement;
+      if (!active || active === document.body || modelDropdownRef.current?.contains(active)) {
+        modelButtonRef.current?.focus();
+      }
+    }
+    document.addEventListener('keydown', handleEscape);
+    return () => document.removeEventListener('keydown', handleEscape);
+  }, [modelMenuOpen]);
+
   /**
    * Slash-command dispatcher (#7137). Returns true when `trimmed` was handled
    * as a command (and therefore must NOT be sent to the model as a prompt).
@@ -673,6 +696,8 @@ export function AgentChatInner({
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Escape' && showCommandHint) {
+      // Taken here, so the same Escape doesn't also close the model menu.
+      e.preventDefault();
       setShowCommandHint(false);
       return;
     }
@@ -961,12 +986,17 @@ export function AgentChatInner({
               variant="ghost"
               size="sm"
               onClick={toggleKeepThinkingCollapsed}
-              className="h-6 w-6 !p-0 aria-pressed:border-pc-accent/40 aria-pressed:bg-pc-accent/15 aria-pressed:text-pc-accent"
+              className="relative h-6 w-6 !p-0 aria-pressed:border-pc-accent/40 aria-pressed:bg-pc-accent/15 aria-pressed:text-pc-accent"
               aria-label={t('agent.thinking_keep_collapsed')}
               aria-pressed={keepThinkingCollapsed}
               title={t('agent.thinking_keep_collapsed')}
             >
               <Brain className="h-5 w-5" strokeWidth={2} />
+              {/* A check while on, so the pressed state doesn't rely on the
+                  accent colour alone. */}
+              {keepThinkingCollapsed && (
+                <Check className="absolute -right-1 -top-1 h-3 w-3" strokeWidth={3} aria-hidden="true" />
+              )}
             </Button>
             <Button
               variant="ghost"
@@ -1048,8 +1078,11 @@ export function AgentChatInner({
           {operator ? (
             <div className="relative min-w-0" ref={modelDropdownRef}>
               <button
+                ref={modelButtonRef}
                 type="button"
                 onClick={() => setShowModelDropdown((v) => !v)}
+                aria-expanded={modelMenuOpen}
+                aria-controls={modelMenuOpen ? modelMenuId : undefined}
                 disabled={modelLoading || typing || (availableModels.length === 0 && currentModel === null)}
                 className="flex max-w-full min-w-0 items-center gap-1.5 sm:gap-2 px-2 sm:px-3 h-7 rounded-[var(--radius-md)] text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary transition-colors hover:text-pc-text hover:border-pc-border-strong disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
               >
@@ -1061,8 +1094,8 @@ export function AgentChatInner({
                 <ChevronDown className="h-3 w-3 shrink-0" />
               </button>
 
-              {showModelDropdown && availableModels.length > 0 && (
-                <div className="absolute right-0 mt-1.5 rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated shadow-[var(--pc-shadow-md)] z-50 py-1 min-w-[200px] max-h-60 overflow-y-auto">
+              {modelMenuOpen && (
+                <div id={modelMenuId} className="absolute right-0 mt-1.5 rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated shadow-[var(--pc-shadow-md)] z-50 py-1 min-w-[200px] max-h-60 overflow-y-auto">
                   {availableModels.map((model) => {
                     const isActive = model === currentModel;
                     return (

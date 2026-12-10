@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use zeroclaw_api::channel::ChannelApprovalResponse;
 use zeroclaw_api::ingress::{IngressContext, SourceClass, Transport, TrustClass, TurnOrigin};
+use zeroclaw_channels::orchestrator::consolidation::build_consolidation_model as ws_consolidation_model;
 use zeroclaw_infra::session_backend::{AppendedTurn, RowKind, SessionBackend, TranscriptRow};
 use zeroclaw_runtime::agent::SteeringInput;
 use zeroclaw_runtime::sop::approval::{
@@ -49,6 +50,31 @@ const WS_APPROVAL_TIMEOUT_SECS: u64 = 120;
 /// names in observability while interactive tools still route correctly —
 /// or, worse, tools route to an arbitrary seeded channel.
 const WS_CHANNEL_KEY: &str = "wss";
+
+/// The `approval_request` frame. `arguments` is present only when the
+/// approval channel attached redacted arguments; clients that predate it
+/// read `arguments_summary` as before. Clients must render `arguments` as
+/// text, never as markup: the values can hold untrusted content the model
+/// copied in.
+fn approval_request_frame(
+    request_id: &str,
+    tool_name: &str,
+    arguments_summary: &str,
+    arguments: Option<serde_json::Value>,
+    timeout_secs: u64,
+) -> serde_json::Value {
+    let mut frame = serde_json::json!({
+        "type": "approval_request",
+        "request_id": request_id,
+        "tool": tool_name,
+        "arguments_summary": arguments_summary,
+        "timeout_secs": timeout_secs,
+    });
+    if let (Some(arguments), Some(map)) = (arguments, frame.as_object_mut()) {
+        map.insert("arguments".to_string(), arguments);
+    }
+    frame
+}
 
 fn gateway_steering_input(content: String) -> SteeringInput {
     SteeringInput::new(content).with_ingress(IngressContext {
@@ -233,14 +259,24 @@ pub async fn handle_ws_chat(
     };
     {
         let cfg = state.config.read();
-        if cfg.agent(&agent_alias).is_none() {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                format!(
-                    "Unknown agent `{agent_alias}` — no [agents.{agent_alias}] entry configured."
-                ),
-            )
-                .into_response();
+        match cfg.agent(&agent_alias) {
+            None => {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    format!(
+                        "Unknown agent `{agent_alias}` — no [agents.{agent_alias}] entry configured."
+                    ),
+                )
+                    .into_response();
+            }
+            Some(agent) if !agent.is_dispatchable() => {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    format!("Agent `{agent_alias}` is not enabled for dispatch"),
+                )
+                    .into_response();
+            }
+            Some(_) => {}
         }
     }
 
@@ -275,6 +311,22 @@ pub async fn handle_ws_chat(
         )
     })
     .into_response()
+}
+
+fn live_agent_takes_turns(state: &AppState, alias: &str) -> bool {
+    state
+        .config
+        .read()
+        .agent(alias)
+        .is_some_and(zeroclaw_config::schema::AliasedAgentConfig::is_dispatchable)
+}
+
+fn agent_not_dispatchable_frame(alias: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "error",
+        "message": format!("Agent `{alias}` is not enabled for dispatch"),
+        "code": "AGENT_NOT_DISPATCHABLE",
+    })
 }
 
 pub(crate) fn websocket_ping_interval(
@@ -450,42 +502,6 @@ async fn resolve_ws_memory_handle(
         .map(Some)
 }
 
-/// Provider, model, and temperature for the turn-end WS memory
-/// consolidation, resolved from the live provider reference the agent
-/// reports after the turn. A mid-session model switch replaces the agent's
-/// active provider and model together without touching the agent's
-/// configured default, so the consolidation must be built from that live
-/// pair — resolving from the configured default and overriding only the
-/// model would pair one entry's provider with another entry's model. The
-/// live model wins when non-empty; otherwise the entry's configured model
-/// is used. Returns `None` when the reference no longer resolves (e.g. the
-/// entry was removed by a config reload, or the reference is not a dotted
-/// `<family>.<alias>`), in which case consolidation is skipped rather than
-/// silently rerouted to an unrelated entry.
-fn ws_consolidation_model(
-    config: &zeroclaw_config::schema::Config,
-    provider_ref: &str,
-    model: &str,
-) -> Option<(
-    Box<dyn zeroclaw_api::model_provider::ModelProvider>,
-    String,
-    Option<f64>,
-)> {
-    let (provider_type, provider_alias) = provider_ref.split_once('.')?;
-    let entry = config
-        .providers
-        .models
-        .find(provider_type, provider_alias)?;
-    let (provider, _, resolved_model, _) =
-        zeroclaw_runtime::agent::agent::build_session_model_provider(
-            config,
-            provider_ref,
-            Some(model),
-        )
-        .ok()?;
-    Some((provider, resolved_model, entry.temperature))
-}
-
 /// The `reasoning` object of `session_start` / `done` frames: the effort
 /// levels the web picker offers for one model. `auto` (no per-turn effort) is
 /// always offered; `key` identifies the model so the client can drop a choice
@@ -578,8 +594,7 @@ where
     let frame = if let Some(engine) = state.sop_engine.as_ref() {
         let principal =
             SopApprovalPrincipal::ws(session_id.to_string(), auth_subject.map(str::to_string));
-        // EPIC G: route through the broker (membership + quorum); with no
-        // `[sop.approval]` policy this is exactly `resolve_gate`.
+        // Route through the broker (membership + quorum).
         let resolved = match engine.lock() {
             Ok(mut g) => Some(g.resolve_via_broker_deferred(&run_id, decision, principal)),
             Err(_) => None,
@@ -988,68 +1003,93 @@ async fn handle_socket(
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) {
             if parsed["type"].as_str() == Some("message") {
                 if let Some(content) = first_chat_message_content(text) {
-                    let turn_lease = match state
-                        .reserve_agent_turn_at(agent_alias.clone(), turn_generation)
-                    {
-                        Ok(lease) => Some(lease),
-                        Err(error) => {
-                            if refuse_unadmitted_turn(&mut sender, &mut receiver, &error).await {
-                                return;
+                    if !live_agent_takes_turns(&state, &agent_alias) {
+                        let _ = sender
+                            .send(Message::Text(
+                                agent_not_dispatchable_frame(&agent_alias)
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    } else {
+                        let turn_lease = match state
+                            .reserve_agent_turn_at(agent_alias.clone(), turn_generation)
+                        {
+                            Ok(lease) => Some(lease),
+                            Err(error) => {
+                                if refuse_unadmitted_turn(&mut sender, &mut receiver, &error).await
+                                {
+                                    return;
+                                }
+                                // Refused, but the socket stays for a retry.
+                                None
                             }
-                            // Refused, but the socket stays for a retry.
-                            None
-                        }
-                    };
-                    if let Some(_turn_lease) = turn_lease {
-                        let acquired =
-                            match acquire_turn_permit(&state, &session_key, &mut session_watch)
-                                .await
-                            {
-                                Ok(acquired) => acquired,
-                                Err(code) => {
-                                    close_with(
-                                        &mut sender,
-                                        &mut receiver,
-                                        code,
-                                        "dashboard session ended",
-                                    )
-                                    .await;
+                        };
+                        if let Some(_turn_lease) = turn_lease {
+                            let acquired =
+                                match acquire_turn_permit(&state, &session_key, &mut session_watch)
+                                    .await
+                                {
+                                    Ok(acquired) => acquired,
+                                    Err(code) => {
+                                        close_with(
+                                            &mut sender,
+                                            &mut receiver,
+                                            code,
+                                            "dashboard session ended",
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                };
+                            let _session_guard = match acquired {
+                                Ok(guard) => guard,
+                                Err(e) => {
+                                    let err = serde_json::json!({
+                                        "type": "error",
+                                        "message": e.to_string(),
+                                        "code": session_queue_ws_error_code(&e)
+                                    });
+                                    let _ =
+                                        sender.send(Message::Text(err.to_string().into())).await;
                                     return;
                                 }
                             };
-                        let _session_guard = match acquired {
-                            Ok(guard) => guard,
-                            Err(e) => {
-                                let err = serde_json::json!({
-                                    "type": "error",
-                                    "message": e.to_string(),
-                                    "code": session_queue_ws_error_code(&e)
-                                });
-                                let _ = sender.send(Message::Text(err.to_string().into())).await;
+                            // The wait for the permit is unbounded, so the agent
+                            // can be disabled while this prompt is parked. Judge
+                            // it again now, with nothing awaited in between.
+                            if !live_agent_takes_turns(&state, &agent_alias) {
+                                let _ = sender
+                                    .send(Message::Text(
+                                        agent_not_dispatchable_frame(&agent_alias)
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
                                 return;
                             }
-                        };
-                        let client_gone = process_chat_message(
-                            &state,
-                            &mut agent,
-                            &mut sender,
-                            &mut receiver,
-                            &mut approval_event_rx,
-                            &pending_approvals,
-                            &pending_questions,
-                            &mut ping_interval,
-                            &ws_memory,
-                            &mut persisted_watermark,
-                            &content,
-                            &session_key,
-                            &session_id,
-                            auth_subject.as_deref(),
-                            &mut session_watch,
-                            message_effort(&parsed),
-                        )
-                        .await;
-                        if client_gone {
-                            return;
+                            let client_gone = process_chat_message(
+                                &state,
+                                &mut agent,
+                                &mut sender,
+                                &mut receiver,
+                                &mut approval_event_rx,
+                                &pending_approvals,
+                                &pending_questions,
+                                &mut ping_interval,
+                                &ws_memory,
+                                &mut persisted_watermark,
+                                &content,
+                                &session_key,
+                                &session_id,
+                                auth_subject.as_deref(),
+                                &mut session_watch,
+                                message_effort(&parsed),
+                            )
+                            .await;
+                            if client_gone {
+                                return;
+                            }
                         }
                     }
                 }
@@ -1136,25 +1176,10 @@ async fn handle_socket(
 
                 let msg_type = parsed["type"].as_str().unwrap_or("");
 
-                // ── Voice duplex event dispatch (gated by feature flag + runtime config) ──
-                #[cfg(feature = "gateway-voice-duplex")]
-                {
-                    // Multi-instance shape: presence in the map = enabled.
-                    let duplex_enabled = !state.config.read().channels.voice_duplex.is_empty();
-                    if duplex_enabled {
-                        if let Some(voice_event) = crate::voice_duplex::try_parse_voice_event(&msg) {
-                            if let Some(error_frame) = crate::voice_duplex::handle_voice_event(voice_event) {
-                                let _ = sender.send(Message::Text(error_frame.to_string().into())).await;
-                            }
-                            continue;
-                        }
-                    }
-                }
-
                 // ── approval_response (operator answered a tool prompt) ──
                 if msg_type == "approval_response" {
-                    // EPIC C: a SOP-kind frame resolves a SOP gate via the shared
-                    // engine + resolve_gate (keyed by run_id), NOT the tool-prompt
+                    // A SOP-kind frame resolves a SOP gate via the shared
+                    // engine (keyed by run_id), NOT the tool-prompt
                     // pending_approvals map (keyed by request_id). The principal is
                     // transport-derived (ws + session id), never from the frame.
                     if handle_ws_sop_frame(
@@ -1229,6 +1254,15 @@ async fn handle_socket(
                     continue;
                 }
 
+                if !live_agent_takes_turns(&state, &agent_alias) {
+                    let _ = sender
+                        .send(Message::Text(
+                            agent_not_dispatchable_frame(&agent_alias).to_string().into(),
+                        ))
+                        .await;
+                    continue;
+                }
+
                 let _turn_lease = match state
                     .reserve_agent_turn_at(agent_alias.clone(), turn_generation)
                 {
@@ -1263,6 +1297,20 @@ async fn handle_socket(
                         continue;
                     }
                 };
+
+                // The wait for the permit is unbounded, so the agent can be
+                // disabled while this prompt is parked. Judge it again now,
+                // with nothing awaited in between.
+                if !live_agent_takes_turns(&state, &agent_alias) {
+                    let _ = sender
+                        .send(Message::Text(
+                            agent_not_dispatchable_frame(&agent_alias)
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                    continue;
+                }
 
                 let client_gone = process_chat_message(
                     &state,
@@ -1326,21 +1374,23 @@ async fn handle_socket(
 
             approval_event = approval_event_rx.recv() => {
                 let Some(event) = approval_event else { break };
-                // Forward the runtime-produced summary without inspecting or
-                // reconstructing it from the raw argument object.
+                // Forward the runtime-produced summary and redacted arguments
+                // as built by the approval channel; nothing is reconstructed
+                // here from the raw argument object.
                 let frame = match event {
                     zeroclaw_api::agent::TurnEvent::ApprovalRequest {
                         request_id,
                         tool_name,
                         arguments_summary,
+                        arguments,
                         timeout_secs,
-                    } => serde_json::json!({
-                        "type": "approval_request",
-                        "request_id": request_id,
-                        "tool": tool_name,
-                        "arguments_summary": arguments_summary,
-                        "timeout_secs": timeout_secs,
-                    }),
+                    } => approval_request_frame(
+                        &request_id,
+                        &tool_name,
+                        &arguments_summary,
+                        arguments,
+                        timeout_secs,
+                    ),
                     zeroclaw_api::agent::TurnEvent::QuestionRequest {
                         request_id,
                         question,
@@ -2756,6 +2806,7 @@ async fn process_chat_message(
                             request_id,
                             tool_name,
                             arguments_summary,
+                            arguments,
                             timeout_secs,
                         } => {
                             if client_gone {
@@ -2765,13 +2816,13 @@ async fn process_chat_message(
                                 drop(pending_approvals.lock().remove(&request_id));
                                 continue;
                             }
-                            let frame = serde_json::json!({
-                                "type": "approval_request",
-                                "request_id": request_id,
-                                "tool": tool_name,
-                                "arguments_summary": arguments_summary,
-                                "timeout_secs": timeout_secs,
-                            });
+                            let frame = approval_request_frame(
+                                &request_id,
+                                &tool_name,
+                                &arguments_summary,
+                                arguments,
+                                timeout_secs,
+                            );
                             send_to_viewer!(Message::Text(frame.to_string().into()));
                         }
                         TurnEvent::QuestionRequest {
@@ -2838,19 +2889,20 @@ async fn process_chat_message(
                             request_id,
                             tool_name,
                             arguments_summary,
+                            arguments,
                             timeout_secs,
                         } => {
                             if client_gone {
                                 drop(pending_approvals.lock().remove(&request_id));
                                 continue;
                             }
-                            serde_json::json!({
-                                "type": "approval_request",
-                                "request_id": request_id,
-                                "tool": tool_name,
-                                "arguments_summary": arguments_summary,
-                                "timeout_secs": timeout_secs,
-                            })
+                            approval_request_frame(
+                                &request_id,
+                                &tool_name,
+                                &arguments_summary,
+                                arguments,
+                                timeout_secs,
+                            )
                         }
                         trim_event @ TurnEvent::HistoryTrimmed { .. } => {
                             match history_trimmed_frame_and_note(&mut usage_fold, trim_event) {
@@ -3201,7 +3253,6 @@ async fn process_chat_message(
 
             // Append a runtime-trace.jsonl record so a `zeroclaw doctor`
             // sweep sees gateway WS turns alongside channel and CLI turns.
-            // Closes the gateway-side trace gap from
             ::zeroclaw_log::record!(
                 INFO,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)
@@ -3348,6 +3399,25 @@ mod tests {
         routing::{get, post},
     };
     use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+
+    #[test]
+    fn approval_request_frame_adds_arguments_only_when_present() {
+        let with = approval_request_frame(
+            "r1",
+            "outbound__site_change",
+            "steps: …",
+            Some(serde_json::json!({"steps": ["a", "b"]})),
+            30,
+        );
+        assert_eq!(with["type"], "approval_request");
+        assert_eq!(with["arguments_summary"], "steps: …");
+        assert_eq!(with["arguments"]["steps"], serde_json::json!(["a", "b"]));
+
+        let without = approval_request_frame("r2", "file_write", "path: a", None, 30);
+        assert!(without.get("arguments").is_none());
+        assert_eq!(without["tool"], "file_write");
+        assert_eq!(without["timeout_secs"], 30);
+    }
 
     #[test]
     fn ws_terminal_failure_uses_localized_message_without_reclassifying_diagnostic() {
@@ -3997,17 +4067,34 @@ data: {{\"type\":\"message_stop\"}}\n\n"
                 post(move |Json(request): Json<serde_json::Value>| {
                     let request_seen_tx = request_seen_tx.clone();
                     let mut released_rx = released_rx.clone();
-                    let index = arrivals.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                    let tail_text = mock_tails
-                        .lock()
-                        .remove(&index)
-                        .unwrap_or_else(parked_stream_tail);
+                    let arrivals = Arc::clone(&arrivals);
+                    let mock_tails = Arc::clone(&mock_tails);
                     async move {
-                        assert_eq!(
-                            request["stream"].as_bool(),
-                            Some(true),
-                            "gateway chat turns stream from the provider"
-                        );
+                        if request["stream"].as_bool() != Some(true) {
+                            assert!(
+                                request["system"]
+                                    .to_string()
+                                    .contains("memory consolidation engine")
+                            );
+                            return Json(serde_json::json!({
+                                "model": "claude-test",
+                                "stop_reason": "end_turn",
+                                "content": [{"type": "text", "text":
+                                    serde_json::json!({
+                                        "history_entry": "Discussed local deployment.",
+                                        "memory_update": "Prefer staged releases.",
+                                        "kind": "preference",
+                                        "facts": ["The test cache stores JSON."]
+                                    }).to_string()
+                                }]
+                            }))
+                            .into_response();
+                        }
+                        let index = arrivals.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        let tail_text = mock_tails
+                            .lock()
+                            .remove(&index)
+                            .unwrap_or_else(parked_stream_tail);
                         let head = futures_util::stream::once(async move {
                             let _ = request_seen_tx.send(request);
                             Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
@@ -4022,6 +4109,7 @@ data: {{\"type\":\"message_stop\"}}\n\n"
                             [(header::CONTENT_TYPE, "text/event-stream")],
                             axum::body::Body::from_stream(head.chain(tail)),
                         )
+                            .into_response()
                     }
                 }),
             );
@@ -4044,6 +4132,7 @@ data: {{\"type\":\"message_stop\"}}\n\n"
                 ..Default::default()
             };
             config.memory.backend = "none".to_string();
+            config.memory.auto_save = false;
             config.reliability.provider_retries = 0;
             config.providers.models.anthropic.insert(
                 "fixture".to_string(),
@@ -4088,6 +4177,7 @@ data: {{\"type\":\"message_stop\"}}\n\n"
                 .expect("sqlite session backend");
             if sign_in.is_none() {
                 let state = AppState {
+                    auto_save: config.memory.auto_save,
                     session_backend: Some(backend.clone()),
                     ..crate::api::tests::test_state(config)
                 };
@@ -4388,6 +4478,179 @@ data: {\"type\":\"message_stop\"}\n\n",
         .expect("gateway frame deadline")
     }
 
+    fn operator_chat_config(
+        tmp: &tempfile::TempDir,
+        adjust: impl FnOnce(&mut zeroclaw_config::schema::AliasedAgentConfig),
+    ) -> zeroclaw_config::schema::Config {
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("gateway workspace");
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: workspace.clone(),
+            config_path: tmp.path().join("config.toml"),
+            ..Default::default()
+        };
+        config.memory.backend = "none".to_string();
+        config.risk_profiles.insert(
+            "fixture".to_string(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
+        let mut agent = zeroclaw_config::schema::AliasedAgentConfig {
+            enabled: true,
+            model_provider: "anthropic.fixture".into(),
+            risk_profile: "fixture".into(),
+            workspace: zeroclaw_config::multi_agent::AgentWorkspaceConfig {
+                path: Some(workspace),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        adjust(&mut agent);
+        config.agents.insert("web".to_string(), agent);
+        config
+    }
+
+    async fn refuse_operator_chat_upgrade(config: zeroclaw_config::schema::Config) -> String {
+        let state = crate::api::tests::test_state(config);
+        let gateway_app = Router::new()
+            .route("/ws/chat", get(handle_ws_chat))
+            .with_state(state);
+        let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local WebSocket gateway");
+        let gateway_addr = gateway_listener.local_addr().expect("gateway address");
+        let gateway_server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(gateway_listener, gateway_app)
+                .await
+                .expect("local WebSocket gateway serves");
+        });
+        let result = connect_async(format!("ws://{gateway_addr}/ws/chat?agent=web")) // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+            .await;
+        gateway_server.abort();
+        match result {
+            Ok(_) => panic!("the upgrade must be refused"),
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+                response
+                    .body()
+                    .as_ref()
+                    .map(|body| String::from_utf8_lossy(body).into_owned())
+                    .unwrap_or_default()
+            }
+            Err(error) => panic!("expected an HTTP refusal, got {error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn operator_chat_refuses_upgrade_when_the_agent_is_disabled() {
+        let tmp = tempfile::tempdir().expect("temporary gateway workspace");
+        let config = operator_chat_config(&tmp, |agent| agent.enabled = false);
+        let body = refuse_operator_chat_upgrade(config).await;
+        assert!(
+            body.contains("not enabled for dispatch"),
+            "disabled-agent refusal, got: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn operator_chat_refuses_upgrade_when_the_agent_has_no_model_provider() {
+        let tmp = tempfile::tempdir().expect("temporary gateway workspace");
+        let config = operator_chat_config(&tmp, |agent| agent.model_provider = Default::default());
+        let body = refuse_operator_chat_upgrade(config).await;
+        assert!(
+            body.contains("not enabled for dispatch"),
+            "unbound-agent refusal, got: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn operator_chat_refuses_a_prompt_after_the_agent_is_disabled() {
+        let mut fixture = ParkedTurnFixture::spawn().await;
+        let (mut client, _) = fixture.connect("ws-disabled-after-open").await;
+
+        let mut disabled = fixture.state.config.snapshot();
+        disabled
+            .agents
+            .get_mut("web")
+            .expect("the fixture agent")
+            .enabled = false;
+        fixture.state.config_authority.publish_for_test(disabled);
+
+        send_chat(&mut client, "this turn must not run").await;
+        let err = next_text_frame(&mut client).await;
+        assert_eq!(err["type"], "error", "{err}");
+        assert_eq!(err["code"], "AGENT_NOT_DISPATCHABLE", "{err}");
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not enabled for dispatch"),
+            "{err}"
+        );
+        assert!(
+            fixture.request_seen.try_recv().is_err(),
+            "a refused prompt must never reach the provider"
+        );
+
+        let mut enabled = fixture.state.config.snapshot();
+        enabled
+            .agents
+            .get_mut("web")
+            .expect("the fixture agent")
+            .enabled = true;
+        fixture.state.config_authority.publish_for_test(enabled);
+
+        let _ = fixture
+            .start_parked_turn(&mut client, "runs once the agent is enabled again")
+            .await;
+        fixture.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_prompt_queued_behind_a_running_turn_is_refused_after_the_agent_is_disabled() {
+        let mut fixture = ParkedTurnFixture::spawn().await;
+        // The same session id means the same session permit, so the second
+        // socket's prompt can only queue behind the first socket's turn.
+        let (mut running, _) = fixture.connect("ws-queued-disable").await;
+        let (mut queued, _) = fixture.connect("ws-queued-disable").await;
+
+        let _running_request = fixture
+            .start_parked_turn(&mut running, "the running turn")
+            .await;
+
+        send_chat(&mut queued, "this prompt must not start").await;
+        // Let the queued prompt reach the permit wait before disabling. Nothing
+        // is sent back while it waits, so the poll below sees no frame.
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Ok(frame) =
+                tokio::time::timeout(Duration::from_millis(1), next_text_frame(&mut queued)).await
+            {
+                panic!("the queued prompt was answered before the permit: {frame}");
+            }
+        }
+
+        let mut disabled = fixture.state.config.snapshot();
+        disabled
+            .agents
+            .get_mut("web")
+            .expect("the fixture agent")
+            .enabled = false;
+        fixture.state.config_authority.publish_for_test(disabled);
+        // Enough time for the disabled config to reach the queued socket's
+        // post-permit check once the running turn releases the permit.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        fixture.release_next();
+        let err = next_text_frame(&mut queued).await;
+        assert_eq!(err["type"], "error", "{err}");
+        assert_eq!(err["code"], "AGENT_NOT_DISPATCHABLE", "{err}");
+        assert!(
+            fixture.request_seen.try_recv().is_err(),
+            "a prompt admitted before the disable must not reach the provider"
+        );
+        fixture.shutdown();
+    }
+
     /// Detach the viewer mid-turn: close handshake, drop the socket, then give
     /// the gateway a moment to observe it. Under the old contract this is the
     /// point where the turn was cancelled — its abort token vanished within
@@ -4416,6 +4679,73 @@ data: {\"type\":\"message_stop\"}\n\n",
                 break frame;
             }
         }
+    }
+
+    #[test]
+    fn websocket_consolidation_persists_agent_attributed_typed_memory() {
+        use zeroclaw_api::memory_traits::{MemoryCategory, MemoryKind, SemanticSubtype};
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+
+        run_ws_regression("ws-typed-memory", || async {
+            let mut fixture = ParkedTurnFixture::spawn_with(None, |config| {
+                config.memory.backend = "sqlite.default".into();
+                config.memory.auto_save = true;
+                config.memory.types.enabled = true;
+                config.memory.consolidation_extract_facts = true;
+                config.agents.get_mut("web").unwrap().memory.backend = MemoryBackendKind::Sqlite;
+            })
+            .await;
+            let (mut client, _) = fixture.connect("typed-memory-session").await;
+            fixture
+                .start_parked_turn(&mut client, "What did we decide about deploying?")
+                .await;
+            fixture.release_next();
+            next_frame_of(&mut client, "done").await;
+
+            let config = fixture.state.config.read().clone();
+            let memory = resolve_ws_memory_handle(&config, "web")
+                .await
+                .unwrap()
+                .unwrap();
+            for (category, content, kind) in [
+                (
+                    MemoryCategory::Daily,
+                    "Discussed local deployment.",
+                    MemoryKind::Episodic,
+                ),
+                (
+                    MemoryCategory::Core,
+                    "Prefer staged releases.",
+                    MemoryKind::Semantic(SemanticSubtype::Preference),
+                ),
+                (
+                    MemoryCategory::Core,
+                    "The test cache stores JSON.",
+                    MemoryKind::Semantic(SemanticSubtype::Fact),
+                ),
+            ] {
+                // Consolidation happens in a detached task after the chat completes.
+                let entry = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if let Some(entry) = memory
+                            .list(Some(&category), None)
+                            .await
+                            .unwrap()
+                            .into_iter()
+                            .find(|entry| entry.content == content)
+                        {
+                            return entry;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("missing consolidated memory: {content}"));
+                assert_eq!(entry.kind, Some(kind));
+                assert_eq!(entry.agent_alias.as_deref(), Some("web"));
+            }
+            fixture.shutdown();
+        });
     }
 
     async fn send_raw(client: &mut WsClient, frame: serde_json::Value) {
@@ -5911,6 +6241,11 @@ data: {\"type\":\"message_stop\"}\n\n",
         config.gateway.websocket_ping_interval_secs = 1;
         let mut agent = AliasedAgentConfig::default();
         agent.memory.backend = MemoryBackendKind::None;
+        // The upgrade now refuses agents that cannot take a turn; this test
+        // is about idle pings and onboarding, so keep the fixture dispatchable
+        // without configuring a real provider (NEEDS_ONBOARDING still applies).
+        agent.model_provider = "dummy".into();
+        agent.risk_profile = "fixture".into();
         config.agents.insert("web".to_string(), agent);
 
         let app = Router::new()
