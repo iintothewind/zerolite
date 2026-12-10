@@ -12191,7 +12191,7 @@ mod tests {
             messages
                 .iter()
                 .any(|message| message
-                    .contains("Command requires explicit approval (approved=true)")),
+                    .contains("Command requires explicit approval from an operator")),
             "caller command policy must receive approved=false: {messages:?}"
         );
     }
@@ -21814,7 +21814,7 @@ command = "rm independent-delegate-marker"
         );
         assert!(
             tool_messages.iter().any(|message| {
-                message.contains("Command requires explicit approval (approved=true)")
+                message.contains("Command requires explicit approval from an operator")
             }),
             "built-in shell must still receive approved=false and enforce command policy: {tool_messages:?}"
         );
@@ -22453,7 +22453,10 @@ command = "rm independent-delegate-marker"
             assert!(result.success, "agentic={agentic}: {result:?}");
 
             let requests = server.received_requests().await.unwrap();
-            assert!(!requests.is_empty(), "agentic={agentic}: the model was called");
+            assert!(
+                !requests.is_empty(),
+                "agentic={agentic}: the model was called"
+            );
             for request in &requests {
                 let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
                 let user_messages: Vec<&str> = body["messages"]
