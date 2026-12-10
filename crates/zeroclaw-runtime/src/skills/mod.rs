@@ -1602,16 +1602,10 @@ fn resolve_skill_location(skill: &Skill, workspace_dir: &Path) -> PathBuf {
     })
 }
 
-fn render_skill_location(skill: &Skill, workspace_dir: &Path, prefer_relative: bool) -> String {
-    let location = resolve_skill_location(skill, workspace_dir);
-    if prefer_relative && let Ok(relative) = location.strip_prefix(workspace_dir) {
-        return display_skill_location(relative);
-    }
-    display_skill_location(&location)
-}
-
-fn display_skill_location(path: &Path) -> String {
-    let rendered = path.display().to_string();
+fn render_skill_location(skill: &Skill, workspace_dir: &Path) -> String {
+    let rendered = resolve_skill_location(skill, workspace_dir)
+        .display()
+        .to_string();
     #[cfg(target_os = "windows")]
     {
         rendered.replace('\\', "/")
@@ -1710,8 +1704,7 @@ pub(crate) fn skills_to_prompt_with_mode_and_availability(
             "## Available Skills\n\n\
              Skill summaries are preloaded below to keep context compact.\n\
              Skill instructions are loaded on demand: call `read_skill(name)` with the skill's `<name>` when you need the full skill file.\n\
-             Skills marked `always` include full instructions below even in compact mode.\n\
-             The `location` field is included for reference.\n\n\
+             Skills marked `always` include full instructions below even in compact mode.\n\n\
              <available_skills>\n",
         )
     };
@@ -1720,8 +1713,13 @@ pub(crate) fn skills_to_prompt_with_mode_and_availability(
         let _ = writeln!(prompt, "  <skill>");
         write_xml_text_element(&mut prompt, 4, "name", &skill.name);
         write_xml_text_element(&mut prompt, 4, "description", &skill.description);
-        let location = render_skill_location(skill, workspace_dir, !is_full);
-        write_xml_text_element(&mut prompt, 4, "location", &location);
+        // Compact mode loads a skill by name through `read_skill`, so the path
+        // is dead weight in every prompt (read-skill-bundle-fallback R5). Full
+        // mode keeps it: inlined instructions may reference files beside it.
+        if is_full {
+            let location = render_skill_location(skill, workspace_dir);
+            write_xml_text_element(&mut prompt, 4, "location", &location);
+        }
 
         // Full mode inlines instructions eagerly. Compact mode does so only for
         // always-injected skills; other instructions load through `read_skill`.

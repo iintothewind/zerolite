@@ -41016,7 +41016,10 @@ api_key = "other-key"
 
         assert!(prompt.contains("<available_skills>"), "missing skills XML");
         assert!(prompt.contains("<name>code-review</name>"));
-        assert!(prompt.contains("<location>skills/code-review/SKILL.md</location>"));
+        assert!(
+            !prompt.contains("<location>"),
+            "compact mode loads skills by name, not by path"
+        );
         assert!(prompt.contains("loaded on demand"));
         assert!(!prompt.contains("<instructions>"));
         assert!(

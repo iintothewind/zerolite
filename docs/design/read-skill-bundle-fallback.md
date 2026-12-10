@@ -37,12 +37,20 @@ the agent's bundles. Step 2 is a wasted tool round.
 - **R4 — Error lists assigned skills only.** On a miss in both, the error
   stays `Unknown skill '{name}'. Available skills: {assigned}`; bundle-only
   skills are not listed.
+- **R5 — Compact prompt omits `<location>`.** In compact mode each
+  `<skill>` entry carries only `<name>` and `<description>` (plus tools and
+  `always` instructions): `read_skill` takes the name, and `find.sh` prints
+  the path when a file is needed, so the path only cost tokens on every
+  turn. Full mode keeps `<location>`, since its inlined instructions may
+  reference files beside `SKILL.md`.
 
 ## Merge notes
 
 - **Code anchors:** `crates/zeroclaw-runtime/src/tools/read_skill.rs`
   (`find_in_bundle_directories`, `ReadSkillTool::execute`, the tool
-  description).
+  description);
+  `crates/zeroclaw-runtime/src/skills/mod.rs`
+  (`skills_to_prompt_with_mode_and_availability`, R5).
 - **Upstream changes to watch:** `ReadSkillTool`,
   `skills::load_skills_for_agent_audited`,
   `zeroclaw_config::skill_bundles::resolve_directory`.
@@ -50,4 +58,6 @@ the agent's bundles. Step 2 is a wasted tool round.
   `unknown_skill_still_errors_when_absent_from_all_bundles`,
   `assigned_skill_wins_over_unassigned_bundle_copy`,
   `workspace_skill_overrides_bundle_skill`,
-  `unknown_skill_lists_available_names`.
+  `unknown_skill_lists_available_names`,
+  `skills_section_compact_mode_omits_instructions_but_keeps_tools` (R5),
+  `prompt_skills_compact_mode_omits_instructions_but_keeps_tools` (R5).
