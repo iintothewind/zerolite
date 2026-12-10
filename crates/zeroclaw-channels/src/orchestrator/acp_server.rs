@@ -72,6 +72,10 @@ type SeededMessage = (ConversationMessage, usize);
 /// task after it has already persisted the outcome's transcript while holding
 /// the session lock. The outer handler only needs to render the client-facing
 /// response, notifications, and logs from it — persistence is done.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one value per turn, moved once; the fork's ResolvedContextLimits makes Success larger"
+)]
 enum TerminalOutcome {
     Success {
         response: String,

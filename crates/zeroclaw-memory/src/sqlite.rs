@@ -1456,7 +1456,6 @@ impl SqliteMemory {
                         .collect();
                     if let Some(&best) = matched.iter().max() {
                         for (entry, hits) in results.iter_mut().zip(matched) {
-                            #[allow(clippy::cast_precision_loss)]
                             let score = hits as f64 / best as f64;
                             entry.score = Some(score);
                         }

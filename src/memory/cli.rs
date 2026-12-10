@@ -489,19 +489,8 @@ pub fn sanitize_terminal_text(s: &str, allow_newlines: bool) -> String {
                         }
                     }
                 }
-                Some(&']') => {
-                    chars.next();
-                    while let Some(nc) = chars.next() {
-                        if nc == '\x07' {
-                            break;
-                        }
-                        if nc == '\u{001b}' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(&'P') | Some(&'_') | Some(&'^') | Some(&'X') => {
+                // OSC, DCS, APC, PM and SOS strings end at BEL or ST.
+                Some(&(']' | 'P' | '_' | '^' | 'X')) => {
                     chars.next();
                     while let Some(nc) = chars.next() {
                         if nc == '\x07' {
@@ -528,7 +517,7 @@ pub fn sanitize_terminal_text(s: &str, allow_newlines: bool) -> String {
         if allow_newlines && (c == '\n' || c == '\t') {
             out.push(c);
         } else if c == '\r' {
-            continue;
+            // Dropped: a bare carriage return can overwrite the line on screen.
         } else if c.is_control() {
             out.push(' ');
         } else {
