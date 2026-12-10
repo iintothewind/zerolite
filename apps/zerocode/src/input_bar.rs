@@ -5096,6 +5096,7 @@ mod tests {
             "/model-provider",
             "/new",
             "/new-session",
+            "/reload-context",
             "/restart-session",
             "/toggle-thinking",
         ];

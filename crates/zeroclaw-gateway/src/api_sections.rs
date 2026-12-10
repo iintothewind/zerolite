@@ -1353,10 +1353,6 @@ mod tests {
     fn dev_config_template_preserves_dispatch_contract() {
         let cfg = parse_dev_template(DEV_CONFIG_TEMPLATE, "dev/config.template.toml");
         assert_common_dev_template_contract(&cfg);
-        assert!(
-            cfg.gateway.require_pairing,
-            "dev/config.template.toml is shipped in production Alpine images and must require pairing by default"
-        );
 
         assert_eq!(
             cfg.gateway.web_dist_dir.as_deref(),

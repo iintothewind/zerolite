@@ -13682,8 +13682,8 @@ target = "memory_recall"
             "delegate prompt must include TOOLS.md from PERSONALITY_FILES; got: {prompt}"
         );
         assert!(
-            prompt.contains("heartbeat-marker"),
-            "delegate prompt must include HEARTBEAT.md; got: {prompt}"
+            !prompt.contains("heartbeat-marker"),
+            "HEARTBEAT.md is load-on-use and stays out of the delegate prompt; got: {prompt}"
         );
         assert!(
             prompt.contains("memory-marker"),
