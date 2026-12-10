@@ -255,6 +255,7 @@ impl Tool for SkillShellTool {
             cmd,
             self.timeout_secs,
             self.security.shell_max_memory_mb,
+            None,
         )
         .await)
     }
