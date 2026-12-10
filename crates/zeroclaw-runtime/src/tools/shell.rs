@@ -145,15 +145,18 @@ fn signal_process_group(pgid: i32, signal: i32) {
     }
 }
 
-/// The process-group id a `/proc/<pid>/stat` line reports.
+/// The process-group id a `/proc/<pid>/stat` line reports, and whether the
+/// task has exited (zombie `Z` or dead `X`, awaiting its parent's reap).
 ///
 /// The `comm` field is parenthesised and may itself contain spaces and `)`,
 /// so the numeric fields after it are read from the *last* `)`: what follows
 /// is `state`, `ppid`, then `pgrp`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn proc_stat_process_group(stat: &str) -> Option<i32> {
-    let after_comm = &stat[stat.rfind(')')? + 1..];
-    after_comm.split_whitespace().nth(2)?.parse().ok()
+fn proc_stat_process_group(stat: &str) -> Option<(i32, bool)> {
+    let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
+    let exited = matches!(fields.next()?, "Z" | "X");
+    let pgrp = fields.nth(1)?.parse().ok()?;
+    Some((pgrp, exited))
 }
 
 /// How many processes are in `pgid` right now, when the platform can say.
@@ -162,7 +165,7 @@ fn proc_stat_process_group(stat: &str) -> Option<i32> {
 /// is exact. Other Unixes have no equivalent interface that does not shell
 /// out, and report `None` rather than a fabricated number.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn count_process_group_members(pgid: i32) -> Option<usize> {
+fn count_process_group_members(pgid: i32, running_only: bool) -> Option<usize> {
     let entries = std::fs::read_dir("/proc").ok()?;
     let mut count = 0usize;
     for entry in entries.flatten() {
@@ -178,7 +181,10 @@ fn count_process_group_members(pgid: i32) -> Option<usize> {
         let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
             continue;
         };
-        if proc_stat_process_group(&stat) == Some(pgid) {
+        if let Some((pgrp, exited)) = proc_stat_process_group(&stat)
+            && pgrp == pgid
+            && !(running_only && exited)
+        {
             count += 1;
         }
     }
@@ -186,17 +192,20 @@ fn count_process_group_members(pgid: i32) -> Option<usize> {
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-fn count_process_group_members(_pgid: i32) -> Option<usize> {
+fn count_process_group_members(_pgid: i32, _running_only: bool) -> Option<usize> {
     None
 }
 
 /// Wait for the signalled group to drain, polling until `grace` expires.
-/// Returns true when the group emptied before the deadline.
+/// Returns true when the group emptied before the deadline. Members that have
+/// exited but wait on a parent that never reaps them (an orphan under a
+/// container's PID 1) keep `kill(-pgid, 0)` succeeding, so on Linux a group
+/// holding only zombies counts as drained.
 #[cfg(unix)]
 async fn wait_for_process_group_exit(pgid: i32, grace: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + grace;
     loop {
-        if !process_group_alive(pgid) {
+        if !process_group_alive(pgid) || count_process_group_members(pgid, true) == Some(0) {
             return true;
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -231,7 +240,7 @@ async fn reap_background_process_group(pgid: i32, grace: Duration) {
         return;
     }
 
-    let signalled = count_process_group_members(pgid);
+    let signalled = count_process_group_members(pgid, false);
     signal_process_group(pgid, libc::SIGTERM);
     let escalated = !wait_for_process_group_exit(pgid, grace).await;
     if escalated {
