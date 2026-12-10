@@ -4129,6 +4129,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hybrid_recall_keeps_cjk_keyword_hits_when_embedding_fails() {
+        let tmp = TempDir::new().unwrap();
+        let mem = SqliteMemory::with_embedder(
+            "test",
+            tmp.path(),
+            Arc::new(FailingEmbedding),
+            0.7,
+            0.3,
+            1000,
+            None,
+            SearchMode::Hybrid,
+        )
+        .unwrap();
+        store_zh(&mem, &["zh_plan", "zh_weather"]).await;
+        // A durable global row from another session stays admitted under a
+        // session scope (R7), and the trigram index still finds the CJK term.
+        mem.store(
+            "zh_scoped",
+            "召回层的单测还没写",
+            MemoryCategory::Core,
+            Some("other"),
+        )
+        .await
+        .unwrap();
+
+        let hits = mem
+            .recall("召回", 5, Some("current"), None, None)
+            .await
+            .expect("recall must not fail when only the embedder does");
+        let keys: Vec<&str> = hits.iter().map(|entry| entry.key.as_str()).collect();
+        assert_eq!(keys, ["zh_plan"], "CJK keyword hit must survive: {hits:?}");
+
+        // A query with no term of two or more characters still answers nothing.
+        let hits = mem.recall("我", 5, None, None, None).await.unwrap();
+        assert!(hits.is_empty(), "{hits:?}");
+    }
+
+    #[tokio::test]
     async fn embedding_only_recall_still_reports_an_embedder_failure() {
         let tmp = TempDir::new().unwrap();
         let mem = SqliteMemory::with_embedder(
