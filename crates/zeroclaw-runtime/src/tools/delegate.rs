@@ -22406,6 +22406,80 @@ command = "rm independent-delegate-marker"
         (Arc::new(config), temp_dir)
     }
 
+    #[tokio::test]
+    async fn delegated_task_reaches_the_model_without_a_timestamp() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let with_context = (
+            json!({
+                "agent": "target",
+                "prompt": "What time is it?",
+                "context": "The caller is in a meeting."
+            }),
+            "[Context]\nThe caller is in a meeting.\n\n[Task]\nWhat time is it?",
+        );
+        let cases = [
+            (
+                false,
+                json!({"agent": "target", "prompt": "What time is it?"}),
+                "What time is it?",
+            ),
+            (
+                true,
+                json!({"agent": "target", "prompt": "What time is it?"}),
+                "What time is it?",
+            ),
+            (true, with_context.0, with_context.1),
+            (
+                true,
+                json!({"parallel": ["target"], "prompt": "What time is it?"}),
+                "What time is it?",
+            ),
+        ];
+        for (agentic, args, expected_task) in cases {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{"message": {"content": "done"}}]
+                })))
+                .mount(&server)
+                .await;
+            let (config, _fixture_dir) =
+                fallback_delegate_config(server.uri(), server.uri(), agentic);
+            let tool = fallback_delegate_tool(config, None);
+
+            let result = tool.execute(args).await.expect("delegate call completes");
+            assert!(result.success, "agentic={agentic}: {result:?}");
+
+            let requests = server.received_requests().await.unwrap();
+            assert!(!requests.is_empty(), "agentic={agentic}: the model was called");
+            for request in &requests {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let user_messages: Vec<&str> = body["messages"]
+                    .as_array()
+                    .expect("chat request carries messages")
+                    .iter()
+                    .filter(|message| message["role"] == "user")
+                    .filter_map(|message| message["content"].as_str())
+                    .collect();
+                // No runtime wall-clock line: the sub-agent receives exactly
+                // the task text (context-management locked decision #1).
+                assert_eq!(
+                    user_messages.first().copied(),
+                    Some(expected_task),
+                    "agentic={agentic}: {body}"
+                );
+                assert!(
+                    user_messages
+                        .iter()
+                        .all(|text| !text.contains("CURRENT DATE & TIME")),
+                    "agentic={agentic}: {body}"
+                );
+            }
+        }
+    }
+
     fn fallback_delegate_tool(config: Arc<Config>, workspace_dir: Option<PathBuf>) -> DelegateTool {
         let caller_policy =
             Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
