@@ -26148,7 +26148,9 @@ mod capability_entry_point_tests {
 
         let reply = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            super::run_with_capabilities(
+            // Boxed: the turn future outgrows a 2 MiB test thread's stack in
+            // debug builds (same as `turn_characterization`).
+            Box::pin(super::run_with_capabilities(
                 config.clone(),
                 capabilities,
                 None,
@@ -26163,7 +26165,7 @@ mod capability_entry_point_tests {
                 None,
                 TurnOrigin::Interactive,
                 super::AgentRunOverrides::default(),
-            ),
+            )),
         )
         .await
         .expect("bounded skill hook turn")

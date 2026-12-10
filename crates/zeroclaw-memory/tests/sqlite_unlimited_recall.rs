@@ -1,4 +1,5 @@
 use rusqlite::Connection;
+use rusqlite::functions::FunctionFlags;
 use zeroclaw_config::providers::RuntimeProfileRef;
 use zeroclaw_config::schema::{AliasedAgentConfig, Config, RuntimeProfileConfig};
 use zeroclaw_memory::{Memory, MemoryCategory, SqliteMemory};
@@ -59,8 +60,16 @@ async fn keyword_recall_can_return_more_rows_than_sqlite_can_bind() {
     const MATCHES: usize = 33_000;
     let workspace = tempfile::tempdir().unwrap();
     let memory = SqliteMemory::new("default", workspace.path()).unwrap();
-    // Bulk load valid rows into the real schema. The existing triggers index them.
+    // Bulk load valid rows into the real schema. The existing triggers index them
+    // through `zerolite_fts_text`, which every writing connection must register.
     let conn = Connection::open(workspace.path().join("memory/brain.db")).unwrap();
+    conn.create_scalar_function(
+        "zerolite_fts_text",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| Ok(index_text(&ctx.get::<String>(0)?)),
+    )
+    .unwrap();
     conn.execute(
         "WITH RECURSIVE numbers(n) AS (
              VALUES (1) UNION ALL SELECT n + 1 FROM numbers WHERE n < ?1
