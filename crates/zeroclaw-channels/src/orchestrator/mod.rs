@@ -34547,10 +34547,27 @@ BTC is currently around $65,000 based on latest tool output."#
 
     impl RouteCredentialFixture {
         async fn new(model_routes: Vec<zeroclaw_config::schema::ModelRouteConfig>) -> Self {
-            use wiremock::matchers::{method, path_regex};
+            use wiremock::matchers::{body_partial_json, method, path_regex};
             use wiremock::{Mock, MockServer, ResponseTemplate};
 
             let server = MockServer::start().await;
+            // Sink-less turns stream (delegation-turn R7): a streamed request
+            // gets SSE, so it is answered once instead of falling back.
+            Mock::given(method("POST"))
+                .and(path_regex(r"/v1/chat/completions$"))
+                .and(body_partial_json(serde_json::json!({"stream": true})))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(
+                            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}\n\n\
+                             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                             data: [DONE]\n\n",
+                        ),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
             Mock::given(method("POST"))
                 .and(path_regex(r"/v1/chat/completions$"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -60900,7 +60917,16 @@ Done."#;
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let provider_impl = Arc::new(HistoryCaptureModelProvider::default());
-        let mut prompt_config = zeroclaw_config::schema::Config::default();
+        let install = tempfile::TempDir::new().expect("isolated peer-tool install");
+        let mut prompt_config = zeroclaw_config::schema::Config {
+            data_dir: install.path().join("data"),
+            config_path: install.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        prompt_config.risk_profiles.insert(
+            "default".into(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
         prompt_config.agents.insert(
             "test-agent".to_string(),
             zeroclaw_config::schema::AliasedAgentConfig {
@@ -60908,6 +60934,7 @@ Done."#;
                     "test-channel.default".into(),
                     "other-channel.default".into(),
                 ],
+                risk_profile: "default".into(),
                 ..zeroclaw_config::schema::AliasedAgentConfig::default()
             },
         );

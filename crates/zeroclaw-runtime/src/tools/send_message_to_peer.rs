@@ -2372,9 +2372,26 @@ mod tests {
             ModelProviderConfig, OllamaModelProviderConfig, RuntimeProfileConfig,
         };
 
-        async fn respond(State(requests): State<Arc<AtomicUsize>>) -> Json<serde_json::Value> {
+        // The sink-less recipient turn streams (delegation-turn R7); answering
+        // a streamed request with SSE keeps it to one request per turn.
+        async fn respond(
+            State(requests): State<Arc<AtomicUsize>>,
+            Json(body): Json<serde_json::Value>,
+        ) -> axum::response::Response {
+            use axum::response::IntoResponse;
             requests.fetch_add(1, Ordering::SeqCst);
-            Json(json!({"choices": [{"message": {"content": "peer received"}}]}))
+            if body["stream"] == json!(true) {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"peer received\"}}]}\n\n\
+                     data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                     data: [DONE]\n\n",
+                )
+                    .into_response()
+            } else {
+                Json(json!({"choices": [{"message": {"content": "peer received"}}]}))
+                    .into_response()
+            }
         }
         let requests = Arc::new(AtomicUsize::new(0));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
