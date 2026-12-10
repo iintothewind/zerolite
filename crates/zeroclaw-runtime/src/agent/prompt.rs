@@ -1219,7 +1219,6 @@ mod tests {
         assert!(prompt.contains("## Runtime"));
     }
 
-
     #[test]
     fn skills_section_includes_instructions_and_tools_in_full_mode() {
         let tools: Vec<Box<dyn Tool>> =

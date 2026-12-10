@@ -2,6 +2,7 @@ use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
 use zeroclaw_config::providers::RuntimeProfileRef;
 use zeroclaw_config::schema::{AliasedAgentConfig, Config, RuntimeProfileConfig};
+use zeroclaw_infra::session_fts::index_text;
 use zeroclaw_memory::{Memory, MemoryCategory, SqliteMemory};
 
 #[tokio::test]

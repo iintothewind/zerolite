@@ -7539,6 +7539,37 @@ mod sop_step_reassembly_tests {
                         }).to_string()}
                     }]})
                 };
+                // Sink-less turns stream (delegation-turn R7): a streamed
+                // request gets the same message as SSE, so it is not retried.
+                if body["stream"] == serde_json::json!(true) {
+                    let mut delta = message.clone();
+                    if let Some(calls) = delta["tool_calls"].as_array_mut() {
+                        for (index, call) in calls.iter_mut().enumerate() {
+                            call["index"] = index.into();
+                        }
+                    }
+                    let finish = if delta["tool_calls"].is_array() {
+                        "tool_calls"
+                    } else {
+                        "stop"
+                    };
+                    let chunk = |choice: serde_json::Value| {
+                        format!(
+                            "data: {}\n\n",
+                            serde_json::json!({
+                                "id":"fixture-response", "model":"fixture", "choices":[choice]
+                            })
+                        )
+                    };
+                    let sse = chunk(serde_json::json!({"index":0, "delta":delta}))
+                        + &chunk(
+                            serde_json::json!({"index":0, "delta":{}, "finish_reason":finish}),
+                        )
+                        + "data: [DONE]\n\n";
+                    return ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(sse);
+                }
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "id":"fixture-response", "model":"fixture",
                     "choices":[{"index":0, "message":message, "finish_reason":"stop"}]
