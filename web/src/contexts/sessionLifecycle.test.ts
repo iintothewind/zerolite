@@ -516,7 +516,7 @@ async function mountChat(
       return currentContext;
     },
     drafts,
-    hostProbe: () => hostNodeMock('div'),
+    hostProbe: () => ({ ...hostNodeMock('div'), ...hostNodeMock('textarea') }),
   };
 }
 
