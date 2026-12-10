@@ -530,6 +530,14 @@ pub(crate) fn default_forbidden_paths() -> Vec<String> {
         "~/.azure".into(),
         "~/.zsh_history".into(),
         "~/.bash_history".into(),
+        "~/.zshenv".into(),
+        "~/.zprofile".into(),
+        "~/.zshrc".into(),
+        "~/.zlogin".into(),
+        "~/.bash_profile".into(),
+        "~/.bashrc".into(),
+        "~/.bash_login".into(),
+        "~/.profile".into(),
     ]
 }
 
@@ -546,6 +554,14 @@ pub(crate) fn default_forbidden_paths() -> Vec<String> {
         "~/.gnupg".into(),
         "~/.aws".into(),
         "~/.config".into(),
+        "~/.zshenv".into(),
+        "~/.zprofile".into(),
+        "~/.zshrc".into(),
+        "~/.zlogin".into(),
+        "~/.bash_profile".into(),
+        "~/.bashrc".into(),
+        "~/.bash_login".into(),
+        "~/.profile".into(),
     ]
 }
 
@@ -12980,6 +12996,62 @@ mod tests {
             assert!(
                 p.forbidden_paths.iter().any(|f| f == dot),
                 "Default forbidden_paths must include {dot}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_forbidden_paths_include_shell_startup_files() {
+        let paths = default_forbidden_paths();
+        for startup_file in [
+            "~/.zshenv",
+            "~/.zprofile",
+            "~/.zshrc",
+            "~/.zlogin",
+            "~/.bash_profile",
+            "~/.bashrc",
+            "~/.bash_login",
+            "~/.profile",
+        ] {
+            assert!(
+                paths.iter().any(|path| path == startup_file),
+                "default forbidden_paths must include {startup_file}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_startup_files_stay_forbidden_when_home_is_allowed() {
+        let Some(home) = home_dir() else {
+            eprintln!("skipped: no home directory in the test environment");
+            return;
+        };
+        let mut policy = SecurityPolicy {
+            workspace_only: false,
+            workspace_dir: home.clone(),
+            ..SecurityPolicy::default()
+        };
+        // A root-run test's home (`/root`) is itself a default forbidden system
+        // path; drop the entries covering the home so only the startup-file
+        // rule is under test.
+        policy
+            .forbidden_paths
+            .retain(|path| !home.starts_with(path));
+
+        assert!(policy.is_path_allowed("~/ordinary-file"));
+        for startup_file in [
+            "~/.zshenv",
+            "~/.zprofile",
+            "~/.zshrc",
+            "~/.zlogin",
+            "~/.bash_profile",
+            "~/.bashrc",
+            "~/.bash_login",
+            "~/.profile",
+        ] {
+            assert!(
+                !policy.is_path_allowed(startup_file),
+                "{startup_file} must remain forbidden inside an allowed home workspace"
             );
         }
     }
