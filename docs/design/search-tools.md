@@ -83,6 +83,14 @@
   `glob_search_fd_backend_stops_at_max_results`,
   `glob_search_internal_backend_reports_expired_deadline`,
   `fd_plan_splits_literal_root_and_depth`.
+- **Merge 2026-12 (upstream `8a44ee787`):** #12226 ported into
+  `accept_entry`: a match under the workspace is reported workspace-relative,
+  a match under another readable root (read-only roots, an absolute pattern the
+  policy accepts) is reported as its absolute canonical path instead of being
+  dropped — identically on both backends
+  (`glob_search_reports_read_only_root_files_absolute_on_both_backends`).
+  Ported #13120: `~/` and drive-letter patterns are resolved before the
+  allowed-root gate, and the resolved pattern feeds both backends.
 
 ## Sources
 

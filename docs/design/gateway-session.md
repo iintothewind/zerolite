@@ -69,6 +69,18 @@
   keeps going unattended and persists its rows, consistent with R1. The fork
   transcript reads (row 10) are operator routes: a non-admin session gets 403
   `operator_required` (`fork_session_routes_refuse_a_non_admin_dashboard_session`).
+- **Merge 2026-12 (upstream `8a44ee787`):** #11718 (a streamed webhook turn
+  keeps running when its SSE client disconnects) taken, consistent with row 1.
+  #12376's detached-turn read (`GET /api/sessions/{id}/state`) is used by the
+  fork hydration path (`webui.md`). `ws.rs` is the fork file with upstream
+  #12344, #12680, #12828, #12883 (`approval_request_frame` with redacted
+  arguments), #12940 replayed; WS memory consolidation uses upstream's shared
+  `build_consolidation_model` on the live provider/model pair (row 6). The
+  pairing guard is built once through `resolve_pairing_guard` (row 7).
+  Ported #12979: Stop on a `gw_` session whose `running` row no registered
+  turn owns settles the row to `idle`, conditional on the observed turn id
+  (`settle_stale_session_state` in the fork `session_sqlite.rs`); terminal
+  state writes retry once (`record_session_state`).
 - **Code anchors:** `crates/zeroclaw-gateway/src/`,
   `crates/zeroclaw-runtime/src/daemon/mod.rs`.
 

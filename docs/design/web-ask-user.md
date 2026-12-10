@@ -90,6 +90,9 @@ Tests that must survive: `ask_user::tests::{free_form_question_uses_the_native_t
   `WsApprovalChannel` / `RpcApprovalChannel`.
 - **Upstream free-form elicitation ("Phase 2")** would let the scoped chat
   carry free text; adopting it changes R3 and the scoped `free_text: false`.
+- **Merge 2026-12 (upstream `8a44ee787`):** `ws_approval.rs` stays the
+  fork's (R1/R3). #11815 taken: a dismissed structured `ask_user` choice is a
+  successful "no answer" result, not an error — consistent with R2.
 - **Verify post-merge by behavior:** on a web chat, `ask_user` with choices
   shows the card and the tool result carries the click; `poll` does not
   return `did not complete the single-select poll`; `reaction` fails with the

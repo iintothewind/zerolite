@@ -37,17 +37,17 @@ Command not allowed by security policy: `python3` is allowed, but inline code (`
   reports its own reason).
 - **R5 — Bool wrappers kept.** `is_command_allowed` and
   `is_command_allowed_for_shell` keep their signatures and return
-  `check_command_allowed_for_shell(..).is_ok()`, so their callers are
+  `check_command_allowed_for_grammar(..).is_ok()`, so their callers are
   untouched. `is_command_explicitly_allowed_for_shell` is unrelated.
 
 ## Where upstream conflicts
 
 | # | Upstream | ZeroLite (this page) | Grounded in |
 |---|---|---|---|
-| 1 | `validate_command_execution_for_shell` returns `Command not allowed by security policy: {command}` | Reason-first message from `check_command_allowed_for_shell` | R1–R2 |
+| 1 | `validate_command_execution_for_shell` returns `Command not allowed by security policy: {command}` | Reason-first message from `check_command_allowed_for_grammar` | R1–R2 |
 | 2 | `is_args_safe(..) -> bool` | `args_denial(..) -> Option<CommandDenial>`, same predicates | R3–R4 |
 | 3 | `is_posix_like_command_allowed` / `is_simple_powershell_command_allowed` return `bool` | `check_posix_like_command` / `check_powershell_command` return `Result<(), CommandDenial>` | R4 |
-| 4 | `is_command_allowed_for_shell` holds the dialect `match` | The match lives in `check_command_allowed_for_shell`; the bool fn wraps it | R5 |
+| 4 | `is_command_allowed_for_shell` holds the dialect `match` | The match lives in `check_command_allowed_for_grammar`; the bool fn wraps it | R5 |
 
 ## Merge notes
 
@@ -55,13 +55,21 @@ Command not allowed by security policy: `python3` is allowed, but inline code (`
   grammar rule): carry the predicate into the matching `check_*` /
   `args_denial` arm and give it a `CommandDenial` reason; a new
   `args_denial` command needs a `rule` and a `hint`.
+- **Merge 2026-12 (upstream `8a44ee787`):** #11994 replaced the shell
+  dialect with `ShellGrammar`. The fork entry point is now
+  `check_command_allowed_for_grammar(command, shell: ShellGrammar) ->
+  Result<(), CommandDenial>` and `check_posix_like_command(command, shell)`;
+  the bool wrappers and the reason-first message are unchanged. #12778
+  (`allowed_commands` parsed once) is carried into the `check_*` path. Ported
+  #12822 changed the approval refusal to `Command requires explicit approval
+  from an operator (<risk> operation)`; it is not a `CommandDenial`.
 - **Verify post-merge by behavior:** with `allowed_commands = ["python3",
   "git", "ls"]`, `python3 -c 'print(1)'` reports the script-file hint,
   `curl x` reports `` `curl` is not in allowed_commands ``, and
   `python3 script.py` is allowed.
 - **Code anchors:** `crates/zeroclaw-config/src/policy.rs` (`CommandDenial`,
   `SecurityPolicy::validate_command_execution_for_shell`,
-  `check_command_allowed_for_shell`, `check_posix_like_command`,
+  `check_command_allowed_for_grammar`, `check_posix_like_command`,
   `check_powershell_command`, `args_denial`).
 - **Tests that must survive:**
   `command_denial_reasons_distinguish_allowlist_from_argument_form`

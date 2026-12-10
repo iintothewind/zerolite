@@ -68,6 +68,16 @@
   file whose content equals the full output, and `file_read` at the marker's
   offset returns the first omitted line
   (`an_over_budget_result_is_readable_through_file_read`).
+- **Merge 2026-12 (upstream `8a44ee787`):** #13017 moved tool-result
+  truncation into a new `zeroclaw_infra::truncate`; the fork keeps R1/R2 in
+  `agent/history.rs` (`truncate_tool_result_with_metadata(output, max_chars,
+  spill)`) and the upstream module is removed (its only consumer was the
+  re-export). The shell and skill tools share upstream's
+  `run_shell_command`, whose body is the fork capture with `tool_cap_note`
+  totals (`run_shell_command_reports_exit_status_and_keeps_exact_cap_totals`);
+  its timeout/memory-kill path returns the capped partial output. `gemini_cli`
+  was deleted upstream (#12678) and leaves the R7 list. Ported #13135 keeps
+  `cap_tool_text` / `identity_content_length` in `web_fetch`.
 
 ## Sources
 

@@ -157,6 +157,17 @@
   post-filters (hybrid and LIKE) in `recall_scoped` (R7);
   `MemoryRecallTool::execute` and the head of `render_memory_context` (the
   R6 gates).
+- **Merge 2026-12 (upstream `8a44ee787`):** `recall_scoped` keeps the R6
+  too-short gate first, then takes upstream's query embedding text (#11893
+  `query_embedding_text`), the hybrid fallback to keyword-only recall when the
+  embedder fails (#11897) and `candidate_limit = limit × 2` (#13025). The
+  keyword stage stays `fts5_search_scoped` with durable-global admission
+  (R7); #11897's `vector_live` strict-session FTS branch is not taken
+  (`hybrid_recall_keeps_cjk_keyword_hits_when_embedding_fails`). Ported
+  #12720 changes only the time predicates: `since`/`until` compare
+  `created_at` through `julianday()` in `recall_scoped`, the LIKE fallback,
+  `recall_for_principal` and `export*`; the term logic (R4/R5) is untouched.
+  Ported #12859 compares hygiene retention ages as instants.
 - **Changing `is_cjk` ranges** (private to `session_fts.rs`) changes both
   indexes' tokenization: rebuild the session index and the memory index
   (`reindex`) after such a change.

@@ -67,6 +67,8 @@ Divergences, decision by decision (`#N` is the merge-report citation):
 | 8 | An un-fittable floor is a silent no-op | A floor the **model window** cannot take is a hard failure: an error, and no `HistoryTrimmed` | R4 |
 | 9 | `context_compression.*` rewrites history into a summary | Removed entirely | R6, R7, R1 |
 | 10 | Older turns' tool context is collapsed when a request is built (`keep_tool_context_turns`, #11297), so the sent prefix is rewritten every turn | Not taken as a per-request collapse: tool rounds are removed only when a trim fires and the kept turns still exceed the budget, oldest turn first, never the newest (owner decision 2026-11-30); `keep_tool_context_turns` stays the channel-cache switch | R1, R6, R8 |
+| 11 | Request-time collapse of older turns' tool context plus a ratio-scaled projection of the provider-facing size (#12506) | Not taken: same ground as #10 (the sent prefix stays append-only) and #7 (the calibration anchor, not a ratio, sizes the request); merge 2026-12 | R1, R5, R6 |
+| 12 | The delegated task text is stamped with the current date and time (#12488) | Not taken: the delegate receives the task text only (locked decision "No runtime wall-clock injection"); merge 2026-12 | R1 |
 
 **`[runtime_profiles.<alias>.context]` is the only place context policy is
 configured.** A knob that exists upstream and not here was rejected, not
@@ -317,7 +319,9 @@ Intentional; do not "fix" without an ADR.
   channel history turns, or embedded-agent turns — the prefix stays byte-stable
   (R1). Put calendar/timezone guidance in `AGENTS.md` or load it with a tool.
   Display-only strip helpers may still recognise legacy
-  `[CURRENT DATE & TIME: …]` prefixes.
+  `[CURRENT DATE & TIME: …]` prefixes. This also covers delegated task text
+  (upstream #12488 not taken, merge 2026-12; pinned by
+  `delegated_task_reaches_the_model_without_a_timestamp`).
 - **`HEARTBEAT.md` is load-on-use** — not part of the interactive prompt; the
   heartbeat engine reads it when enabled and skips a missing file. Startup does
   not seed it.

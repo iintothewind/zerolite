@@ -61,6 +61,13 @@
   `file_read_allowed_patterns` check goes after `is_resolved_path_readable`
   and before the `metadata` call in `FileReadTool::read_path`; keep this
   page's read tail (`read_text_window`, `LineWindow`) after it.
+- **Merge 2026-12 (upstream `8a44ee787`):** #12424 taken in part — its
+  directory refusal (`cli-tool-file-read-directory`) and unsupported-encoding
+  refusal run before the read; its whole-file `tokio::fs::read` is not taken
+  (R1). #12949/#12151 taken around R5: `file_edit` refuses a symlink on the
+  bound parent handle and checks allowed/readable access before the edit, then
+  runs the fork `replace_in_file`; upstream's inline read/replace is not
+  taken.
 - **Verify post-merge by behavior:** a windowed read of a file larger than
   10 MiB succeeds; paging along `continue with offset=` yields contiguous
   line numbers; a read under a small `max_tool_result_chars` is not changed

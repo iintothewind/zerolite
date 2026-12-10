@@ -84,5 +84,11 @@ denied_commands = ["docker pull*", "apt*", "pip*"]
   `denied_wildcard_match_semantics`,
   `denied_commands_child_must_keep_parent_entries` (policy.rs);
   `validate_rejects_blank_denied_command` (schema.rs).
+- **Merge 2026-12 (upstream `8a44ee787`):** the denylist splits segments
+  with upstream's `ShellGrammar` (#11994):
+  `denied_command_in(…, shell: impl Into<ShellGrammar>, …)`, the same
+  splitter the allowlist uses. Ported #12937 adds the shell startup files
+  (`~/.bashrc`, `~/.profile`, `~/.zshenv`, …) to the default
+  `forbidden_paths` and runs bash as `--noprofile --norc -c`, zsh as `-f -c`.
 - The system prompt's mention of `forbidden_commands`
   (`agent/system_prompt.rs`) is left as is (prompt-cache prefix).

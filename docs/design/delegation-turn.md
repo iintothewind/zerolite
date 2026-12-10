@@ -117,6 +117,19 @@
   `run_tool_call_loop_consumes_provider_stream_without_sinks`
   (zeroclaw-runtime). Local OpenAI-compatible fixtures answer
   `"stream": true` through `test_support::chat_completion_sse`.
+- **Merge 2026-12 (upstream `8a44ee787`):** #13131's max-iteration summary
+  detection is taken **carrier-aware**: `history_trim::is_max_iteration_summary_prompt`
+  reads the body of a `[Tool results]` carrier
+  (`parse_prompt_tool_carrier`) before upstream's suffix/opening match, and
+  `max_iter.rs` builds the carrier text from upstream's
+  `MAX_ITERATION_SUMMARY_PROMPT_SUFFIX`. Channels therefore drop the R6
+  summary prompt before persisting (tests
+  `max_iteration_summary_carrier_is_recognised`,
+  `orchestrator/tests/max_iteration_history.rs`). Upstream's
+  `graceful_summary_sends_the_collapsed_view_of_older_turns` is dropped with
+  #12506 (`context-management.md` §1 #11). Ported #12231: a tool's own
+  turn loop (delegate, subagent) and a cross-agent SOP step run outside the
+  parent's `TOOL_PROTOCOL_PROMPTS` scope.
 
 ## Sources
 

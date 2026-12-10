@@ -99,6 +99,22 @@ from a single published `LiveStats` snapshot
   is `h-dvh` and carries the `shellRef`, and `SignInScreen` is `min-h-dvh`.
   The scoped-chat composer state (`canSend`, operator-only attach, ready
   status) lives in `InputBar.tsx` (#3).
+- **Merge 2026-12 (upstream `8a44ee787`):** fork components kept; ported
+  into them: #12376 detached turn (the hydration path polls
+  `GET /api/sessions/{id}/state` every 2 s while a reloaded session is still
+  running and loads the answer when it ends), #11661 + #13020 composer
+  refocus after a turn and after a reconnect (`chatInputRefocus.logic.ts`,
+  called from `InputBar`), #12375 Escape closes the model picker, #12374
+  check icon on the pressed keep-thinking button (header icon group and
+  mobile More menu). Skipped: #12074 web/WS meter hunks
+  (`applyHistoryTrimToDisplayedBudget`, `contextLimitsFromDoneFrame`,
+  `context_input_tokens`; the fork meter fold and `note_trim` already carry
+  the post-trim number, R2), #12745 meter cells, #12741 `agentChatScroll.ts`
+  (fork `agentChatScroll.logic.ts` owns scroll/follow), #12898/#12908 `?q=`
+  prompt prefill, #12515 `displayMessageText` (fork `stripServerTimestamp`;
+  the fork row mapping already reads `created_at`), browser voice
+  #12269/#12635 (owner decision O3: composer voice, voice settings, their
+  modules and i18n keys removed; gateway endpoints that merged cleanly stay).
 - **Upstream web refactors that touch the transcript store, the context
   bar, or branding assets are semantic changes here.** The web test
   files (`*.test.ts` beside each logic file) are fork tests; they must

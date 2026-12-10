@@ -26,7 +26,7 @@ new semantics and report it.
 | Tool output spill and honest truncation markers (runtime cut writes the full scrubbed output to a per-agent file readable with file_read; byte/line totals and resume offset in the marker; tool caps state cap + exact or unknown total) | `docs/design/tool-output-spill.md` | `crates/zeroclaw-runtime/src/agent/history.rs` (`truncate_tool_result_with_metadata`); `crates/zeroclaw-runtime/src/agent/tool_output_spill.rs`; `crates/zeroclaw-runtime/src/agent/turn/results_collect.rs` (`collect_tool_results` `spill`) and its call in `turn/mod.rs`; `crates/zeroclaw-config/src/policy.rs` (`tool_output_spill_dir`, `for_agent`); `zeroclaw_api::tool::{tool_cap_note, cap_tool_text}`; `crates/zeroclaw-tools/src/http_decode.rs` (`identity_content_length`) | `truncation_reports_exact_sizes_and_the_resume_line`, `an_over_budget_result_is_readable_through_file_read`, `tool_output_spill::tests::*`, `for_agent_grants_read_on_its_own_tool_output_dir`, `cap_tool_text_cuts_on_a_char_boundary_and_states_the_total`, `identity_content_length_ignores_encoded_bodies`, the shell stdout/stderr cap tests | Upstream changes to tool-result truncation, `collect_tool_results`, `SecurityPolicy::for_agent` roots, or any tool's output-cap marker |
 | Shell command denylist (`risk_profiles.<alias>.denied_commands`) | `docs/design/denied-commands.md` | `RiskProfileConfig::denied_commands`, `SecurityPolicy::check_denied_commands`, `denied_command_in` (`crates/zeroclaw-config/src/policy.rs`), `EscalationViolation::DeniedCommandDroppedByChild` | `denied_commands_*` and `denied_wildcard_match_semantics` (policy.rs), `validate_rejects_blank_denied_command` (schema.rs) | Upstream changes to `validate_command_execution_for_shell`, the segment splitter, or the risk-profile schema |
 | Search tool subprocess bounds (line-streamed `rg`/`grep` with kill at the result limit, fd backend for `glob_search` with `glob`-parity flags, blocking-pool fallback walk, 30 s deadline on every backend) | `docs/design/search-tools.md` | `crates/zeroclaw-tools/src/search_process.rs` (`run_line_process`); `crates/zeroclaw-tools/src/content_search.rs` (`LineCollector`, `execute_external_search`); `crates/zeroclaw-tools/src/glob_search.rs` (`GlobBackend`, `fd_plan`, `run_fd_glob`, `run_internal_glob`, `accept_entry`) | `run_line_process_*` tests, `line_collector_content_counts_match_lines_only`, `content_search_external_backend_stops_at_max_results`, `glob_search_fd_backend_matches_internal_backend`, `glob_search_fd_backend_stops_at_max_results`, `glob_search_internal_backend_reports_expired_deadline`, `fd_plan_splits_literal_root_and_depth` | Upstream changes to `content_search`/`glob_search` execution paths: keep output streamed and children killed; a reintroduced `Command::output()` or async-worker glob walk is a regression |
-| Command-denial reasons (allowlist refusals name the rule that fired and, when one exists, the allowed alternative) | `docs/design/command-denial-reasons.md` | `CommandDenial`, `SecurityPolicy::check_command_allowed_for_shell`, `check_posix_like_command`, `check_powershell_command`, `args_denial` (`crates/zeroclaw-config/src/policy.rs`) | `command_denial_reasons_distinguish_allowlist_from_argument_form` (policy.rs); every `contains("Command not allowed by security policy")` assertion | Upstream changes to `validate_command_execution_for_shell`, `is_args_safe`, or the POSIX/PowerShell grammar checkers |
+| Command-denial reasons (allowlist refusals name the rule that fired and, when one exists, the allowed alternative) | `docs/design/command-denial-reasons.md` | `CommandDenial`, `SecurityPolicy::check_command_allowed_for_grammar`, `check_posix_like_command`, `check_powershell_command`, `args_denial` (`crates/zeroclaw-config/src/policy.rs`) | `command_denial_reasons_distinguish_allowlist_from_argument_form` (policy.rs); every `contains("Command not allowed by security policy")` assertion | Upstream changes to `validate_command_execution_for_shell`, `is_args_safe`, or the POSIX/PowerShell grammar checkers |
 | `read_skill` bundle-directory fallback (unbound skills readable by name) | `docs/design/read-skill-bundle-fallback.md` | `crates/zeroclaw-runtime/src/tools/read_skill.rs` (`find_in_bundle_directories`, `ReadSkillTool::execute`) | `reads_skill_from_unassigned_bundle`, `unknown_skill_still_errors_when_absent_from_all_bundles`, `assigned_skill_wins_over_unassigned_bundle_copy`, `workspace_skill_overrides_bundle_skill`, `unknown_skill_lists_available_names` | Upstream changes to `ReadSkillTool`, `load_skills_for_agent_audited`, or `skill_bundles::resolve_directory` |
 
 ## Explicitly undecided — not precedent
@@ -68,6 +68,18 @@ decided feature.
   (#11692).
 - `relocate` as the default tool-result image policy on OpenAI-compatible
   endpoints (#10502).
+- ACP WebChat parity: WebChat policy, accounting and steering over ACP
+  (#12651).
+- ACP durable session management with its repeatable legacy `gw_*` import
+  (#12652); the import is unused by the fork gateway.
+- Pre-turn tool-elicitation hints behind a default-off flag (#10325).
+- OIDC refresh grants: enrollment refresh/revocation requests, sealed grants in
+  the certificate ledger, the redeem state machine and the gateway hand-off
+  groundwork (#12707 slices 1–3 and 2b, #12986).
+- Plugin host-mediated agent wake (`dispatch.wake`, #12440) and the
+  observe-only turn-completion WIT world (#12823).
+- Personality files snapshotted per session (#11698). Taken because it is
+  consistent with `prompt-cache-prefix.md` R1, but not fork-designed.
 
 ## Standing merge decisions
 
@@ -140,3 +152,43 @@ pick is taken, dropped or left out; a row is precedent for the next merge.
 | v0.9.0 | #11174 test `skill_review_routes_vision_through_the_turns_binding` | adapted | Collides with fork `dadf41301` (carried-over images keep the selected model); owner ruling 2026-11-12: fork behavior kept, test pins it (`provider-compat.md` #10) |
 | v0.9.0 | Upstream checks meeting fork behavior: `builtin_selection_boundary` fixture, `direct_cli_terminal_completion` semantic-empty request count, `runtime-composition-consumer` retained edges, the master-recovery banner line | adapted | Fork `session_search` in the built-in set; one R5 nudge before the semantic-empty failure (`delegation-turn.md` R5); `zeroclaw-context` recorded as a retained runtime edge; banner line `i18n-exempt` |
 | 2026-11-18 | Upstream distribution and community assets (containers, package-manager manifests, installers, desktop app, `.github` community config, CI/release/triage scripts, Pi deploy kit) | stripped | Owner decision 2026-11-18, `fork-identity.md` R4; `firmware/` kept as a compile-time input of `zeroclaw-hardware` |
+| 2026-12 | `681e181dc..8a44ee787` (477 commits, upstream master 2026-12-10) | merged in full except the rows below | Full merge (owner decision O1, 2026-12-10); new upstream semantics with no fork precedent enter as undecided (see above). Skip log in the merge commit `fd2f41f6b` |
+| 2026-12 | #12506 (request-time tool-context collapse, ratio projection) | left out | `context-management.md` §1 #10/#11 |
+| 2026-12 | #12488 (delegated task stamped with the current time) | left out | Locked decision "No runtime wall-clock injection", `context-management.md` §1 #12 |
+| 2026-12 | #12056 (identity sections first in direct-path prompts) | not taken | Owner decision O2; `prompt-cache-prefix.md` |
+| 2026-12 | #12074 (web/WS meter hunks), #12745 (meter cells), #12741 (`agentChatScroll.ts`), #12898/#12908 (`?q=` prefill), #12515 (`displayMessageText`) | left out | `webui.md` merge notes; `context-meter.md` |
+| 2026-12 | #12269, #12635 (browser voice in chat) | web side not taken | Owner decision O3: composer voice, voice settings and their web modules removed; gateway endpoints that merged cleanly stay |
+| 2026-12 | #12812, #12841 (legacy trim-breadcrumb inference) | left out | Provenance is a canonical column, never inferred from text (removed-test decision 2026-11-09) |
+| 2026-12 | #11897 `vector_live` strict-session branch | left out | `memory-cjk-recall.md` R7; its embedding fallback is taken |
+| 2026-12 | #12591 Codex default instructions in the shared Responses builder | left out | `provider-compat.md` row 23 |
+| 2026-12 | #12471, #12726 (`zeroclaw-buildinfo`) | dropped with the crate | Owner decision O4, `fork-identity.md` R4 |
+| 2026-12 | #13131 (max-iteration summary detection) | adapted | Carrier-aware detection, `delegation-turn.md` R6 |
+| 2026-12 | #12379 (configured Anthropic `output_config`) | adapted | Per-turn effort wins, `provider-compat.md` row 24 |
+| 2026-12 | #13137 (`WebSearchProvider` in `zeroclaw-config`) | adapted | DeepSeek added, `provider-compat.md` row 25 |
+| 2026-12 | #11994 (`ShellGrammar`) | adapted | Fork `CommandDenial` API on the grammar, `command-denial-reasons.md`, `denied-commands.md` |
+| 2026-12 | #12424, #12949/#12151 | adapted | Directory/encoding refusals and symlink/access checks taken around R1/R5, `bounded-file-io.md` |
+| 2026-12 | #12226 (glob_search reports other roots) | adapted | Absolute paths on both backends, `search-tools.md` |
+| 2026-12 | #11456, #12398 (`run_shell_command`, memory watchdog, exit label) | adapted | Fork capture body, `tool-output-spill.md` |
+| 2026-12 | #13017 (`zeroclaw_infra::truncate`) | adapted | Truncation stays in `agent/history.rs`; the redact move is taken, `tool-output-spill.md` |
+| 2026-12 | #12650 (shared `UsageFold`) | adapted | Extended with `last_effective_context_window` for RPC; the gateway keeps its fold (`note_trim`), `context-meter.md` |
+| 2026-12 | #12707 slices, #12986, #12440, #12823, #12652, #12651, #10325, #12697 (crate extractions `zeroclaw-i18n`, `-observability`, `-security`, `-service`) | taken as undecided | Entered with the full merge; see "Explicitly undecided" (the crate extractions are structure only) |
+| 2026-12 | Open PR #12553 (credential scrub patterns) | ported | Owner decision O5 |
+| 2026-12 | Open PR #12387 (firejail `--` before the command) | ported | O5; now in `crates/zeroclaw-security` |
+| 2026-12 | Open PR #12937 (no shell startup files; startup files forbidden) | ported | O5; `denied-commands.md` |
+| 2026-12 | Open PR #12878 (MCP stdio env cleared to the shell baseline) | ported | O5; the fork spawn keeps `working_dir` |
+| 2026-12 | Open PR #13120 (glob_search `~/` and drive-letter patterns gated) | ported | O5; `search-tools.md` |
+| 2026-12 | Open PR #12822 (`approved` removed from schedule/cron schemas) | ported | O5; one-time prompt-prefix change, `prompt-cache-prefix.md` |
+| 2026-12 | Open PR #12061 (evict poisoned MCP connections; redirects not followed) | ported | O5; the Parallel search redirect test now pins `client_error, http=307` |
+| 2026-12 | Open PR #12859 (SQLite retention ages as instants) | ported | O5 |
+| 2026-12 | Open PR #12720 (recall time bounds as instants) | ported | O5; time predicates only, `memory-cjk-recall.md` |
+| 2026-12 | Open PR #12389 (memory CLI output sanitized) | ported | O5 |
+| 2026-12 | Open PR #11767 (quota-exhausted 429 fails fast) | ported | O5 |
+| 2026-12 | Open PR #13140 (web_search 429 hint) | ported | O5; DeepSeek route kept |
+| 2026-12 | Open PR #13135 (web_fetch per-hop redirect validation) | ported | O5; `cap_tool_text` kept, `tool-output-spill.md` |
+| 2026-12 | Open PR #12764 (`models set` refreshes `context_window`) | ported | O5 |
+| 2026-12 | Open PR #12241 (deferred lists independent of activation) | ported | O5; fork sort and untrusted tag kept, `prompt-cache-prefix.md` |
+| 2026-12 | Open PR #12979 (Stop settles a stale running row; terminal state retry) | ported | O5; fork SQLite writers, `gateway-session.md` |
+| 2026-12 | Open PR #12231 (child loops do not inherit `TOOL_PROTOCOL_PROMPTS`) | ported | O5; `delegation-turn.md` |
+| 2026-12 | Open PR #13002 (tool trace payloads follow the tool I/O policy) | ported | O5 |
+| 2026-12 | Open PR #12220 (reap a returned command's background process group) | ported | O5; new `[shell_tool] reap_background_on_return = true`, `reap_grace_secs = 2`; shell tool only, skill commands not swept |
+| 2026-12 | Open PR #12322 (rusqlite 0.41.1, libsqlite3-sys 0.39.1, matrix-sdk 0.20.0) | ported | O5; RUSTSEC-2026-0459 waiver removed; the matrix-sdk waivers (proc-macro-error2, bitmaps, anymap2) dropped because 0.20 no longer resolves them; `zeroclaw-security` bumped with the rest |

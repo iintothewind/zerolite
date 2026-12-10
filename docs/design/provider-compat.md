@@ -44,6 +44,9 @@
 | 20 | Per-conversation session-affinity header: `session_header = "<name>"` on a provider entry sends the OpenCode-domain 128-bit digest of `TOOL_LOOP_SESSION_KEY` on every compatible chat-completions request (all 7 paths), no host gate; an `extra_headers` pin of the same name wins; `/models` and warmup do not carry it; clients carrying it follow same-host redirects only. Responses wire (`OpenAiResponsesModelProvider`) carries it on all 3 inference paths. First use: LiteLLM `x-litellm-session-id` session affinity | `session_headers`, `configured_session_header`, `opencode_session::conversation_token`; tests `session_header_reaches_every_chat_completions_path`, `extra_headers_pin_of_session_header_wins`, `responses_wire_carries_session_header_on_every_path` |
 | 21 | Responses SSE: a whole reasoning output item (no reasoning deltas; LiteLLM-style gateways send `content[].reasoning_text` in `output_item.added`/`done`) streams as thinking from `output_item.done`; skipped when reasoning deltas were seen | `reasoning_text_from_event_item`, `saw_reasoning_delta`; tests `sse_reasoning_output_item_without_deltas_emits_thinking`, `sse_reasoning_output_item_after_deltas_is_not_repeated` |
 | 22 | Responses usage `input_tokens: 0` is treated as unreported, so the context meter falls back to the runtime estimate. LiteLLM gateways (seen on `nv-step5`, NVIDIA NIM upstream) stream `input_tokens: 0` whenever `instructions` is set; a non-zero undercount (tools and instructions left out) cannot be detected on the client | `parse_responses_usage`; test `parses_responses_usage_without_synthesizing_missing_fields` |
+| 23 | The shared Responses input builder (`build_responses_input(messages, model)`) injects **no** Codex default instructions, so non-Codex Responses endpoints get none; only the Codex path applies `codex_instructions` (upstream #12591 puts the default in the shared builder; not taken, merge 2026-12) | `openai_codex.rs` `codex_instructions`; tests `codex_instructions_defaults_only_when_empty`, `responses_api_key_missing_system_sends_no_codex_default`, `build_responses_input_gpt62_injects_no_default_and_skips_empty_prompt` |
+| 24 | Anthropic sends one `output_config`: the per-turn effort (row 19) when a turn scopes one, else the configured `output_config` (upstream #12379) | `anthropic.rs` `NativeOutputConfig`, `per_turn_output_config.or_else(\|\| self.output_config())`; tests `per_turn_effort_overrides_configured_output_config`, `configured_effort_applies_when_no_turn_effort_is_scoped` |
+| 25 | `deepseek` stays a `web_search` provider after upstream moved provider names to `zeroclaw_config::web_search_providers::WebSearchProvider` (#13137): variant `DeepSeek`, canonical `deepseek`, aliases `deepseek-search` / `deepseek_search` | `WebSearchProvider::DeepSeek`; test `deepseek_is_an_accepted_search_provider` |
 
 ## Merge notes
 
@@ -95,6 +98,12 @@
   `apply_session_headers` in compatible.rs and openai.rs. An upstream
   change to those call sites must keep both headers on all 7
   chat-completions paths and all 3 Responses inference paths.
+- **Merge 2026-12 (upstream `8a44ee787`):** rows 23–25 record the
+  conflict resolutions. Ported open PRs: #11767 (a 429 whose error type names
+  an exhausted quota fails fast instead of being retried), #13140 (a
+  rate-limited `web_search` tells the model not to retry the same provider;
+  the DeepSeek route is unchanged), #12061 (poisoned MCP connections are
+  evicted; redirects are not followed).
 - **Code anchors:** `crates/zeroclaw-providers/src/`,
   `crates/zeroclaw-runtime/src/agent/turn/` (seam sanitizers, media).
 

@@ -35,7 +35,11 @@
   outside `.github/workflows/`), upstream CI, release and triage scripts
   (`scripts/ci/` except the plugin smoke set, `scripts/release/`,
   `scripts/github/`, `scripts/docs/`), the Raspberry Pi deploy kit in
-  `scripts/`, and the `xtask` renderers and architecture detectors that
+  `scripts/`, the Windows prebuilt installer
+  (`scripts/install_windows_prebuilt.ps1`), PR evidence screenshots
+  (`.pr-evidence/`), the Claude Code workspace (`.claude/`), the
+  `crates/zeroclaw-buildinfo` crate (owner decision O4, 2026-12-10; it was
+  already dropped in the v0.8.6 and v0.9.0 merges), and the `xtask` renderers and architecture detectors that
   exist only to guard those files. An upstream change to a stripped path
   arrives as a modify/delete conflict and is dropped (`git rm`), never
   restored; a new upstream file of the same kind is deleted in the merge.
@@ -66,7 +70,7 @@
   must print nothing, otherwise delete what it lists per R2/R3/R4):
 
   ```bash
-  git ls-files | grep -E '^(Dockerfile|Containerfile|Makefile|docker-compose|install\.sh$|setup\.bat$|demo/|apps/tauri/|dist/|dev/ci/|dev/sandbox/|docs/book/|scripts/(release|github|docs|desktop)/)'
+  git ls-files | grep -E '^(Dockerfile|Containerfile|Makefile|docker-compose|install\.sh$|setup\.bat$|demo/|apps/tauri/|dist/|dev/ci/|dev/sandbox/|docs/book/|scripts/(release|github|docs|desktop)/|\.pr-evidence/|\.claude/|scripts/install_windows_prebuilt\.ps1$|crates/zeroclaw-buildinfo/)'
   git ls-files .github | grep -v '^\.github/workflows/'
   git ls-files .github/workflows scripts/ci | grep -vxE '\.github/workflows/(release-cli|cross-image|sync-upstream)\.yml|scripts/ci/(build_plugin_smoke_packages\.sh|plugin_artifact_smoke\.sh|plugin_artifact_smoke\.test\.sh|plugin_smoke_provider\.py|plugin_smoke_provider_test\.py)'
   ```
@@ -74,6 +78,11 @@
   A hit on a new upstream file that the fork should keep (a new compile-time
   input, a new release smoke script) is an undecided case: stop and report
   it, then extend this check and the R4 exception list.
+- **Plugin WIT copy:** `crates/zeroclaw-plugins/wit` is a real directory in
+  the fork (upstream: a symlink to `../../wit`). After a merge, copy the
+  merged root `wit/` over it (`cp -r wit/. crates/zeroclaw-plugins/wit/`);
+  `diff -r wit crates/zeroclaw-plugins/wit` must print nothing. Merge 2026-12
+  brought #12440 (`dispatch.wit`) and #12823 (`observer.wit`) this way.
 - **Release procedure is not in this doc:** see `docs/maintainers/build-cli-binaries.md` § Release checklist.
 - **Code anchors:** `Cargo.toml`, `README.md`, `.github/workflows/`,
   `docs/releases/`, `docs/maintainers/`, `dev/cross/`, `scripts/dev/`.

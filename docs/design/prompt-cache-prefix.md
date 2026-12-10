@@ -47,6 +47,22 @@
   (`system_sha256`, `tools_sha256` on `llm_request`) —
   `crates/zeroclaw-runtime/src/agent/turn/provider_call.rs`; append-only send
   log — `crates/zeroclaw-context/src/log.rs` (`AppendOnlyLog`).
+- **Merge 2026-12 (upstream `8a44ee787`):**
+  - #12056 (identity sections first in direct-path prompts) not taken (owner
+    decision O2): the fork prompt layout and `lean_bootstrap` order stay.
+  - #11698 (personality snapshot through `ensure_system_prompt`) taken: the
+    snapshot is built once per session, consistent with R1. It entered with
+    the merge and is listed as undecided in `feature_list.md`.
+  - #12950 deferred-tool `trust="untrusted-external"` tag and #12007 policy
+    filter taken on top of the R2 `prefixed_name` sort in
+    `build_deferred_tools_section_filtered`.
+  - #12241 ported: the deferred MCP and built-in discovery lists depend only
+    on the admitted catalog and access policy; activating or pre-activating a
+    tool no longer removes it from the list, so it no longer rewrites the
+    system prompt. Pinned by
+    `activation_adds_request_specs_without_changing_discovery_prompt`.
+  - #12822 ported: `approved` left the `schedule` / `cron_*` schemas, a
+    one-time change of the tool-schema prefix accepted with the port.
 
 ## Sources
 
