@@ -171,3 +171,6 @@ target/openapi.json
 
 # Stray build/test logs at the repo root
 /*.log
+
+# Local RPI workflow notes
+/.rpi/
