@@ -6569,7 +6569,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             return AttachmentMaterialization::SkipPermanent;
         };
 
-        let save_dir = workspace.join("telegram_files");
+        let save_dir =
+            zeroclaw_config::policy::channel_upload_dir(workspace, "telegram", "telegram_files");
         if let Err(e) = tokio::fs::create_dir_all(&save_dir).await {
             ::zeroclaw_log::record!(
                 WARN,

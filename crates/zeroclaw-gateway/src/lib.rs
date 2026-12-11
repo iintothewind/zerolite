@@ -3002,6 +3002,25 @@ pub async fn run_gateway_with_plugin_webhooks(
         ));
     let inner = inner.merge(upload_router);
 
+    // A viewer's screenshot answer is far larger than the 64 KB control-plane
+    // limit, so the canvas result uplink gets its own ceiling as well.
+    let canvas_result_router: Router = Router::new()
+        .route(
+            "/api/canvas/{id}/result",
+            post(canvas::handle_canvas_result).layer(axum::extract::DefaultBodyLimit::max(
+                canvas::CANVAS_RESULT_BODY_CEILING_BYTES,
+            )),
+        )
+        .with_state(state.clone())
+        .layer(RequestBodyLimitLayer::new(
+            canvas::CANVAS_RESULT_BODY_CEILING_BYTES,
+        ))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(gateway_request_timeout_secs(&config.gateway)),
+        ));
+    let inner = inner.merge(canvas_result_router);
+
     // These routes can wait for a complete agent turn. Keep their timeout and
     // body limit on the sub-router so both survive `merge`. For `/webhook`,
     // this also bounds body extraction and SOP/SSE response creation; the SSE

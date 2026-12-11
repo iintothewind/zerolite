@@ -1,6 +1,10 @@
-import { Suspense } from 'react';
-import { Navigate, Route, Routes } from 'react-router-dom';
+import { Suspense, type ReactNode } from 'react';
+import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import Layout from '../components/layout/Layout';
+import { NotAvailable } from '../components/auth/NotAvailable';
+import { ErrorBoundary } from '../App';
+import { useAuth } from '../hooks/useAuth';
+import { navAccessFor, pathAccess } from '../lib/navAccess';
 import {
   AcpConsole,
   AgentChat,
@@ -36,9 +40,23 @@ function RouteFallback() {
   );
 }
 
+// A page that runs in its own window, without the sidebar and header (the
+// detached Live Canvas). Same access rule as pages inside the layout.
+function StandalonePage({ children }: { children: ReactNode }) {
+  const { pathname } = useLocation();
+  const { session } = useAuth();
+  const access = pathAccess(pathname, navAccessFor(session));
+  return (
+    <ErrorBoundary>
+      {access === 'allowed' ? children : <NotAvailable access={access} />}
+    </ErrorBoundary>
+  );
+}
+
 export const Router = () => (
   <Suspense fallback={<RouteFallback />}>
     <Routes>
+      <Route path="/canvas" element={<StandalonePage><Canvas /></StandalonePage>} />
       <Route element={<Layout />}>
         <Route path="/" element={<Dashboard />} />
         <Route path="/agent" element={<Navigate to="/agents" replace />} />
@@ -65,7 +83,6 @@ export const Router = () => (
         <Route path="/logs" element={<Logs />} />
         <Route path="/doctor" element={<Doctor />} />
         <Route path="/pairing" element={<Pairing />} />
-        <Route path="/canvas" element={<Canvas />} />
         <Route path="/acp-console" element={<AcpConsole />} />
         <Route path="/quickstart" element={<Quickstart />} />
         <Route path="*" element={<Navigate to="/" replace />} />

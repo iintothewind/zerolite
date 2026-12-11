@@ -1414,7 +1414,8 @@ async fn save_attachment_bytes_to_workspace(
     filename: &str,
     bytes: &[u8],
 ) -> anyhow::Result<PathBuf> {
-    let save_dir = workspace_dir.join("discord_files");
+    let save_dir =
+        zeroclaw_config::policy::channel_upload_dir(workspace_dir, "discord", "discord_files");
     tokio::fs::create_dir_all(&save_dir).await?;
 
     let safe_name = Path::new(filename)

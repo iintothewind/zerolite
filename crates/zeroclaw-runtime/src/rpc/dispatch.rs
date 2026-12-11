@@ -6875,13 +6875,15 @@ impl RpcDispatcher {
         if !req.attachments.is_empty() {
             use super::attachments::process_file_entry;
 
-            let upload_root = self
-                .ctx
-                .config
-                .read()
-                .agent_workspace_dir(&agent_alias)
-                .to_string_lossy()
-                .to_string();
+            // `/tmp/zeroclaw/<agent>/uploads` when the agent's policy permits
+            // it, otherwise the workspace's `uploads`.
+            let upload_root = {
+                let config = self.ctx.config.read();
+                let workspace = config.agent_workspace_dir(&agent_alias);
+                zeroclaw_config::policy::agent_upload_base_for(&config, &agent_alias, &workspace)
+                    .to_string_lossy()
+                    .to_string()
+            };
             let is_remote = self.is_remote_caller();
             // Resolve + authorize attachment sources once; the returned slots
             // are index-aligned with req.attachments and carry the exact
@@ -12759,13 +12761,19 @@ impl RpcDispatcher {
                     let lease = self.ctx.auth.hold_authority();
                     self.recheck_upload_authority(method, target, &lease)?;
                     self.ctx.sessions.run_test_upload_effect_hook();
-                    let upload_root = self
-                        .ctx
-                        .config
-                        .read()
-                        .agent_workspace_dir(&target.agent_alias)
+                    // `/tmp/zeroclaw/<agent>/uploads` when the agent's policy
+                    // permits it, otherwise the workspace's `uploads`.
+                    let upload_root = {
+                        let config = self.ctx.config.read();
+                        let workspace = config.agent_workspace_dir(&target.agent_alias);
+                        zeroclaw_config::policy::agent_upload_base_for(
+                            &config,
+                            &target.agent_alias,
+                            &workspace,
+                        )
                         .to_string_lossy()
-                        .to_string();
+                        .to_string()
+                    };
                     let stored = super::attachments::persist_into_index(
                         uploads,
                         bytes,

@@ -919,8 +919,9 @@ impl BrowserTool {
         Ok(())
     }
 
-    /// Allocate a workspace target for an agent-browser screenshot that
-    /// arrived with no `path`, mirroring the `screenshot` tool's
+    /// Allocate a target for an agent-browser screenshot that arrived with
+    /// no `path` — in the agent's `/tmp/zeroclaw/<agent>/screenshots` when its
+    /// policy permits it, otherwise the workspace — mirroring the `screenshot` tool's
     /// `screenshot_{timestamp}.png` default with a distinct
     /// `browser_screenshot_` prefix and millisecond timestamps so two calls
     /// inside the same second do not collide. The name is resolved against
@@ -933,7 +934,20 @@ impl BrowserTool {
     /// allocation site.
     async fn allocate_agent_browser_screenshot_target(&self) -> anyhow::Result<String> {
         let timestamp = chrono::Utc::now().format("%Y%m%d_%H%M%S%3f");
-        let filename = format!("browser_screenshot_{timestamp}.png");
+        let mut filename = format!("browser_screenshot_{timestamp}.png");
+        // Prefer the agent's private screenshot directory when the policy
+        // permits it (and lets the agent write there); the validated flow
+        // below re-checks the final target.
+        let dir = self.security.agent_file_dir(
+            zeroclaw_config::policy::AGENT_TEMP_SCREENSHOTS,
+            &self.security.workspace_dir,
+        );
+        if dir != self.security.workspace_dir
+            && self.security.is_resolved_path_allowed(&dir)
+            && let Some(dir) = dir.to_str()
+        {
+            filename = format!("{dir}/{filename}");
+        }
         let full = self.security.resolve_tool_path(&filename);
         if full.exists() {
             let msg = crate::i18n::get_required_tool_string_with_args(

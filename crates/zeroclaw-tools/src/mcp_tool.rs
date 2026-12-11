@@ -110,7 +110,12 @@ impl Tool for McpToolWrapper {
         }
         match self.registry.call_tool(&self.prefixed_name, args).await {
             Ok(result) => {
-                match format_mcp_tool_result_for_model(result, &self.security.workspace_dir) {
+                // Embedded blobs land in `/tmp/zeroclaw/<agent>/uploads` when
+                // the policy permits it, otherwise the workspace's `uploads`.
+                let upload_base = self
+                    .security
+                    .agent_upload_base(&self.security.workspace_dir);
+                match format_mcp_tool_result_for_model(result, &upload_base) {
                     Ok((output, attachments)) => {
                         let mut tool_output = ToolOutput::text(output);
                         for marker in attachments {

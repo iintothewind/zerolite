@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
   Activity,
   Bot,
@@ -19,6 +19,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { t } from '@/lib/i18n';
+import { CANVAS_NAV_PATH, openCanvasFromPage } from '@/lib/canvasWindow';
 import { loadConfigSearchItems, type ConfigSearchItem } from '@/lib/configSearch';
 import { useAuth } from '@/hooks/useAuth';
 import { navAccessFor, pathAccess, type NavAccess } from '@/lib/navAccess';
@@ -266,12 +267,15 @@ export default function CommandPalette({ open, onClose }: CommandPaletteProps) {
     return undefined;
   }, [open]);
 
+  const { pathname } = useLocation();
   const commit = useCallback(
     (to: string) => {
       onClose();
-      navigate(to);
+      // The canvas lives in its own window, next to the page you are on.
+      if (to === CANVAS_NAV_PATH) openCanvasFromPage(pathname, navigate);
+      else navigate(to);
     },
-    [navigate, onClose],
+    [navigate, onClose, pathname],
   );
 
   // Keep the highlighted row scrolled into view.

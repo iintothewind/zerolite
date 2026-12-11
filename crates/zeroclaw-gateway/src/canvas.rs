@@ -20,6 +20,68 @@ pub struct CanvasPostBody {
     pub content: String,
 }
 
+/// Ceiling for a viewer's answer body: a 512 KB screenshot as base64 plus JSON.
+pub const CANVAS_RESULT_BODY_CEILING_BYTES: usize = 1024 * 1024;
+
+/// POST /api/canvas/:id/result request body.
+#[derive(Deserialize)]
+pub struct CanvasResultBody {
+    pub request_id: String,
+    pub payload: Option<String>,
+    pub error: Option<String>,
+}
+
+/// POST /api/canvas/:id/result — a viewer answers an eval/screenshot request.
+///
+/// The first valid answer completes the waiting tool call; later answers for
+/// the same request get 409.
+pub async fn handle_canvas_result(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<CanvasResultBody>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers) {
+        return e.into_response();
+    }
+
+    match state
+        .canvas_store
+        .resolve(&id, &body.request_id, body.payload, body.error)
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(zeroclaw_runtime::tools::ResolveError::NotPending) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "No pending canvas request with this id" })),
+        )
+            .into_response(),
+        Err(zeroclaw_runtime::tools::ResolveError::Invalid(reason)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response(),
+    }
+}
+
+/// Serialize a broadcast event into its WebSocket message.
+fn event_message(
+    canvas_id: &str,
+    event: zeroclaw_runtime::tools::CanvasEvent,
+) -> serde_json::Value {
+    match event {
+        zeroclaw_runtime::tools::CanvasEvent::Frame(frame) => serde_json::json!({
+            "type": "frame",
+            "canvas_id": canvas_id,
+            "frame": frame,
+        }),
+        zeroclaw_runtime::tools::CanvasEvent::Control(request) => serde_json::json!({
+            "type": "control",
+            "canvas_id": canvas_id,
+            "request": request,
+        }),
+    }
+}
+
 /// GET /api/canvas — list all active canvases.
 pub async fn handle_canvas_list(
     State(state): State<AppState>,
@@ -271,12 +333,8 @@ async fn handle_canvas_socket(
         let canvas_id_clone = canvas_id.clone();
         loop {
             match rx.recv().await {
-                Ok(frame) => {
-                    let msg = serde_json::json!({
-                        "type": "frame",
-                        "canvas_id": canvas_id_clone,
-                        "frame": frame,
-                    });
+                Ok(event) => {
+                    let msg = event_message(&canvas_id_clone, event);
                     if sender
                         .send(Message::Text(msg.to_string().into()))
                         .await
@@ -319,5 +377,101 @@ async fn handle_canvas_socket(
     };
     if let Some(code) = lost {
         crate::ws::close_with(&mut sender, &mut receiver, code, "dashboard session ended").await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeroclaw_runtime::tools::{CanvasEvent, CanvasStore};
+    use zeroclaw_tools::canvas::CanvasRequestKind;
+
+    fn result_body(request_id: &str, payload: Option<&str>) -> CanvasResultBody {
+        CanvasResultBody {
+            request_id: request_id.into(),
+            payload: payload.map(str::to_string),
+            error: None,
+        }
+    }
+
+    async fn post_result(state: &AppState, id: &str, body: CanvasResultBody) -> StatusCode {
+        handle_canvas_result(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path(id.into()),
+            Json(body),
+        )
+        .await
+        .into_response()
+        .status()
+    }
+
+    #[tokio::test]
+    async fn result_endpoint_resolves_once_then_conflicts() {
+        let state = crate::api::tests::test_state(zeroclaw_config::schema::Config::default());
+        let store: CanvasStore = state.canvas_store.clone();
+        store.render("c", "html", "<p>x</p>");
+        let _viewer = store.subscribe("c").unwrap();
+        let request = store
+            .request("c", CanvasRequestKind::Eval, Some("1".into()))
+            .unwrap();
+        let id = request.request_id().to_string();
+
+        assert_eq!(
+            post_result(&state, "other", result_body(&id, Some("1"))).await,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            post_result(&state, "c", result_body(&id, Some("1"))).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            post_result(&state, "c", result_body(&id, Some("2"))).await,
+            StatusCode::CONFLICT
+        );
+        let answer = request.wait(std::time::Duration::from_secs(1)).await;
+        assert!(matches!(
+            answer,
+            Some(Ok(zeroclaw_tools::canvas::CanvasResponse::Text(text))) if text == "1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn result_endpoint_rejects_malformed_screenshot() {
+        let state = crate::api::tests::test_state(zeroclaw_config::schema::Config::default());
+        let store = state.canvas_store.clone();
+        store.render("c", "html", "<p>x</p>");
+        let _viewer = store.subscribe("c").unwrap();
+        let request = store
+            .request("c", CanvasRequestKind::Screenshot, None)
+            .unwrap();
+        let id = request.request_id().to_string();
+        assert_eq!(
+            post_result(&state, "c", result_body(&id, Some("not-an-image"))).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn control_events_serialize_as_control_messages() {
+        let store = CanvasStore::new();
+        store.render("c", "html", "x");
+        let mut rx = store.subscribe("c").unwrap();
+        let request = store
+            .request("c", CanvasRequestKind::Eval, Some("document.title".into()))
+            .unwrap();
+        let event = rx.try_recv().unwrap();
+        assert!(matches!(event, CanvasEvent::Control(_)));
+        let msg = event_message("c", event);
+        assert_eq!(msg["type"], "control");
+        assert_eq!(msg["canvas_id"], "c");
+        assert_eq!(msg["request"]["kind"], "eval");
+        assert_eq!(msg["request"]["expression"], "document.title");
+        assert_eq!(msg["request"]["request_id"], request.request_id());
+
+        store.render("c", "svg", "<svg/>");
+        let msg = event_message("c", rx.try_recv().unwrap());
+        assert_eq!(msg["type"], "frame");
+        assert_eq!(msg["frame"]["content_type"], "svg");
     }
 }

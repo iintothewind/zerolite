@@ -329,6 +329,10 @@ pub struct SecurityPolicy {
     pub workspace_dir: PathBuf,
     pub config_path: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
+    /// Agent this policy was built for by [`SecurityPolicy::for_agent`];
+    /// `None` elsewhere. Writers use it to find the agent's temp directory
+    /// ([`agent_temp_dir`]).
+    pub agent_alias: Option<String>,
     pub workspace_only: bool,
     pub allowed_commands: Vec<String>,
     /// Shell commands refused regardless of `allowed_commands`, approval, or
@@ -821,6 +825,7 @@ impl Default for SecurityPolicy {
             workspace_dir: PathBuf::from("."),
             config_path: None,
             data_dir: None,
+            agent_alias: None,
             workspace_only: true,
             allowed_commands: default_allowed_commands(),
             denied_commands: Vec::new(),
@@ -4643,10 +4648,12 @@ fn generic_segment_risk(
     }
 }
 
-/// Per-agent directory the runtime writes over-budget tool output into:
-/// `<temp_dir>/zeroclaw/tool-output/<alias>`, with every character outside
-/// `[A-Za-z0-9_-]` replaced by `_`. `None` for an empty alias.
-pub fn tool_output_spill_dir(agent_alias: &str) -> Option<PathBuf> {
+/// Per-agent temp directory: `<temp_dir>/zeroclaw/<alias>`, with every
+/// character outside `[A-Za-z0-9_-]` replaced by `_`. `None` for an empty
+/// alias. The agent keeps its own scratch files in the root; the runtime
+/// writes into the [`AGENT_TEMP_UPLOADS`], [`AGENT_TEMP_SCREENSHOTS`] and
+/// [`AGENT_TEMP_TOOL_OUTPUT`] subdirectories.
+pub fn agent_temp_dir(agent_alias: &str) -> Option<PathBuf> {
     if agent_alias.is_empty() {
         return None;
     }
@@ -4660,12 +4667,173 @@ pub fn tool_output_spill_dir(agent_alias: &str) -> Option<PathBuf> {
             }
         })
         .collect();
-    Some(
-        std::env::temp_dir()
-            .join("zeroclaw")
-            .join("tool-output")
-            .join(component),
+    Some(std::env::temp_dir().join("zeroclaw").join(component))
+}
+
+/// Subdirectory of [`agent_temp_dir`] for files users send in: dashboard
+/// uploads, channel attachments, ACP/MCP embedded files.
+pub const AGENT_TEMP_UPLOADS: &str = "uploads";
+/// Subdirectory of [`agent_temp_dir`] for canvas, desktop and browser
+/// screenshots.
+pub const AGENT_TEMP_SCREENSHOTS: &str = "screenshots";
+/// Subdirectory of [`agent_temp_dir`] for over-budget tool output.
+pub const AGENT_TEMP_TOOL_OUTPUT: &str = "tool-output";
+
+/// `agent_temp_dir(alias)/<kind>`. `None` for an empty alias.
+pub fn agent_temp_subdir(agent_alias: &str, kind: &str) -> Option<PathBuf> {
+    agent_temp_dir(agent_alias).map(|dir| dir.join(kind))
+}
+
+/// Per-agent directory the runtime writes over-budget tool output into:
+/// `agent_temp_dir(alias)/tool-output`. `None` for an empty alias.
+pub fn tool_output_spill_dir(agent_alias: &str) -> Option<PathBuf> {
+    agent_temp_subdir(agent_alias, AGENT_TEMP_TOOL_OUTPUT)
+}
+
+/// Create `dir` (and its parents) and check it is safe to write private files
+/// into: on unix `dir` and every directory between it and the shared
+/// `<temp_dir>/zeroclaw` (the agent root included) are real directories (not
+/// symlinks) owned by this process's effective uid, tightened to 0700.
+/// Returns `false` when any check fails, so the caller falls back to its
+/// workspace location.
+pub fn prepare_private_dir(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let private = |path: &Path| -> bool {
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                return false;
+            };
+            meta.file_type().is_dir()
+                && meta.uid() == euid
+                && std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).is_ok()
+        };
+        let shared = std::env::temp_dir().join("zeroclaw");
+        if dir.starts_with(&shared) && dir != shared {
+            // A planted symlink or foreign-owned directory at any level under
+            // the shared root is refused.
+            let mut level = dir;
+            while level != shared {
+                if !private(level) {
+                    return false;
+                }
+                let Some(parent) = level.parent() else {
+                    return false;
+                };
+                level = parent;
+            }
+        } else if !private(dir) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `agent_temp_subdir(alias, kind)` when `permitted` accepts it both before
+/// and after [`prepare_private_dir`] creates it, otherwise `None`. Nothing is
+/// created for a directory `permitted` refuses.
+fn usable_temp_subdir(
+    agent_alias: Option<&str>,
+    kind: &str,
+    permitted: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let dir = agent_alias.and_then(|alias| agent_temp_subdir(alias, kind))?;
+    (permitted(&dir) && prepare_private_dir(&dir) && permitted(&dir)).then_some(dir)
+}
+
+impl SecurityPolicy {
+    /// Directory for a runtime-written file of `kind` (uploads, screenshots)
+    /// for this policy's agent: `agent_temp_dir(alias)/<kind>` when the
+    /// operator's policy lets the agent read it (e.g. `/tmp` in
+    /// `allowed_roots`) and it is private ([`prepare_private_dir`]);
+    /// otherwise `fallback`, created, as before the temp directory existed.
+    /// The runtime never grants itself the temp directory: access is the
+    /// operator's decision.
+    pub fn agent_file_dir(&self, kind: &str, fallback: &Path) -> PathBuf {
+        if let Some(dir) = usable_temp_subdir(self.agent_alias.as_deref(), kind, |dir| {
+            self.is_resolved_path_readable(dir)
+        }) {
+            return dir;
+        }
+        let _ = std::fs::create_dir_all(fallback);
+        fallback.to_path_buf()
+    }
+
+    /// Base directory for writers that save into `<base>/uploads/` (the
+    /// content-addressed ACP/MCP/RPC substrate): the agent temp root when its
+    /// `uploads` subdirectory passes [`Self::agent_file_dir`]'s checks,
+    /// otherwise `workspace`.
+    pub fn agent_upload_base(&self, workspace: &Path) -> PathBuf {
+        usable_temp_subdir(self.agent_alias.as_deref(), AGENT_TEMP_UPLOADS, |dir| {
+            self.is_resolved_path_readable(dir)
+        })
+        .and_then(|dir| dir.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| workspace.to_path_buf())
+    }
+}
+
+/// [`SecurityPolicy::agent_upload_base`] for `agent_alias` under `config`:
+/// `workspace` when the agent has no policy or its policy does not permit the
+/// temp directory.
+pub fn agent_upload_base_for(
+    config: &crate::schema::Config,
+    agent_alias: &str,
+    workspace: &Path,
+) -> PathBuf {
+    SecurityPolicy::for_agent(config, agent_alias).map_or_else(
+        |_| workspace.to_path_buf(),
+        |policy| policy.agent_upload_base(workspace),
     )
+}
+
+/// Agent whose temp directory receives attachments for each channel
+/// workspace, recorded by [`crate::schema::Config::channel_workspace_dir`]
+/// only when that agent's policy permits the directory. Channels hold just
+/// their workspace path; this lets their attachment writers find the agent
+/// without threading it through every channel constructor.
+static WORKSPACE_OWNERS: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<PathBuf, String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Record (`Some`) or forget (`None`) the agent whose temp directory
+/// receives attachments saved for `workspace`.
+pub fn set_workspace_upload_owner(workspace: &Path, agent_alias: Option<&str>) {
+    let Ok(mut owners) = WORKSPACE_OWNERS.write() else {
+        return;
+    };
+    match agent_alias.filter(|alias| !alias.is_empty()) {
+        Some(alias) => {
+            if owners.get(workspace).map(String::as_str) != Some(alias) {
+                owners.insert(workspace.to_path_buf(), alias.to_string());
+            }
+        }
+        None => {
+            owners.remove(workspace);
+        }
+    }
+}
+
+fn workspace_upload_owner(workspace: &Path) -> Option<String> {
+    WORKSPACE_OWNERS.read().ok()?.get(workspace).cloned()
+}
+
+/// Directory a channel saves inbound attachments to:
+/// `agent_temp_dir(owner)/uploads/<channel>` when an owner was recorded for
+/// `workspace` (its policy permits the directory), otherwise
+/// `workspace/<legacy_subdir>`.
+pub fn channel_upload_dir(workspace: &Path, channel: &str, legacy_subdir: &str) -> PathBuf {
+    let owner = workspace_upload_owner(workspace);
+    usable_temp_subdir(
+        owner.as_deref(),
+        &format!("{AGENT_TEMP_UPLOADS}/{channel}"),
+        |_| true,
+    )
+    .unwrap_or_else(|| workspace.join(legacy_subdir))
 }
 
 /// Why the command allowlist gate refused a command. Rendered after the
@@ -6626,6 +6794,8 @@ impl SecurityPolicy {
             // Set by `for_agent` once the data dir is known; the
             // profile-only constructor has no data dir.
             data_dir: None,
+            // Set by `for_agent`.
+            agent_alias: None,
             workspace_only: effective_workspace_only,
             allowed_commands: risk_profile.allowed_commands.clone(),
             denied_commands: risk_profile.denied_commands.clone(),
@@ -6731,10 +6901,14 @@ impl SecurityPolicy {
         // (`webauthn_credentials.json` for WebAuthnManager) are protected
         // from agent overwrites when `data_dir` overlaps an allowed root.
         policy.data_dir = Some(config.data_dir.clone());
+        policy.agent_alias = Some(agent_alias.to_string()).filter(|alias| !alias.is_empty());
 
         policy
             .allowed_roots_read_only
             .push(config.shared_workspace_dir().join("skills"));
+        // Only the agent's own spill directory is granted (read-only); the
+        // rest of its temp directory is used only when the operator's roots
+        // already allow it (`SecurityPolicy::agent_file_dir`).
         if let Some(dir) = tool_output_spill_dir(agent_alias) {
             policy.allowed_roots_read_only.push(dir);
         }
@@ -12728,7 +12902,7 @@ mod tests {
     }
 
     #[test]
-    fn for_agent_grants_read_on_its_own_tool_output_dir() {
+    fn for_agent_grants_only_its_own_tool_output_dir() {
         use crate::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
 
         let root =
@@ -12763,11 +12937,116 @@ mod tests {
 
         assert!(policy.is_resolved_path_readable(&own));
         assert!(!policy.is_resolved_path_readable(&other));
+        let own_upload = agent_temp_subdir("agent_a", AGENT_TEMP_UPLOADS)
+            .unwrap()
+            .join("doc.pdf");
+        let other_upload = agent_temp_subdir("agent_b", AGENT_TEMP_UPLOADS)
+            .unwrap()
+            .join("doc.pdf");
+        // Nothing beyond the spill directory is granted: with `/tmp`
+        // forbidden, uploads stay in the workspace fallback.
+        assert!(!policy.is_resolved_path_readable(&own_upload));
+        assert!(!policy.is_resolved_path_readable(&other_upload));
+        let fallback = root.join("ws").join("webui_uploads");
         assert_eq!(
-            tool_output_spill_dir("a/../b").unwrap().file_name(),
+            policy.agent_file_dir(AGENT_TEMP_UPLOADS, &fallback),
+            fallback
+        );
+        assert!(fallback.is_dir());
+        assert_eq!(policy.agent_upload_base(&root.join("ws")), root.join("ws"));
+        assert_eq!(
+            own.parent(),
+            Some(agent_temp_dir("agent_a").unwrap().as_path())
+        );
+        assert_eq!(
+            agent_temp_dir("a/../b").unwrap().file_name(),
             Some(std::ffi::OsStr::new("a____b"))
         );
+        assert_eq!(
+            tool_output_spill_dir("a/../b").unwrap(),
+            agent_temp_dir("a/../b")
+                .unwrap()
+                .join(AGENT_TEMP_TOOL_OUTPUT)
+        );
         assert_eq!(tool_output_spill_dir(""), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A policy for `alias` whose operator roots include the temp directory.
+    fn temp_permitting_policy(alias: &str, workspace: &Path) -> SecurityPolicy {
+        SecurityPolicy {
+            agent_alias: Some(alias.to_string()),
+            workspace_dir: workspace.to_path_buf(),
+            allowed_roots: vec![std::env::temp_dir()],
+            forbidden_paths: Vec::new(),
+            ..SecurityPolicy::default()
+        }
+    }
+
+    #[test]
+    fn channel_upload_dir_follows_the_recorded_owner() {
+        let alias = format!("zc-channel-owner-{}", std::process::id());
+        let workspace = tempfile::tempdir().unwrap();
+        let unowned = tempfile::tempdir().unwrap();
+        let _ = std::fs::remove_dir_all(agent_temp_dir(&alias).unwrap());
+
+        set_workspace_upload_owner(workspace.path(), Some(&alias));
+        assert_eq!(
+            channel_upload_dir(workspace.path(), "telegram", "telegram_files"),
+            agent_temp_dir(&alias)
+                .unwrap()
+                .join(AGENT_TEMP_UPLOADS)
+                .join("telegram")
+        );
+        assert_eq!(
+            channel_upload_dir(unowned.path(), "telegram", "telegram_files"),
+            unowned.path().join("telegram_files")
+        );
+        // A later resolution without permission forgets the owner.
+        set_workspace_upload_owner(workspace.path(), None);
+        assert_eq!(
+            channel_upload_dir(workspace.path(), "telegram", "telegram_files"),
+            workspace.path().join("telegram_files")
+        );
+        let _ = std::fs::remove_dir_all(agent_temp_dir(&alias).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_file_dir_uses_a_permitted_private_temp_dir_and_refuses_a_symlink() {
+        let alias = format!("zc-file-dir-{}", std::process::id());
+        let root = agent_temp_dir(&alias).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let fallback = workspace.path().join("fallback");
+        let _ = std::fs::remove_dir_all(&root);
+        let policy = temp_permitting_policy(&alias, workspace.path());
+
+        let dir = policy.agent_file_dir(AGENT_TEMP_UPLOADS, &fallback);
+        assert_eq!(dir, root.join(AGENT_TEMP_UPLOADS));
+        use std::os::unix::fs::PermissionsExt as _;
+        for level in [&dir, &root] {
+            let mode = std::fs::metadata(level).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        assert_eq!(policy.agent_upload_base(workspace.path()), root);
+
+        // A planted symlink in place of the subdirectory is never written through.
+        let target = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(target.path(), root.join(AGENT_TEMP_SCREENSHOTS)).unwrap();
+        assert_eq!(
+            policy.agent_file_dir(AGENT_TEMP_SCREENSHOTS, &fallback),
+            fallback
+        );
+
+        // No alias, no temp directory.
+        let anonymous = SecurityPolicy {
+            agent_alias: None,
+            ..temp_permitting_policy(&alias, workspace.path())
+        };
+        assert_eq!(
+            anonymous.agent_file_dir(AGENT_TEMP_UPLOADS, &fallback),
+            fallback
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -2065,7 +2065,8 @@ impl WeChatChannel {
             }
         };
 
-        let save_dir = workspace_dir.join("wechat_files");
+        let save_dir =
+            zeroclaw_config::policy::channel_upload_dir(workspace_dir, "wechat", "wechat_files");
         if let Err(err) = tokio::fs::create_dir_all(&save_dir).await {
             // Local filesystem, not the CDN: a permission problem, a
             // read-only mount, or a non-directory workspace path is not

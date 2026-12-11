@@ -1,4 +1,5 @@
-import { useLocation } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { CANVAS_NAV_PATH, openCanvasFromPage, useCanvasWindowOpen } from '../../lib/canvasWindow';
 import { basePath } from '../../lib/basePath';
 import { navAccessFor, pathAccess } from '../../lib/navAccess';
 import { findActiveNavPath } from './sidebarNav';
@@ -115,13 +116,15 @@ function RailNavItem({
   item,
   activePath,
   onClick,
+  windowOpen = false,
 }: {
   item: NavItem;
   activePath: string | null;
-  onClick: () => void;
+  onClick: (event: React.MouseEvent<HTMLAnchorElement>) => void;
+  windowOpen?: boolean;
 }) {
   const { to, icon: Icon, labelKey } = item;
-  const text = t(labelKey);
+  const text = windowOpen ? t('canvas.window_open') : t(labelKey);
   const linkRef = useRef<HTMLAnchorElement>(null);
   // Tooltip anchor in viewport coords, derived from the DOM: `tooltipTop`
   // is the vertical center of the NavLink (so the popover visually aligns
@@ -191,7 +194,7 @@ function RailNavItem({
             railLinkClassName,
             'rounded-[var(--radius-md)] transition-colors duration-150',
             'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]',
-            isActive
+            isActive || windowOpen
               ? 'bg-pc-accent/10 text-pc-accent'
               : 'text-pc-text-muted hover:text-pc-text-secondary hover:bg-[var(--pc-hover)]',
           ].join(' ')
@@ -208,11 +211,18 @@ function RailNavItem({
             )}
             <Icon
               className={`h-[22px] w-[22px] shrink-0 transition-colors ${
-                isActive
+                isActive || windowOpen
                   ? 'text-pc-accent'
                   : 'group-hover:text-pc-text-secondary'
               }`}
             />
+            {/* The item's window (the detached canvas) is open. */}
+            {windowOpen && (
+              <span
+                aria-hidden="true"
+                className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-pc-accent"
+              />
+            )}
           </>
         )}
       </SidebarNavLink>
@@ -247,10 +257,12 @@ function DrawerNavItem({
   item,
   activePath,
   onClick,
+  windowOpen = false,
 }: {
   item: NavItem;
   activePath: string | null;
-  onClick: () => void;
+  onClick: (event: React.MouseEvent<HTMLAnchorElement>) => void;
+  windowOpen?: boolean;
 }) {
   const { to, icon: Icon, labelKey } = item;
   const text = t(labelKey);
@@ -263,7 +275,7 @@ function DrawerNavItem({
         [
           'group relative flex items-center justify-start gap-3 px-3 py-2',
           'rounded-[var(--radius-md)] text-sm font-medium transition-colors duration-150',
-          isActive
+          isActive || windowOpen
             ? 'bg-pc-accent/10 text-pc-text'
             : 'text-pc-text-muted hover:text-pc-text-secondary hover:bg-[var(--pc-hover)]',
         ].join(' ')
@@ -279,7 +291,7 @@ function DrawerNavItem({
           )}
           <Icon
             className={`h-[22px] w-[22px] shrink-0 transition-colors ${
-              isActive ? 'text-pc-accent' : 'group-hover:text-pc-text-secondary'
+              isActive || windowOpen ? 'text-pc-accent' : 'group-hover:text-pc-text-secondary'
             }`}
           />
           <span className="whitespace-nowrap">{text}</span>
@@ -292,11 +304,12 @@ function DrawerNavItem({
 // ── Mobile drawer group ─────────────────────────────────────────────────────
 // One labelled cluster: a faint uppercase heading associated with its <ul> via
 // aria-labelledby so screen readers announce the group name.
-function DrawerGroup({ group, index, activePath, onClick }: {
+function DrawerGroup({ group, index, activePath, onClick, canvasOpen }: {
   group: NavGroup;
   index: number;
   activePath: string | null;
-  onClick: () => void;
+  onClick: (item: NavItem) => (event: React.MouseEvent<HTMLAnchorElement>) => void;
+  canvasOpen: boolean;
 }) {
   const heading = t(group.headingKey);
   const headingId = `nav-group-${index}`;
@@ -314,7 +327,8 @@ function DrawerGroup({ group, index, activePath, onClick }: {
           key={item.to}
           item={item}
           activePath={activePath}
-          onClick={onClick}
+          onClick={onClick(item)}
+          windowOpen={canvasOpen && item.to === CANVAS_NAV_PATH}
         />
       ))}
     </div>
@@ -328,7 +342,18 @@ interface SidebarProps {
 
 export default function Sidebar({ open, onClose }: SidebarProps) {
   const { pathname } = useLocation();
+  const navigate = useNavigate();
   const activePath = findActiveNavPath(pathname, navPaths);
+  // The Canvas entry opens (or focuses) the detached canvas window instead of
+  // leaving this page, and stays highlighted while that window is open.
+  const canvasOpen = useCanvasWindowOpen();
+  const onNavClick = (item: NavItem) => (event: React.MouseEvent<HTMLAnchorElement>) => {
+    if (item.to === CANVAS_NAV_PATH) {
+      event.preventDefault();
+      openCanvasFromPage(pathname, navigate);
+    }
+    onClose();
+  };
   // Only destinations the signed-in account can use; everything when paired.
   const access = navAccessFor(useAuth().session);
   const visibleGroups = navGroups
@@ -393,7 +418,8 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
                   key={item.to}
                   item={item}
                   activePath={activePath}
-                  onClick={onClose}
+                  onClick={onNavClick(item)}
+                  windowOpen={canvasOpen && item.to === CANVAS_NAV_PATH}
                 />
               ))}
             </div>
@@ -419,7 +445,8 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
               group={group}
               index={index}
               activePath={activePath}
-              onClick={onClose}
+              onClick={onNavClick}
+              canvasOpen={canvasOpen}
             />
           ))}
         </nav>

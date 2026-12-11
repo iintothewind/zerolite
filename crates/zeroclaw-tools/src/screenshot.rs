@@ -76,7 +76,13 @@ impl ScreenshotTool {
             });
         }
 
-        let output_path = self.security.workspace_dir.join(&safe_name);
+        // `/tmp/zeroclaw/<agent>/screenshots` when the policy permits it,
+        // otherwise the workspace root.
+        let output_dir = self.security.agent_file_dir(
+            zeroclaw_config::policy::AGENT_TEMP_SCREENSHOTS,
+            &self.security.workspace_dir,
+        );
+        let output_path = output_dir.join(&safe_name);
         let output_str = output_path.to_string_lossy().to_string();
 
         let Some(mut cmd_args) = Self::screenshot_command(&output_str) else {

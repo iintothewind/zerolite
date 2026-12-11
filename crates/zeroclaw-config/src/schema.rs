@@ -5389,8 +5389,19 @@ impl Config {
     /// falls back to `data_dir` for orphan channels (no owning agent enabled).
     #[must_use]
     pub fn channel_workspace_dir(&self, channel_ref: &str) -> PathBuf {
-        self.agent_for_channel(channel_ref)
-            .map_or_else(|| self.data_dir.clone(), |a| self.agent_workspace_dir(a))
+        match self.agent_for_channel(channel_ref) {
+            Some(agent) => {
+                let workspace = self.agent_workspace_dir(agent);
+                // Lets the channel's attachment writer use the agent's temp
+                // directory (`policy::channel_upload_dir`), only when the
+                // agent's own policy permits it.
+                let permitted = crate::policy::SecurityPolicy::for_agent(self, agent)
+                    .is_ok_and(|policy| policy.agent_upload_base(&workspace) != workspace);
+                crate::policy::set_workspace_upload_owner(&workspace, permitted.then_some(agent));
+                workspace
+            }
+            None => self.data_dir.clone(),
+        }
     }
 
     /// Schema-walk: every populated `[channels.<type>.<alias>]` block.

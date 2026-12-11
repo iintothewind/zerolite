@@ -615,7 +615,11 @@ impl WeComWsChannel {
         }
 
         let retention = Duration::from_secs(u64::from(self.cfg.file_retention_days) * 86_400);
-        let root = self.cfg.workspace_dir.join("wecom_ws_files");
+        let root = zeroclaw_config::policy::channel_upload_dir(
+            &self.cfg.workspace_dir,
+            "wecom",
+            "wecom_ws_files",
+        );
         zeroclaw_spawn::spawn!(async move {
             cleanup_inbox_files(root, retention).await;
         });
@@ -1406,7 +1410,11 @@ impl WeComWsChannel {
             ext
         );
 
-        let dir = self.cfg.workspace_dir.join("wecom_ws_files");
+        let dir = zeroclaw_config::policy::channel_upload_dir(
+            &self.cfg.workspace_dir,
+            "wecom",
+            "wecom_ws_files",
+        );
         tokio::fs::create_dir_all(&dir).await.with_context(|| {
             format!(
                 "failed to create WeCom inbox directory: msg_id={} path={}",

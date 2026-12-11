@@ -3444,8 +3444,21 @@ impl SlackChannel {
             .await
             .unwrap_or_else(|_| workspace.to_path_buf());
 
-        let save_dir = workspace.join(SLACK_ATTACHMENT_SAVE_SUBDIR);
+        let save_dir = zeroclaw_config::policy::channel_upload_dir(
+            workspace,
+            "slack",
+            SLACK_ATTACHMENT_SAVE_SUBDIR,
+        );
         tokio::fs::create_dir_all(&save_dir).await?;
+        // The agent temp directory was already checked private (no symlink,
+        // owned by us); only the workspace fallback needs the escape check.
+        let workspace_root = if save_dir.starts_with(workspace) {
+            workspace_root
+        } else {
+            tokio::fs::canonicalize(&save_dir)
+                .await
+                .unwrap_or_else(|_| save_dir.clone())
+        };
         let resolved_save_dir = tokio::fs::canonicalize(&save_dir).await.with_context(|| {
             format!(
                 "failed to resolve Slack attachment save directory: {}",

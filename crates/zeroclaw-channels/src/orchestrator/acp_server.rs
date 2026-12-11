@@ -2324,14 +2324,30 @@ impl AcpServer {
             }
         }
 
-        let prompt = match Self::materialize_prompt(
-            params,
-            if workspace_dir.is_empty() {
-                None
-            } else {
-                Some(Path::new(&workspace_dir))
-            },
-        ) {
+        // Embedded blobs land in `/tmp/zeroclaw/<agent>/uploads` when the
+        // agent's policy permits it, otherwise the session workspace's
+        // `uploads`.
+        let has_blob = params
+            .get("prompt")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part.get("resource")
+                        .and_then(|res| res.get("blob"))
+                        .is_some()
+                })
+            });
+        let upload_base = (!workspace_dir.is_empty()).then(|| {
+            if !has_blob {
+                return std::path::PathBuf::from(&workspace_dir);
+            }
+            zeroclaw_config::policy::agent_upload_base_for(
+                &self.config_snapshot(),
+                &agent_alias,
+                Path::new(&workspace_dir),
+            )
+        });
+        let prompt = match Self::materialize_prompt(params, upload_base.as_deref()) {
             Ok(prompt) => prompt,
             Err(e) => {
                 // Release the reservation we just took so a bad attachment doesn't
@@ -3490,8 +3506,9 @@ impl AcpServer {
         }
     }
 
-    /// Join prompt parts into a string. When `workspace_dir` is set, ACP
-    /// `resource.blob` parts are materialized under `{workspace}/uploads/`.
+    /// Join prompt parts into a string. When `workspace_dir` (the upload
+    /// base) is set, ACP `resource.blob` parts are materialized under
+    /// `{workspace_dir}/uploads/`.
     fn materialize_prompt(
         params: &Value,
         workspace_dir: Option<&Path>,

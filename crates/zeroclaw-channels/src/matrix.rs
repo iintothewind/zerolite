@@ -3447,7 +3447,7 @@ mod inbound {
             );
             return Ok(None);
         };
-        let dir = workspace.join("matrix_files");
+        let dir = zeroclaw_config::policy::channel_upload_dir(workspace, "matrix", "matrix_files");
         std::fs::create_dir_all(&dir).map_err(|e| {
             ::zeroclaw_log::record!(
                 ERROR,

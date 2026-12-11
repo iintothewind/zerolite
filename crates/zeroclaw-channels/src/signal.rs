@@ -1023,7 +1023,11 @@ async fn save_inbound_attachment(
 ) -> anyhow::Result<PathBuf> {
     use tokio::io::AsyncWriteExt as _;
 
-    let dir = workspace.join(SIGNAL_ATTACHMENT_SAVE_SUBDIR);
+    let dir = zeroclaw_config::policy::channel_upload_dir(
+        workspace,
+        "signal",
+        SIGNAL_ATTACHMENT_SAVE_SUBDIR,
+    );
     tokio::fs::create_dir_all(&dir).await?;
     let path = dir.join(format!("{}_{file_name}", Uuid::new_v4()));
     // Streamed through tokio's bounded write buffer; `tokio::fs::write` would

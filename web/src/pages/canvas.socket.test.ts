@@ -47,7 +47,14 @@ const fakeWindow = Object.assign(new EventTarget(), {
   setInterval: (fn: () => void, ms: number) => setInterval(fn, ms),
   clearInterval: (id: ReturnType<typeof setInterval>) => clearInterval(id),
 });
-const fakeDocument = Object.assign(new EventTarget(), { hidden: false });
+const fakeDocument = Object.assign(new EventTarget(), {
+  hidden: false,
+  title: "",
+  documentElement: {},
+});
+Object.assign(globalThis, {
+  getComputedStyle: () => ({ getPropertyValue: () => "" }),
+});
 Object.assign(globalThis, {
   window: fakeWindow,
   document: fakeDocument,
@@ -57,11 +64,17 @@ Object.assign(globalThis, {
 });
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
-globalThis.fetch = async () =>
-  new Response(JSON.stringify({ canvases: [] }), {
+const posted: { url: string; body: string }[] = [];
+globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+  if (init?.method === "POST") {
+    posted.push({ url: String(input), body: String(init.body) });
+    return new Response(null, { status: 204 });
+  }
+  return new Response(JSON.stringify({ canvases: [] }), {
     status: 200,
     headers: { "Content-Type": "application/json" },
   });
+};
 
 const auth = await import("../lib/auth.ts");
 const { default: Canvas } = await import("./Canvas.tsx");
@@ -106,14 +119,13 @@ async function resume(): Promise<void> {
   });
 }
 
-function canvasInput(): ReactTestInstance {
+function canvasPicker(): ReactTestInstance {
   assert.ok(renderer);
-  return renderer.root.find((n) => n.type === "input" && n.props.type === "text");
+  return renderer.root.find((n) => n.type === "select" && n.props.id === "canvas-pick");
 }
 
 async function switchCanvas(id: string): Promise<void> {
-  await act(async () => canvasInput().props.onChange({ target: { value: id } }));
-  await act(async () => canvasInput().props.onKeyDown({ key: "Enter" }));
+  await act(async () => canvasPicker().props.onChange({ target: { value: id } }));
 }
 
 beforeEach(() => {
@@ -263,4 +275,38 @@ test("unmount closes the socket and cancels a pending reconnect", async () => {
   await resume();
   await pastRetry();
   assert.equal(sockets(), 1);
+});
+
+test("an eval request on a non-html frame is answered with an explicit error", async () => {
+  posted.length = 0;
+  await mountCanvas();
+  await openLast();
+  const frame = {
+    frame_id: "f1",
+    content_type: "svg",
+    content: "<svg/>",
+    timestamp: new Date(0).toISOString(),
+  };
+  await act(async () => {
+    last().onmessage?.({ data: JSON.stringify({ type: "frame", canvas_id: "default", frame }) });
+  });
+  assert.ok(renderer);
+  const iframe = renderer.root.find((n) => n.type === "iframe");
+  await act(async () => iframe.props.onLoad());
+  await act(async () => {
+    last().onmessage?.({
+      data: JSON.stringify({
+        type: "control",
+        canvas_id: "default",
+        request: { request_id: "r1", kind: "eval", expression: "1" },
+      }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+  assert.equal(posted.length, 1);
+  assert.match(posted[0]!.url, /\/api\/canvas\/default\/result$/);
+  const body = JSON.parse(posted[0]!.body);
+  assert.equal(body.request_id, "r1");
+  assert.equal(body.payload, undefined);
+  assert.match(body.error, /not scriptable/);
 });

@@ -24,7 +24,8 @@
   the old marker called bytes "characters". The tiny-budget overlap branch
   keeps its plain prefix cut with no marker.
 - **R3 — Where spills go.** First choice is
-  `<temp_dir>/zeroclaw/tool-output/<alias>` (`tool_output_spill_dir`; the
+  `<temp_dir>/zeroclaw/<alias>/tool-output` (`tool_output_spill_dir`, the
+  `tool-output/` kind of the agent temp directory, `agent-temp-dir.md`; the
   alias keeps only `[A-Za-z0-9_-]`, everything else becomes `_`). Fallback is
   `<agent workspace>/tool-output/`, which gets a `.gitignore` of `*`. A
   directory is used only when it is a real directory (not a symlink) owned by

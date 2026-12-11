@@ -61,7 +61,7 @@ pub use zeroclaw_tools::browser_delegate::BrowserDelegateTool;
 pub use zeroclaw_tools::browser_open::BrowserOpenTool;
 pub use zeroclaw_tools::calculator::CalculatorTool;
 pub use zeroclaw_tools::canvas::{ALLOWED_CONTENT_TYPES, MAX_CONTENT_SIZE};
-pub use zeroclaw_tools::canvas::{CanvasStore, CanvasTool};
+pub use zeroclaw_tools::canvas::{CanvasEvent, CanvasStore, CanvasTool, ResolveError};
 pub use zeroclaw_tools::channel_room::ChannelRoomTool;
 #[cfg(feature = "tool-claude-code")]
 pub use zeroclaw_tools::claude_code::ClaudeCodeTool;
@@ -2359,7 +2359,12 @@ fn all_tools_with_runtime_on_thread(
     register_tool!("weather", Arc::new(WeatherTool::new()));
     register_tool!(
         "canvas",
-        Arc::new(CanvasTool::new(canvas_store.unwrap_or_default()))
+        Arc::new(
+            CanvasTool::new(canvas_store.unwrap_or_default())
+                .with_default_canvas(agent_alias)
+                .with_screenshot_dir(workspace_dir.join("canvas_screenshots"))
+                .with_screenshot_policy(security.clone())
+        )
     );
     register_tool!("TodoWrite", Arc::new(TodoWriteTool::new()));
 

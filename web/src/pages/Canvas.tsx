@@ -1,13 +1,15 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { usePolling } from '@/hooks/usePolling';
-import { Monitor, Trash2, History, RefreshCw } from 'lucide-react';
+import { Monitor, Trash2, History, RefreshCw, Camera, ScanLine, X, Send, AlertTriangle } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { basePath } from '@/lib/basePath';
 import { AUTH_EVENTS, getToken } from '@/lib/auth';
 import { routeSessionClose } from '@/lib/ws';
-import { Badge, Button, Card, PageHeader } from '@/components/ui';
+import { Badge, Button } from '@/components/ui';
 import { t } from '@/lib/i18n';
-import { canvasHtmlDocument } from './canvasHtmlDocument';
+import { lastCanvas, onCanvasMessage, postCanvasMessage, rememberCanvas } from '@/lib/canvasWindow';
+import { canvasHtmlDocument, type CanvasBridgeOp, type CanvasBridgeReply, type CanvasBridgeRequest } from './canvasHtmlDocument';
+import { rasterizeDocument, type RasterCrop } from './canvasRaster';
 
 interface CanvasFrame {
   frame_id: string;
@@ -16,34 +18,85 @@ interface CanvasFrame {
   timestamp: string;
 }
 
+interface CanvasControl {
+  request_id: string;
+  kind: 'eval' | 'screenshot';
+  expression?: string;
+}
+
 interface WsCanvasMessage {
   type: string;
   canvas_id: string;
   frame?: CanvasFrame;
+  request?: CanvasControl;
+  missed_frames?: number;
+}
+
+// Must match the gateway's screenshot gate (zeroclaw-tools canvas.rs).
+const MAX_SCREENSHOT_EDGE = 1600;
+const MAX_SCREENSHOT_BYTES = 512 * 1024;
+// Tallest html document captured for the agent, CSS px.
+const MAX_CAPTURE_HEIGHT = 4000;
+const EVAL_BRIDGE_TIMEOUT_MS = 9000;
+const CAPTURE_BRIDGE_TIMEOUT_MS = 18000;
+// The capture indicator stays up at least this long so the user notices it.
+const CAPTURE_PILL_MIN_MS = 1500;
+const REGION_ACK_TIMEOUT_MS = 2000;
+
+function initialCanvasId(): string {
+  const fromUrl = new URLSearchParams(window.location.search ?? '').get('canvas')?.trim();
+  return fromUrl || lastCanvas() || 'default';
+}
+
+function popupWasBlocked(): boolean {
+  return new URLSearchParams(window.location.search ?? '').get('blocked') === '1';
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function dataUrlToBlob(dataUrl: string): Blob {
+  const comma = dataUrl.indexOf(',');
+  const mime = /^data:([^;,]+)/.exec(dataUrl)?.[1] ?? 'image/jpeg';
+  const binary = atob(dataUrl.slice(comma + 1));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new Blob([bytes], { type: mime });
 }
 
 export default function Canvas() {
-  const [canvasId, setCanvasId] = useState('default');
-  const [canvasIdInput, setCanvasIdInput] = useState('default');
+  const [canvasId, setCanvasId] = useState(initialCanvasId);
   const [currentFrame, setCurrentFrame] = useState<CanvasFrame | null>(null);
   const [history, setHistory] = useState<CanvasFrame[]>([]);
   const [connected, setConnected] = useState(false);
-  const [showHistory, setShowHistory] = useState(false);
+  const [lagged, setLagged] = useState(0);
+  const [showHistory, setShowHistory] = useState(true);
   const [canvasList, setCanvasList] = useState<string[]>([]);
   const [clearArmed, setClearArmed] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ tone: 'error' | 'ok'; text: string } | null>(null);
+  const [capturing, setCapturing] = useState(false);
+  const [blocked, setBlocked] = useState(popupWasBlocked);
   const wsRef = useRef<WebSocket | null>(null);
   const armTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const errorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  // Newest frame from the server: what eval/screenshot act on, even while the
+  // user is looking at an earlier frame from history.
+  const liveFrameRef = useRef<CanvasFrame | null>(null);
+  const displayedFrameRef = useRef<CanvasFrame | null>(null);
+  const loadedFrameIdRef = useRef<string | null>(null);
+  const loadWaitersRef = useRef<Array<() => void>>([]);
+  const canvasIdRef = useRef(canvasId);
+  canvasIdRef.current = canvasId;
+  displayedFrameRef.current = currentFrame;
 
-  // Surface an action failure inline; auto-clears after a few seconds.
-  const showActionError = useCallback((message: string) => {
-    setActionError(message);
-    if (errorTimerRef.current) clearTimeout(errorTimerRef.current);
-    errorTimerRef.current = setTimeout(() => setActionError(null), 5000);
+  const showNotice = useCallback((tone: 'error' | 'ok', text: string) => {
+    setNotice({ tone, text });
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = setTimeout(() => setNotice(null), 5000);
   }, []);
 
-  // Disarm the Clear confirm and cancel its pending timeout.
   const disarmClear = useCallback(() => {
     if (armTimerRef.current) {
       clearTimeout(armTimerRef.current);
@@ -52,15 +105,163 @@ export default function Canvas() {
     setClearArmed(false);
   }, []);
 
-  // Cancel any pending timers on unmount.
   useEffect(() => {
     return () => {
       if (armTimerRef.current) clearTimeout(armTimerRef.current);
-      if (errorTimerRef.current) clearTimeout(errorTimerRef.current);
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
     };
   }, []);
 
-  // Build WebSocket URL for canvas
+  // Tell chat tabs this window is open (the sidebar highlights its entry).
+  useEffect(() => {
+    postCanvasMessage({ type: 'open', canvasId });
+    const off = onCanvasMessage((message) => {
+      if (message.type === 'ping') postCanvasMessage({ type: 'open', canvasId: canvasIdRef.current });
+    });
+    const onHide = () => postCanvasMessage({ type: 'closed' });
+    window.addEventListener('pagehide', onHide);
+    return () => {
+      off();
+      window.removeEventListener('pagehide', onHide);
+    };
+  }, [canvasId]);
+
+  useEffect(() => {
+    const previous = document.title;
+    document.title = `${canvasId} · ${t('canvas.title')} — ZeroClaw`;
+    return () => {
+      document.title = previous;
+    };
+  }, [canvasId]);
+
+  // ── Frame loading ─────────────────────────────────────────────────────────
+  const markLoaded = useCallback(() => {
+    loadedFrameIdRef.current = displayedFrameRef.current?.frame_id ?? null;
+    const waiters = loadWaitersRef.current;
+    loadWaitersRef.current = [];
+    waiters.forEach((resolve) => resolve());
+  }, []);
+
+  /** Show `frame` (if it is not already shown) and wait until its document loaded. */
+  const showLoaded = useCallback(async (frame: CanvasFrame): Promise<void> => {
+    if (displayedFrameRef.current?.frame_id !== frame.frame_id) setCurrentFrame(frame);
+    const deadline = Date.now() + 5000;
+    while (loadedFrameIdRef.current !== frame.frame_id) {
+      if (Date.now() > deadline) throw new Error('the canvas frame did not finish loading');
+      await new Promise<void>((resolve) => {
+        loadWaitersRef.current.push(resolve);
+        setTimeout(resolve, 250);
+      });
+    }
+  }, []);
+
+  // ── Bridge into the html frame ────────────────────────────────────────────
+  const bridgeCall = useCallback(
+    (request: CanvasBridgeOp, timeoutMs: number): Promise<string> => {
+      const target = iframeRef.current?.contentWindow;
+      if (!target) return Promise.reject(new Error('the canvas frame is not available'));
+      const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+      return new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          window.removeEventListener('message', onMessage);
+          reject(new Error('the canvas frame did not answer'));
+        }, timeoutMs);
+        function onMessage(event: MessageEvent) {
+          const data = event.data as CanvasBridgeReply | null;
+          if (event.source !== target || !data || data.__zcCanvas !== 1 || data.id !== id) return;
+          clearTimeout(timer);
+          window.removeEventListener('message', onMessage);
+          if (data.ok) resolve(data.value ?? '');
+          else reject(new Error(data.error || 'the canvas frame reported an error'));
+        }
+        window.addEventListener('message', onMessage);
+        // The sandboxed frame has an opaque origin, so no narrower target fits.
+        const message: CanvasBridgeRequest = { __zcCanvas: 1, id, ...request };
+        target.postMessage(message, '*');
+      });
+    },
+    [],
+  );
+
+  /** Rasterize the shown frame (optionally a crop of its viewport) to a JPEG data URI. */
+  const captureShown = useCallback(
+    async (frame: CanvasFrame, crop: RasterCrop | null): Promise<string> => {
+      if (frame.content_type === 'html') {
+        return bridgeCall(
+          {
+            op: 'capture',
+            crop,
+            maxEdge: MAX_SCREENSHOT_EDGE,
+            maxBytes: MAX_SCREENSHOT_BYTES,
+            maxHeight: MAX_CAPTURE_HEIGHT,
+          },
+          CAPTURE_BRIDGE_TIMEOUT_MS,
+        );
+      }
+      // Non-scriptable frames: rasterize a parsed copy here. It never runs
+      // script — an SVG-as-image cannot.
+      const iframe = iframeRef.current;
+      const srcdoc = iframe?.getAttribute('srcdoc');
+      if (!iframe || !srcdoc) throw new Error('the canvas frame is not available');
+      const doc = new DOMParser().parseFromString(srcdoc, 'text/html');
+      const background =
+        getComputedStyle(document.documentElement).getPropertyValue('--pc-bg-base').trim() || '#1e1e24';
+      const result = await rasterizeDocument(doc, {
+        width: iframe.clientWidth,
+        height: iframe.clientHeight,
+        crop,
+        background,
+        maxEdge: MAX_SCREENSHOT_EDGE,
+        maxBytes: MAX_SCREENSHOT_BYTES,
+        pixelRatio: window.devicePixelRatio || 1,
+      });
+      return result.dataUrl;
+    },
+    [bridgeCall],
+  );
+
+  // ── Agent requests (eval / screenshot) ────────────────────────────────────
+  const handleControl = useCallback(
+    async (id: string, request: CanvasControl) => {
+      let payload: string | undefined;
+      let error: string | undefined;
+      const started = Date.now();
+      if (request.kind === 'screenshot') setCapturing(true);
+      try {
+        const live = liveFrameRef.current;
+        if (!live) throw new Error('the canvas is empty');
+        await showLoaded(live);
+        if (request.kind === 'eval') {
+          if (live.content_type !== 'html') {
+            throw new Error(
+              `content_type '${live.content_type}' is not scriptable; use snapshot to read its source`,
+            );
+          }
+          payload = await bridgeCall({ op: 'eval', expression: request.expression ?? '' }, EVAL_BRIDGE_TIMEOUT_MS);
+        } else {
+          payload = await captureShown(live, null);
+        }
+      } catch (err) {
+        error = errorText(err);
+      } finally {
+        if (request.kind === 'screenshot') {
+          const wait = Math.max(0, CAPTURE_PILL_MIN_MS - (Date.now() - started));
+          setTimeout(() => setCapturing(false), wait);
+        }
+      }
+      try {
+        await apiFetch(`/api/canvas/${encodeURIComponent(id)}/result`, {
+          method: 'POST',
+          body: JSON.stringify({ request_id: request.request_id, payload, error }),
+        });
+      } catch {
+        // 409: another open viewer answered first. Nothing to do either way.
+      }
+    },
+    [bridgeCall, captureShown, showLoaded],
+  );
+
+  // ── Socket ────────────────────────────────────────────────────────────────
   const getWsUrl = useCallback((id: string) => {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const base = basePath || '';
@@ -91,6 +292,7 @@ export default function Canvas() {
     ws.onopen = () => {
       opened = true;
       setConnected(true);
+      setLagged(0);
     };
     ws.onclose = (event: CloseEvent) => {
       setConnected(false);
@@ -110,26 +312,33 @@ export default function Canvas() {
     ws.onerror = () => setConnected(false);
 
     ws.onmessage = (event) => {
+      if (wsRef.current !== ws) return;
+      let msg: WsCanvasMessage;
       try {
-        const msg: WsCanvasMessage = JSON.parse(event.data);
-        if (msg.type === 'frame' && msg.frame) {
-          if (msg.frame.content_type === 'clear') {
-            setCurrentFrame(null);
-            setHistory([]);
-          } else {
-            setCurrentFrame(msg.frame);
-            setHistory((prev) => [...prev.slice(-49), msg.frame!]);
-          }
-        }
+        msg = JSON.parse(event.data);
       } catch {
-        // ignore parse errors
+        return;
+      }
+      if (msg.type === 'frame' && msg.frame) {
+        if (msg.frame.content_type === 'clear') {
+          liveFrameRef.current = null;
+          setCurrentFrame(null);
+          setHistory([]);
+        } else {
+          liveFrameRef.current = msg.frame;
+          setCurrentFrame(msg.frame);
+          setHistory((prev) => [...prev.slice(-49), msg.frame!]);
+        }
+      } else if (msg.type === 'control' && msg.request) {
+        void handleControl(id, msg.request);
+      } else if (msg.type === 'lagged') {
+        setLagged((n) => n + (msg.missed_frames ?? 0));
       }
     };
 
     wsRef.current = ws;
-  }, [getWsUrl]);
+  }, [getWsUrl, handleControl]);
 
-  // Connect on mount and when canvasId changes
   useEffect(() => {
     connectWs(canvasId);
     return () => {
@@ -160,13 +369,18 @@ export default function Canvas() {
     }
   }, 5000);
 
+  const canvasOptions = useMemo(
+    () => Array.from(new Set([canvasId, ...canvasList])).sort(),
+    [canvasId, canvasList],
+  );
+
   // Build srcdoc HTML for the iframe — avoids needing allow-same-origin to
   // access contentDocument.  Content types that don't need scripts get a
   // restrictive CSP meta tag; only the explicit `html` content type can
   // execute scripts inside the opaque-origin sandbox.  Every other content
-  // type — including `eval` and any unrecognised type — renders an inert
-  // no-script document, so a previous frame's srcdoc can never remain
-  // visible or active across a content_type transition.
+  // type — including any unrecognised type — renders an inert no-script
+  // document, so a previous frame's srcdoc can never remain visible or active
+  // across a content_type transition.
   const srcdoc = useMemo(() => {
     if (!currentFrame) return undefined;
 
@@ -185,17 +399,10 @@ export default function Canvas() {
     const noScriptCsp =
       '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; script-src \'none\'; object-src \'none\'">';
 
-    // Inert placeholder document.  Used for `eval` (where iframe rendering
-    // is intentionally a no-op and execution happens out of band) and as
-    // the deny-by-default fallback for any unrecognised content_type.
-    // Replacing the previous srcdoc with this guarantees that stale frame
-    // content cannot retain capability across a transition.
+    // Inert placeholder document: the deny-by-default fallback for any
+    // unrecognised content_type.
     const inertDoc =
       `<!DOCTYPE html><html><head>${noScriptCsp}</head><body style="margin:0;background:${bgBase};"></body></html>`;
-
-    if (currentFrame.content_type === 'eval') {
-      return inertDoc;
-    }
 
     if (currentFrame.content_type === 'svg') {
       // Strip active SVG elements (<script>, <foreignObject>, <animate*>, <set>, <handler>)
@@ -233,26 +440,35 @@ export default function Canvas() {
     return inertDoc;
   }, [currentFrame]);
 
-  const handleSwitchCanvas = () => {
-    const next = canvasIdInput.trim();
-    if (!next) return;
-    setActionError(null);
+  // ── Actions ───────────────────────────────────────────────────────────────
+  const switchCanvas = (next: string) => {
+    const id = next.trim();
+    if (!id || id === canvasId) return;
+    setNotice(null);
     disarmClear();
+    setRegionMode(false);
+    rememberCanvas(id);
     try {
-      setCanvasId(next);
-      setCurrentFrame(null);
-      setHistory([]);
-    } catch (err) {
-      showActionError(`${t('canvas.switch_failed')}${err instanceof Error ? err.message : t('canvas.unknown_error')}`);
+      const url = new URL(window.location.href);
+      url.searchParams.set('canvas', id);
+      url.searchParams.delete('blocked');
+      window.history.replaceState(window.history.state, '', url);
+    } catch {
+      // no history API (tests): the state change alone is enough.
     }
+    liveFrameRef.current = null;
+    setCanvasId(id);
+    setCurrentFrame(null);
+    setHistory([]);
+    setLagged(0);
   };
 
   const handleReconnect = () => {
-    setActionError(null);
+    setNotice(null);
     try {
       connectWs(canvasId);
     } catch (err) {
-      showActionError(`${t('canvas.reconnect_failed')}${err instanceof Error ? err.message : t('canvas.unknown_error')}`);
+      showNotice('error', `${t('canvas.reconnect_failed')}${errorText(err)}`);
     }
   };
 
@@ -261,7 +477,7 @@ export default function Canvas() {
   // that window performs the destructive DELETE.
   const handleClear = async () => {
     if (!clearArmed) {
-      setActionError(null);
+      setNotice(null);
       setClearArmed(true);
       if (armTimerRef.current) clearTimeout(armTimerRef.current);
       armTimerRef.current = setTimeout(() => {
@@ -276,141 +492,307 @@ export default function Canvas() {
       await apiFetch(`/api/canvas/${encodeURIComponent(canvasId)}`, {
         method: 'DELETE',
       });
+      liveFrameRef.current = null;
       setCurrentFrame(null);
       setHistory([]);
     } catch (err) {
-      showActionError(`${t('canvas.clear_failed')}${err instanceof Error ? err.message : t('canvas.unknown_error')}`);
+      showNotice('error', `${t('canvas.clear_failed')}${errorText(err)}`);
     }
   };
 
-  const handleSelectHistoryFrame = (frame: CanvasFrame) => {
-    setCurrentFrame(frame);
+  // ── Region selection ──────────────────────────────────────────────────────
+  const [regionMode, setRegionMode] = useState(false);
+  const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
+  const [selection, setSelection] = useState<RasterCrop | null>(null);
+  const [sending, setSending] = useState(false);
+
+  const exitRegionMode = () => {
+    setRegionMode(false);
+    setDragStart(null);
+    setSelection(null);
   };
 
-  return (
-    <div className="p-6 space-y-4 h-full flex flex-col">
-      <PageHeader
-        title={
-          <span className="inline-flex items-center gap-2.5">
-            <Monitor className="h-5 w-5 text-pc-accent" />
-            {t('canvas.title')}
-            <Badge tone={connected ? 'ok' : 'error'}>
-              {connected ? t('canvas.connected') : t('canvas.disconnected')}
-            </Badge>
-          </span>
-        }
-        actions={
-          <>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => setShowHistory(!showHistory)}
-              title={t('canvas.toggle_history')}
-              aria-pressed={showHistory}
-            >
-              <History className="h-4 w-4" />
-            </Button>
-            <Button
-              variant={clearArmed ? 'danger' : 'ghost'}
-              size="sm"
-              onClick={handleClear}
-              onBlur={disarmClear}
-              title={clearArmed ? t('canvas.confirm_clear') : t('canvas.clear_canvas')}
-              aria-label={clearArmed ? t('canvas.confirm_clear_canvas') : t('canvas.clear_canvas')}
-            >
-              <Trash2 className="h-4 w-4" />
-              {clearArmed && <span className="text-xs">{t('canvas.confirm_clear_prompt')}</span>}
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={handleReconnect}
-              title={t('canvas.reconnect')}
-            >
-              <RefreshCw className="h-4 w-4" />
-            </Button>
-          </>
-        }
-      />
+  const pointIn = (event: React.PointerEvent<HTMLDivElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(rect.width, event.clientX - rect.left)),
+      y: Math.max(0, Math.min(rect.height, event.clientY - rect.top)),
+    };
+  };
 
-      {/* Inline action error — surfaces failures from clear / reconnect / switch */}
-      {actionError && (
+  const onRegionDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (sending) return;
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    const p = pointIn(event);
+    setDragStart(p);
+    setSelection({ x: p.x, y: p.y, w: 0, h: 0 });
+  };
+  const onRegionMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragStart) return;
+    const p = pointIn(event);
+    setSelection({
+      x: Math.min(dragStart.x, p.x),
+      y: Math.min(dragStart.y, p.y),
+      w: Math.abs(p.x - dragStart.x),
+      h: Math.abs(p.y - dragStart.y),
+    });
+  };
+  const onRegionUp = () => {
+    setDragStart(null);
+    setSelection((s) => (s && s.w >= 8 && s.h >= 8 ? s : null));
+  };
+
+  const sendRegion = async () => {
+    const frame = displayedFrameRef.current;
+    if (!frame || !selection) return;
+    setSending(true);
+    try {
+      await showLoaded(frame);
+      const dataUrl = await captureShown(frame, selection);
+      const image = dataUrlToBlob(dataUrl);
+      const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+      const acked = await new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => {
+          off();
+          resolve(false);
+        }, REGION_ACK_TIMEOUT_MS);
+        const off = onCanvasMessage((message) => {
+          if (message.type === 'region-ack' && message.id === id) {
+            clearTimeout(timer);
+            off();
+            resolve(true);
+          }
+        });
+        postCanvasMessage({
+          type: 'region',
+          id,
+          canvasId,
+          image,
+          width: Math.round(selection.w),
+          height: Math.round(selection.h),
+        });
+      });
+      if (acked) {
+        showNotice('ok', t('canvas.region_sent').replace('{agent}', canvasId));
+        exitRegionMode();
+      } else {
+        showNotice('error', t('canvas.region_no_chat').replace('{agent}', canvasId));
+      }
+    } catch (err) {
+      showNotice('error', `${t('canvas.region_failed')}${errorText(err)}`);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const isLive = !!currentFrame && currentFrame.frame_id === liveFrameRef.current?.frame_id;
+
+  // ── Render ────────────────────────────────────────────────────────────────
+  return (
+    <div className="h-dvh flex flex-col bg-pc-base text-pc-text">
+      <div className="flex items-center gap-2 flex-wrap min-h-10 px-3 py-1.5 border-b border-pc-border bg-pc-surface text-xs">
+        <Monitor className="h-4 w-4 text-pc-accent shrink-0" aria-hidden="true" />
+        <label htmlFor="canvas-pick" className="text-pc-text-muted">
+          {t('canvas.select_canvas')}
+        </label>
+        <select
+          id="canvas-pick"
+          value={canvasId}
+          onChange={(e) => switchCanvas(e.target.value)}
+          className="h-7 px-2 rounded-[var(--radius-md)] font-mono text-xs border border-pc-border bg-pc-input text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40"
+        >
+          {canvasOptions.map((id) => (
+            <option key={id} value={id}>
+              {id}
+            </option>
+          ))}
+        </select>
+        <Badge tone={connected ? 'ok' : 'error'}>
+          {connected ? t('canvas.connected') : t('canvas.disconnected')}
+        </Badge>
+        {lagged > 0 && (
+          <Badge tone="warn">{t('canvas.lagged').replace('{n}', String(lagged))}</Badge>
+        )}
+        {capturing && (
+          <span
+            role="status"
+            className="inline-flex items-center gap-1.5 h-6 px-2.5 rounded-full font-medium border border-orange-500/40 bg-orange-500/15 text-orange-300"
+          >
+            <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+            {t('canvas.capturing')}
+          </span>
+        )}
+        <span className="ml-auto text-pc-text-muted">
+          {currentFrame && (
+            <>
+              {currentFrame.content_type}
+              {' · '}
+              <span className="font-mono text-pc-text-secondary">{currentFrame.frame_id.substring(0, 8)}</span>
+              {' · '}
+              {new Date(currentFrame.timestamp).toLocaleTimeString()}
+              {!isLive && <span className="ml-2 text-status-warning">{t('canvas.history_frame')}</span>}
+            </>
+          )}
+        </span>
+        <Button
+          variant={regionMode ? 'primary' : 'ghost'}
+          size="sm"
+          onClick={() => (regionMode ? exitRegionMode() : setRegionMode(true))}
+          disabled={!currentFrame}
+          aria-pressed={regionMode}
+          title={t('canvas.select_region')}
+        >
+          <ScanLine className="h-4 w-4" />
+          <span>{t('canvas.select_region')}</span>
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => setShowHistory(!showHistory)}
+          title={t('canvas.toggle_history')}
+          aria-label={t('canvas.toggle_history')}
+          aria-pressed={showHistory}
+        >
+          <History className="h-4 w-4" />
+        </Button>
+        <Button
+          variant={clearArmed ? 'danger' : 'ghost'}
+          size="sm"
+          onClick={handleClear}
+          onBlur={disarmClear}
+          title={clearArmed ? t('canvas.confirm_clear') : t('canvas.clear_canvas')}
+          aria-label={clearArmed ? t('canvas.confirm_clear_canvas') : t('canvas.clear_canvas')}
+        >
+          <Trash2 className="h-4 w-4" />
+          {clearArmed && <span className="text-xs">{t('canvas.confirm_clear_prompt')}</span>}
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={handleReconnect}
+          title={t('canvas.reconnect')}
+          aria-label={t('canvas.reconnect')}
+        >
+          <RefreshCw className="h-4 w-4" />
+        </Button>
+      </div>
+
+      {blocked && (
         <div
           role="alert"
-          className="flex items-center gap-2 px-3 py-2 rounded-[var(--radius-md)] text-xs border border-status-error/25 bg-status-error/10 text-status-error"
+          className="flex items-start gap-2 mx-3 mt-2 px-3 py-2 rounded-[var(--radius-md)] text-xs border border-status-warning/35 bg-status-warning/10 text-status-warning"
         >
-          {actionError}
+          <AlertTriangle className="h-4 w-4 shrink-0 mt-px" aria-hidden="true" />
+          <span className="flex-1">{t('canvas.popup_blocked')}</span>
+          <button
+            type="button"
+            className="underline"
+            onClick={() => window.history.back()}
+          >
+            {t('canvas.back_to_chat')}
+          </button>
+          <button type="button" aria-label={t('canvas.dismiss')} onClick={() => setBlocked(false)}>
+            <X className="h-4 w-4" />
+          </button>
         </div>
       )}
 
-      <div className="flex items-center gap-2 flex-wrap">
-        <input
-          type="text"
-          value={canvasIdInput}
-          onChange={(e) => setCanvasIdInput(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && handleSwitchCanvas()}
-          placeholder={t('canvas.canvas_id_placeholder')}
-          className="h-9 px-3 rounded-[var(--radius-md)] text-sm border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-faint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40 focus-visible:border-pc-accent/40"
-        />
-        <Button size="md" onClick={handleSwitchCanvas}>
-          {t('canvas.switch')}
-        </Button>
-        {canvasList.length > 0 && (
-          <div className="flex items-center gap-1.5 ml-2 flex-wrap">
-            <span className="text-xs text-pc-text-muted">{t('canvas.active')}</span>
-            {canvasList.map((id) => {
-              const active = id === canvasId;
-              return (
-                <button
-                  key={id}
-                  onClick={() => {
-                    setCanvasIdInput(id);
-                    setCanvasId(id);
-                    setCurrentFrame(null);
-                    setHistory([]);
-                  }}
-                  className={[
-                    'px-2 py-1 rounded-[var(--radius-sm)] text-xs font-mono border transition-colors',
-                    active
-                      ? 'bg-pc-accent/10 text-pc-accent border-pc-accent/30'
-                      : 'bg-pc-elevated text-pc-text-muted border-pc-border hover:text-pc-text hover:border-pc-border-strong',
-                  ].join(' ')}
-                >
-                  {id}
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </div>
+      {notice && (
+        <div
+          role={notice.tone === 'error' ? 'alert' : 'status'}
+          className={[
+            'mx-3 mt-2 px-3 py-2 rounded-[var(--radius-md)] text-xs border',
+            notice.tone === 'error'
+              ? 'border-status-error/25 bg-status-error/10 text-status-error'
+              : 'border-status-success/25 bg-status-success/10 text-status-success',
+          ].join(' ')}
+        >
+          {notice.text}
+        </div>
+      )}
 
-      <div className="flex-1 flex gap-4 min-h-0">
-        <div className="flex-1 rounded-[var(--radius-lg)] border border-pc-border bg-pc-base overflow-hidden shadow-[var(--pc-shadow-sm)]">
+      <div className="flex-1 flex min-h-0">
+        <div className="relative flex-1 min-w-0 bg-pc-base">
           {currentFrame ? (
             <iframe
+              ref={iframeRef}
               sandbox={currentFrame.content_type === 'html' ? 'allow-scripts' : ''}
               srcDoc={srcdoc}
+              onLoad={markLoaded}
               className="w-full h-full border-0"
               title={`${t('canvas.iframe_title_prefix')}${canvasId}`}
               style={{ background: 'var(--pc-bg-base)' }}
             />
           ) : (
             <div className="flex items-center justify-center h-full">
-              <div className="text-center">
+              <div className="text-center max-w-sm px-4">
                 <Monitor className="h-12 w-12 mx-auto mb-3 text-pc-text-faint" />
                 <p className="text-sm text-pc-text-muted">
                   {t('canvas.waiting_prefix')} <span className="font-mono text-pc-text-secondary">"{canvasId}"</span>
                 </p>
-                <p className="text-xs mt-1 text-pc-text-faint">
-                  {t('canvas.waiting_hint')}
-                </p>
+                <p className="text-xs mt-1 text-pc-text-faint">{t('canvas.waiting_hint')}</p>
               </div>
+            </div>
+          )}
+
+          {regionMode && currentFrame && (
+            <div
+              className="absolute inset-0 cursor-crosshair select-none touch-none"
+              onPointerDown={onRegionDown}
+              onPointerMove={onRegionMove}
+              onPointerUp={onRegionUp}
+              aria-label={t('canvas.region_hint')}
+            >
+              {!selection && (
+                <div className="absolute inset-0 bg-slate-900/35 flex items-start justify-center pt-6 pointer-events-none">
+                  <span className="px-3 py-1.5 rounded-[var(--radius-md)] text-xs bg-pc-elevated text-pc-text border border-pc-border">
+                    {t('canvas.region_hint')}
+                  </span>
+                </div>
+              )}
+              {selection && (
+                <>
+                  <div
+                    className="absolute border-2 border-pc-accent pointer-events-none"
+                    style={{
+                      left: selection.x,
+                      top: selection.y,
+                      width: selection.w,
+                      height: selection.h,
+                      boxShadow: '0 0 0 9999px rgba(15,23,42,0.45)',
+                    }}
+                  >
+                    <span className="absolute -top-6 -left-0.5 px-1.5 py-0.5 rounded text-[11px] font-mono bg-pc-accent text-slate-900">
+                      {Math.round(selection.w)} × {Math.round(selection.h)}
+                    </span>
+                  </div>
+                  {!dragStart && (
+                    <div
+                      className="absolute flex gap-1.5"
+                      style={{
+                        left: Math.max(0, selection.x + selection.w - 220),
+                        top: selection.y + selection.h + 8,
+                      }}
+                      onPointerDown={(e) => e.stopPropagation()}
+                    >
+                      <Button variant="ghost" size="sm" onClick={exitRegionMode} disabled={sending} className="bg-pc-elevated">
+                        <X className="h-4 w-4" />
+                        {t('canvas.region_cancel')}
+                      </Button>
+                      <Button variant="primary" size="sm" onClick={sendRegion} disabled={sending}>
+                        <Send className="h-4 w-4" />
+                        {sending ? t('canvas.region_sending') : t('canvas.region_send')}
+                      </Button>
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           )}
         </div>
 
         {showHistory && (
-          <Card padded={false} className="w-64 overflow-y-auto">
+          <aside className="w-64 shrink-0 overflow-y-auto border-l border-pc-border bg-pc-surface">
             <div className="px-3 py-2 border-b border-pc-border text-[11px] font-medium uppercase tracking-wide text-pc-text-faint sticky top-0 bg-pc-surface">
               {t('canvas.frame_history')} ({history.length})
             </div>
@@ -423,7 +805,7 @@ export default function Canvas() {
                   return (
                     <button
                       key={frame.frame_id}
-                      onClick={() => handleSelectHistoryFrame(frame)}
+                      onClick={() => setCurrentFrame(frame)}
                       className={[
                         'w-full text-left px-2 py-1.5 rounded-[var(--radius-sm)] text-xs transition-colors border',
                         active
@@ -432,12 +814,8 @@ export default function Canvas() {
                       ].join(' ')}
                     >
                       <div className="flex items-center justify-between">
-                        <span className="font-mono truncate text-pc-accent">
-                          {frame.content_type}
-                        </span>
-                        <span className="text-pc-text-muted">
-                          {new Date(frame.timestamp).toLocaleTimeString()}
-                        </span>
+                        <span className="font-mono truncate text-pc-accent">{frame.content_type}</span>
+                        <span className="text-pc-text-muted">{new Date(frame.timestamp).toLocaleTimeString()}</span>
                       </div>
                       <div className="truncate mt-0.5 text-[0.65rem] text-pc-text-muted">
                         {frame.content.substring(0, 60)}
@@ -448,20 +826,9 @@ export default function Canvas() {
                 })}
               </div>
             )}
-          </Card>
+          </aside>
         )}
       </div>
-
-      {currentFrame && (
-        <div className="flex items-center justify-between px-3 py-2 rounded-[var(--radius-md)] text-xs bg-pc-elevated border border-pc-border text-pc-text-muted">
-          <span>
-            {t('canvas.type_label')} <span className="font-mono text-pc-text-secondary">{currentFrame.content_type}</span>
-            <span className="mx-2 text-pc-text-faint">|</span>
-            {t('canvas.frame_label')} <span className="font-mono text-pc-text-secondary">{currentFrame.frame_id.substring(0, 8)}</span>
-          </span>
-          <span>{new Date(currentFrame.timestamp).toLocaleString()}</span>
-        </div>
-      )}
     </div>
   );
 }

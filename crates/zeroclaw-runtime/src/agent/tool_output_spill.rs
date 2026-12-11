@@ -81,30 +81,12 @@ impl ToolOutputSpill<'_> {
         Ok(path)
     }
 
-    /// Create `dir` and check it is safe and readable for the agent: on unix a
-    /// real directory (not a symlink) owned by this process's effective uid,
-    /// tightened to 0700; on every platform readable under the policy, so the
-    /// marker never points the model at a path `file_read` would refuse.
+    /// Create `dir` and check it is safe ([`prepare_private_dir`]) and
+    /// readable under the policy, so the marker never points the model at a
+    /// path `file_read` would refuse.
     fn prepare_dir(&self, dir: &Path) -> bool {
-        if std::fs::create_dir_all(dir).is_err() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-            let Ok(meta) = std::fs::symlink_metadata(dir) else {
-                return false;
-            };
-            // SAFETY: geteuid has no preconditions and cannot fail.
-            let euid = unsafe { libc::geteuid() };
-            if !meta.file_type().is_dir() || meta.uid() != euid {
-                return false;
-            }
-            if std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err() {
-                return false;
-            }
-        }
-        self.security.is_resolved_path_readable(dir)
+        zeroclaw_config::policy::prepare_private_dir(dir)
+            && self.security.is_resolved_path_readable(dir)
     }
 }
 

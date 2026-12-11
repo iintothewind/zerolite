@@ -1112,7 +1112,7 @@ impl QQChannel {
 
                 // Try to download to workspace
                 let (location, local_audio_data) = if let Some(ref ws) = self.workspace_dir {
-                    let dir = ws.join("qq_files");
+                    let dir = zeroclaw_config::policy::channel_upload_dir(ws, "qq", "qq_files");
                     match self
                         .download_attachment(&download_url, &dir, &save_filename)
                         .await

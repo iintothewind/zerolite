@@ -2,7 +2,8 @@
 //!
 //! Accepts raw image bytes in the request body, types them by magic bytes
 //! (never the client-declared Content-Type or filename), and writes them to
-//! `<agent workspace>/webui_uploads/`. The response carries the saved path and
+//! `/tmp/zeroclaw/<agent>/uploads/` (falling back to `<agent workspace>/webui_uploads/`
+//! when that directory is unusable). The response carries the saved path and
 //! the `[IMAGE:<path>]` marker the dashboard embeds in the next chat message,
 //! which the multimodal provider path resolves into image content at
 //! request time (`zeroclaw_providers::multimodal`).
@@ -106,7 +107,7 @@ pub async fn handle_upload(
     };
 
     // Resolve workspace and size limit from live config at use time.
-    let (workspace, max_bytes) = {
+    let (workspace, max_bytes, policy) = {
         let cfg = state.config.read();
         if cfg.agent(agent_alias).is_none() {
             return Err(err(
@@ -121,6 +122,7 @@ pub async fn handle_upload(
         (
             cfg.agent_workspace_dir(agent_alias),
             max_image_size_mb.saturating_mul(1024 * 1024),
+            zeroclaw_config::policy::SecurityPolicy::for_agent(&cfg, agent_alias).ok(),
         )
     };
 
@@ -143,14 +145,22 @@ pub async fn handle_upload(
         ),
     })?;
 
-    let save_dir = workspace.join("webui_uploads");
+    // `/tmp/zeroclaw/<agent>/uploads` when the agent's policy permits it,
+    // otherwise the workspace's `webui_uploads`.
+    let fallback = workspace.join("webui_uploads");
+    let save_dir = match &policy {
+        Some(policy) => {
+            policy.agent_file_dir(zeroclaw_config::policy::AGENT_TEMP_UPLOADS, &fallback)
+        }
+        None => fallback,
+    };
     if let Err(e) = tokio::fs::create_dir_all(&save_dir).await {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                 .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                 .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&format!("{e}"))})),
-            "Failed to create webui_uploads directory"
+            "Failed to create upload directory"
         );
         return Err(err(
             StatusCode::INTERNAL_SERVER_ERROR,

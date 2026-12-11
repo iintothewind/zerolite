@@ -22,3 +22,16 @@ test('canvasHtmlDocument installs CSP first without stripping literal tags or bo
     'body attributes must survive untouched',
   );
 });
+
+test('canvasHtmlDocument runs the bridge after the CSP and before frame content', () => {
+  const doc = canvasHtmlDocument('<p id="content">hi</p>');
+  const csp = doc.indexOf('Content-Security-Policy');
+  const bridge = doc.indexOf('<script>(function () {');
+  const content = doc.indexOf('<p id="content">');
+  assert.ok(csp > 0 && bridge > csp && content > bridge, 'order: CSP, bridge, content');
+  assert.ok(!doc.includes("'unsafe-eval'"), 'the CSP is not widened for eval');
+  // The bridge body is plain script that parses on its own.
+  const body = doc.slice(bridge + '<script>'.length, doc.indexOf('</script>', bridge));
+  assert.doesNotThrow(() => new Function(body));
+  assert.ok(!body.toLowerCase().includes('</script'), 'bridge cannot end its own script element');
+});

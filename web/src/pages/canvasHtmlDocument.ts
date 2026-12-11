@@ -1,9 +1,112 @@
+import { rasterizeDocument } from './canvasRaster.ts';
+
 const htmlFrameCsp =
   '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; connect-src \'none\'; form-action \'none\'; object-src \'none\'; frame-src \'none\'; base-uri \'none\'">';
+
+/** Marker on every bridge message, both directions. */
+export const CANVAS_BRIDGE_TAG = '__zcCanvas';
+
+/** What the dashboard asks an `html` frame to do. */
+export type CanvasBridgeOp =
+  | { op: 'eval'; expression: string }
+  | {
+      op: 'capture';
+      crop: { x: number; y: number; w: number; h: number } | null;
+      maxEdge: number;
+      maxBytes: number;
+      maxHeight: number;
+    };
+
+/** Request the dashboard posts into an `html` frame. */
+export type CanvasBridgeRequest = CanvasBridgeOp & { __zcCanvas: 1; id: string };
+
+/** The frame's answer. */
+export interface CanvasBridgeReply {
+  __zcCanvas: 1;
+  id: string;
+  ok: boolean;
+  value?: string;
+  error?: string;
+}
+
+// Runs inside the sandboxed frame (opaque origin, scripts allowed). It answers
+// only its parent, and only bridge-tagged messages:
+//   eval    — runs the expression through an inserted inline <script> (the
+//             frame CSP allows inline scripts but not eval()), first as an
+//             expression, then as a function body, and replies with the
+//             JSON-serialized value;
+//   capture — rasterizes the live document (see canvasRaster.ts).
+const bridgeSource = `(function () {
+  var rasterize = ${rasterizeDocument.toString()};
+  var results = (window.__zcEvalResults = {});
+  function serialize(value) {
+    if (value === undefined) return 'undefined';
+    if (typeof Node !== 'undefined' && value instanceof Node) {
+      return JSON.stringify(value.outerHTML !== undefined ? value.outerHTML : value.textContent);
+    }
+    try {
+      var text = JSON.stringify(value);
+      return text === undefined ? String(value) : text;
+    } catch (e) {
+      return String(value);
+    }
+  }
+  function run(id, body) {
+    var syntaxError = null;
+    function onError(ev) { syntaxError = ev.message || 'syntax error'; ev.preventDefault(); }
+    window.addEventListener('error', onError);
+    var script = document.createElement('script');
+    script.text = 'window.__zcEvalResults[' + JSON.stringify(id) + '] = (async () => ' + body + ')();';
+    (document.head || document.documentElement).appendChild(script);
+    script.remove();
+    window.removeEventListener('error', onError);
+    if (Object.prototype.hasOwnProperty.call(results, id)) {
+      var promise = results[id];
+      delete results[id];
+      return { promise: promise };
+    }
+    return { error: syntaxError || 'the expression did not run' };
+  }
+  async function evaluate(id, expression) {
+    var attempt = run(id, '(\\n' + expression + '\\n)');
+    if (attempt.error) attempt = run(id, '{\\n' + expression + '\\n}');
+    if (attempt.error) throw new Error(attempt.error);
+    return serialize(await attempt.promise);
+  }
+  async function capture(m) {
+    var de = document.documentElement;
+    var width = Math.max(de.clientWidth, window.innerWidth || 0);
+    var height = Math.min(Math.max(de.scrollHeight, window.innerHeight || 0), m.maxHeight);
+    var bg = getComputedStyle(document.body || de).backgroundColor;
+    if (!bg || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)') bg = getComputedStyle(de).backgroundColor;
+    if (!bg || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)') bg = '#ffffff';
+    var crop = m.crop ? { x: m.crop.x + window.scrollX, y: m.crop.y + window.scrollY, w: m.crop.w, h: m.crop.h } : null;
+    var out = await rasterize(document, {
+      width: width, height: height, crop: crop, background: bg,
+      maxEdge: m.maxEdge, maxBytes: m.maxBytes, pixelRatio: window.devicePixelRatio || 1
+    });
+    return out.dataUrl;
+  }
+  window.addEventListener('message', async function (ev) {
+    if (ev.source !== window.parent) return;
+    var m = ev.data;
+    if (!m || m.${CANVAS_BRIDGE_TAG} !== 1 || typeof m.id !== 'string') return;
+    function reply(r) { r.${CANVAS_BRIDGE_TAG} = 1; r.id = m.id; window.parent.postMessage(r, '*'); }
+    try {
+      if (m.op === 'eval') reply({ ok: true, value: await evaluate(m.id, String(m.expression)) });
+      else if (m.op === 'capture') reply({ ok: true, value: await capture(m) });
+      else reply({ ok: false, error: 'unknown canvas bridge request' });
+    } catch (e) {
+      reply({ ok: false, error: String((e && e.message) || e) });
+    }
+  });
+})();`;
 
 export function canvasHtmlDocument(content: string): string {
   // Install the policy before parsing user HTML. The HTML parser preserves body
   // attributes and literal tag text (e.g. inside <textarea> or scripts) and
-  // closes <head> automatically for fragments or full documents.
-  return `<!DOCTYPE html><html><head>${htmlFrameCsp}${content}`;
+  // closes <head> automatically for fragments or full documents. The bridge
+  // script runs next, before any frame content, so the frame's own scripts
+  // cannot run ahead of it.
+  return `<!DOCTYPE html><html><head>${htmlFrameCsp}<script>${bridgeSource}</script>${content}`;
 }
