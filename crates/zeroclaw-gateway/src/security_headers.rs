@@ -20,14 +20,20 @@ const DASHBOARD_CSP: &str = "default-src 'self'; \
 /// A canvas frame is an `srcdoc` iframe, and an `srcdoc` document inherits
 /// its parent's CSP on top of its own: with the dashboard CSP above, a frame
 /// could never load an http(s) script or `fetch` cross-origin, whatever its
-/// own policy says. Only this page widens `script-src` and `connect-src`;
-/// every other dashboard page keeps [`DASHBOARD_CSP`].
+/// own policy says. Only this page widens `script-src`, `style-src`,
+/// `font-src` (CDN libraries, web font stylesheets and their fonts) and
+/// `connect-src`; every other dashboard page keeps [`DASHBOARD_CSP`].
 pub(crate) fn canvas_page_network_csp() -> String {
     DASHBOARD_CSP
         .replace(
             "script-src 'self' 'unsafe-inline';",
             "script-src 'self' 'unsafe-inline' https: http:;",
         )
+        .replace(
+            "style-src 'self' 'unsafe-inline';",
+            "style-src 'self' 'unsafe-inline' https: http:;",
+        )
+        .replace("font-src 'self';", "font-src 'self' data: https: http:;")
         .replace(
             "connect-src 'self' ws: wss:;",
             "connect-src 'self' ws: wss: https: http:;",
@@ -87,9 +93,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canvas_network_csp_widens_only_scripts_and_connect() {
+    fn canvas_network_csp_widens_only_network_directives() {
         let csp = canvas_page_network_csp();
         assert!(csp.contains("script-src 'self' 'unsafe-inline' https: http:;"));
+        assert!(csp.contains("style-src 'self' 'unsafe-inline' https: http:;"));
+        assert!(csp.contains("font-src 'self' data: https: http:;"));
         assert!(csp.contains("connect-src 'self' ws: wss: https: http:;"));
         assert_ne!(csp, DASHBOARD_CSP);
         // Everything else is the dashboard policy, unchanged.
@@ -97,7 +105,11 @@ mod tests {
             policy
                 .split(';')
                 .map(str::trim)
-                .filter(|d| !d.starts_with("script-src") && !d.starts_with("connect-src"))
+                .filter(|d| {
+                    !["script-src", "style-src", "font-src", "connect-src"]
+                        .iter()
+                        .any(|widened| d.starts_with(widened))
+                })
                 .collect()
         }
         assert_eq!(rest(&csp), rest(DASHBOARD_CSP));

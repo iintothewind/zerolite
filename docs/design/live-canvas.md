@@ -155,7 +155,10 @@ rendered.
   (`[canvas] allow_network`, off by default).** Off: the html frame runs only
   inline scripts and `connect-src 'none'` blocks `fetch`. On: `script-src`
   adds `https: http:` so a page can load a library from a CDN, and
-  `connect-src https: http:` lets it call `fetch`. The gateway reads the
+  `connect-src https: http:` lets it call `fetch`; `style-src` and `font-src`
+  add `https: http:` too, so a page can link a web font stylesheet (Google
+  Fonts css2) and load its fonts (the canvas_viz poster template's Noto
+  Serif SC was blocked on both layers before). The gateway reads the
   setting each time it sends a frame (`allow_network` on the WS `frame`
   message), so a config change applies from the next frame. The cost of
   turning it on: with `eval`, an agent can make the viewer's browser request
@@ -165,9 +168,11 @@ rendered.
   A canvas frame is an `srcdoc` iframe, and an `srcdoc` document inherits
   its parent page's CSP on top of its own, so the frame CSP alone opens
   nothing: the dashboard header (`script-src 'self' 'unsafe-inline'`,
-  `connect-src 'self' ws: wss:`) still blocks. With the switch on, the
-  gateway therefore serves the `/canvas` page itself with a CSP that adds
-  `https: http:` to those two directives
+  `connect-src 'self' ws: wss:`, `style-src 'self' 'unsafe-inline'`,
+  `font-src 'self'`) still blocks. With the switch on, the gateway therefore
+  serves the `/canvas` page itself with a CSP that adds `https: http:` to
+  `script-src`, `style-src` and `connect-src`, and `data: https: http:` to
+  `font-src`
   (`security_headers::canvas_page_network_csp`, set in
   `handle_spa_fallback`); every other dashboard page keeps the strict
   header. The header is read when the page loads, so after turning the
