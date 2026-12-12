@@ -4,7 +4,7 @@ import { Bot, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, C
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useAgent, type ChatMessage } from '@/contexts/AgentContext';
-import { ApiError, uploadChatImage } from '@/lib/api';
+import { ApiError, uploadChatFile } from '@/lib/api';
 import { useDraft } from '@/hooks/useDraft';
 import { useAvailableAgents, useNavAccess } from '@/hooks/useNavAccess';
 import { t } from '@/lib/i18n';
@@ -708,13 +708,13 @@ export function AgentChatInner({
     }
   };
 
-  // ── Image upload (picker + drag-and-drop) ──────────────────────────────
+  // ── File upload (picker + drag-and-drop) ───────────────────────────────
   // Both gestures funnel into one helper: upload each file, then append the
-  // returned [IMAGE:<path>] marker to the draft so the user can add context
-  // before sending. The gateway sniffs the payload by magic bytes; the
-  // client-side type filter only spares an obviously wrong file the round
-  // trip. Failures surface as chat-local messages (same channel as unknown
-  // slash commands), never as sent messages.
+  // returned marker ([IMAGE:<path>] or [Document: <name>] <path>) to the
+  // draft so the user can add context before sending. The gateway decides
+  // what is accepted from the file's content alone. Failures surface as
+  // chat-local messages (same channel as unknown slash commands), never as
+  // sent messages.
   const [uploading, setUploading] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -728,18 +728,16 @@ export function AgentChatInner({
     setUploading(true);
     try {
       for (const file of list) {
-        if (file.type && !file.type.startsWith('image/')) {
-          addLocalMessage(t('agent.upload_not_image').replace('{name}', file.name));
-          continue;
-        }
         try {
-          const res = await uploadChatImage(agentAlias, file);
+          const res = await uploadChatFile(agentAlias, file, file.name);
           applyInput((prev) => `${prev && !prev.endsWith(' ') ? `${prev} ` : prev}${res.marker} `);
         } catch (err) {
           const message = err instanceof ApiError
             ? err.envelope.message
             : err instanceof Error ? err.message : String(err);
-          addLocalMessage(t('agent.upload_failed').replace('{error}', message));
+          addLocalMessage(
+            t('agent.upload_failed').replace('{name}', file.name).replace('{error}', message),
+          );
         }
       }
     } finally {

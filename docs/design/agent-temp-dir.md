@@ -56,6 +56,27 @@ the workspace holds only what the agent and the operator put there.
   referenced by an old conversation is missing; the multimodal loader turns
   that into a text note (`image_source_not_found`), not an error. Files
   written before this change stay in the workspace and keep working.
+- **R8: Dashboard uploads take documents, by a content whitelist.**
+  `POST /api/upload?agent=&name=` decides from the bytes alone; the
+  client's MIME type never counts and its file name only supplies a text
+  file's extension and the marker's display name.
+  - Images the provider can send (PNG, JPEG, GIF, WebP) keep the
+    `[IMAGE:<path>]` marker and the `multimodal.max_image_size_mb` limit.
+  - Documents get the channels' `[Document: <name>] <path>` marker and a
+    20 MB limit: PDF (`%PDF-`), Office Open XML (`[Content_Types].xml` plus
+    `word/`, `xl/` or `ppt/`, refused when it carries `vbaProject.bin`),
+    OpenDocument (`mimetype` entry), and UTF-8 text without NUL bytes
+    (scripts and source code included; saved without the execute bit like
+    every upload).
+  - Everything else is refused. Executables (ELF, PE, Mach-O, wasm) get
+    their own message. Archives, jar/apk, media, UTF-16 text and legacy
+    Office files are refused because a whitelist cannot vouch for their
+    contents; legacy Office shares its container with Windows installers.
+  - The saved name is `zerolite_<uuid>.<ext>`. The display name is the
+    last path component with brackets and control characters removed, at
+    most 120 characters, so it cannot end the marker early.
+  - The agent reads documents with its own tools (`file_read` for text,
+    shell tools for PDF and Office); the gateway does not convert them.
 
 ## Code anchors
 
@@ -65,9 +86,13 @@ the workspace holds only what the agent and the operator put there.
 | 2 | `SecurityPolicy` has no agent alias | `agent_alias: Option<String>`, set in `for_agent` | R6 |
 | 3 | `channel_workspace_dir` only resolves the path | Also records or forgets the upload owner | R5 |
 | 4 | Writers join a fixed workspace subdirectory | Ask the helpers above, with the old path as fallback | R2, R3 |
+| 5 | `/api/upload` accepts provider images only, saved as `webui_<uuid>` | `classify_upload`, `office_extension`, `display_name` in `crates/zeroclaw-gateway/src/api_upload.rs`; `uploadChatFile` in `web/src/lib/api.ts` | R8 |
 
 ## Tests that must survive
 
+- `zeroclaw-gateway`: `api_upload::tests::*` (every accepted kind, every
+  refused kind, the client name never widening acceptance, display-name
+  cleaning).
 - `zeroclaw-config`: `for_agent_grants_only_its_own_tool_output_dir`,
   `agent_file_dir_uses_a_permitted_private_temp_dir_and_refuses_a_symlink`,
   `channel_upload_dir_follows_the_recorded_owner`.

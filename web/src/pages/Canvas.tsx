@@ -42,6 +42,8 @@ interface WsCanvasMessage {
   type: string;
   canvas_id: string;
   frame?: CanvasFrame;
+  /** `[canvas] allow_network` when the gateway sent this frame. */
+  allow_network?: boolean;
   request?: CanvasControl;
   missed_frames?: number;
 }
@@ -107,6 +109,7 @@ function dataUrlToBlob(dataUrl: string): Blob {
 export default function Canvas() {
   const [canvasId, setCanvasId] = useState(initialCanvasId);
   const [currentFrame, setCurrentFrame] = useState<CanvasFrame | null>(null);
+  const [allowNetwork, setAllowNetwork] = useState(false);
   const [history, setHistory] = useState<CanvasFrame[]>([]);
   const [connected, setConnected] = useState(false);
   const [lagged, setLagged] = useState(0);
@@ -168,7 +171,7 @@ export default function Canvas() {
 
   useEffect(() => {
     const previous = document.title;
-    document.title = `${canvasId} · ${t('canvas.title')} — ZeroClaw`;
+    document.title = `${canvasId} · ${t('canvas.title')} — ZeroLite`;
     return () => {
       document.title = previous;
     };
@@ -429,6 +432,7 @@ export default function Canvas() {
         return;
       }
       if (msg.type === 'frame' && msg.frame) {
+        setAllowNetwork(msg.allow_network === true);
         if (msg.frame.content_type === 'clear') {
           liveFrameRef.current = null;
           setCurrentFrame(null);
@@ -541,13 +545,13 @@ export default function Canvas() {
     }
 
     if (currentFrame.content_type === 'html') {
-      return canvasHtmlDocument(currentFrame.content);
+      return canvasHtmlDocument(currentFrame.content, { allowNetwork });
     }
 
     // Unrecognised content_type — render inert rather than defaulting to
     // scriptable HTML.  Future content types must be added explicitly above.
     return inertDoc;
-  }, [currentFrame]);
+  }, [currentFrame, allowNetwork]);
 
   // ── Actions ───────────────────────────────────────────────────────────────
   const switchCanvas = (next: string) => {

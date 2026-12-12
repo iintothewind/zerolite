@@ -502,6 +502,12 @@ pub struct Config {
     #[group = "Tools"]
     pub web_fetch: WebFetchConfig,
 
+    /// Live Canvas configuration (`[canvas]`).
+    #[serde(default)]
+    #[nested]
+    #[group = "Tools"]
+    pub canvas: CanvasConfig,
+
     /// Link enricher configuration (`[link_enricher]`).
     #[serde(default)]
     #[nested]
@@ -9558,6 +9564,24 @@ fn default_http_timeout_secs() -> u64 {
 
 fn default_allowed_domains_star() -> Vec<String> {
     vec!["*".into()]
+}
+
+// ── Live Canvas ──────────────────────────────────────────────────
+
+/// Live Canvas configuration (`[canvas]` section).
+///
+/// Canvas pages run in a sandboxed frame in the dashboard user's browser.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "canvas"]
+pub struct CanvasConfig {
+    /// Let canvas pages load scripts from `http(s)://` URLs and call `fetch`
+    /// over http and https, from the viewer's browser. Off (default): only
+    /// scripts inlined in the page run and `fetch` is blocked. On: an agent
+    /// can also use `eval` to make the viewer's browser request any URL it
+    /// can reach, including its local network, outside `web_fetch` rules.
+    #[serde(default)]
+    pub allow_network: bool,
 }
 
 // ── Web fetch ────────────────────────────────────────────────────
@@ -22726,6 +22750,7 @@ impl Default for Config {
             multimodal: MultimodalConfig::default(),
             media_pipeline: MediaPipelineConfig::default(),
             web_fetch: WebFetchConfig::default(),
+            canvas: CanvasConfig::default(),
             link_enricher: LinkEnricherConfig::default(),
             text_browser: TextBrowserConfig::default(),
             web_search: WebSearchConfig::default(),
@@ -36906,6 +36931,7 @@ auto_save = true
             multimodal: MultimodalConfig::default(),
             media_pipeline: MediaPipelineConfig::default(),
             web_fetch: WebFetchConfig::default(),
+            canvas: CanvasConfig::default(),
             link_enricher: LinkEnricherConfig::default(),
             text_browser: TextBrowserConfig::default(),
             web_search: WebSearchConfig::default(),
@@ -38359,6 +38385,7 @@ default_temperature = 0.7
             multimodal: MultimodalConfig::default(),
             media_pipeline: MediaPipelineConfig::default(),
             web_fetch: WebFetchConfig::default(),
+            canvas: CanvasConfig::default(),
             link_enricher: LinkEnricherConfig::default(),
             text_browser: TextBrowserConfig::default(),
             web_search: WebSearchConfig::default(),

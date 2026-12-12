@@ -75,7 +75,7 @@ pub async fn handle_spa_fallback(State(state): State<AppState>, uri: Uri) -> Res
             .replace("<head>", &format!("<head>{script}"))
     };
 
-    (
+    let mut response = (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
@@ -83,7 +83,26 @@ pub async fn handle_spa_fallback(State(state): State<AppState>, uri: Uri) -> Res
         ],
         html,
     )
-        .into_response()
+        .into_response();
+    // The Canvas window page carries its own CSP when `[canvas] allow_network`
+    // is on: canvas frames inherit this page's policy (see
+    // `canvas_page_network_csp`). The security-header layer keeps a CSP a
+    // handler has set.
+    if is_canvas_page(uri.path(), &state.path_prefix) && state.config.read().canvas.allow_network {
+        if let Ok(value) =
+            header::HeaderValue::from_str(&crate::security_headers::canvas_page_network_csp())
+        {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_SECURITY_POLICY, value);
+        }
+    }
+    response
+}
+
+/// The Canvas window route, `/canvas` (with or without a trailing slash).
+fn is_canvas_page(path: &str, path_prefix: &str) -> bool {
+    matches!(strip_path_prefix(path, path_prefix), "/canvas" | "/canvas/")
 }
 
 fn api_fallback_path<'a>(path: &'a str, path_prefix: &str) -> Option<&'a str> {
@@ -319,6 +338,16 @@ fn serve_embedded_file(path: &str) -> Option<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_canvas_route_is_the_canvas_page() {
+        assert!(is_canvas_page("/canvas", ""));
+        assert!(is_canvas_page("/canvas/", ""));
+        assert!(is_canvas_page("/zc/canvas", "/zc"));
+        assert!(!is_canvas_page("/agents/zero/chat", ""));
+        assert!(!is_canvas_page("/canvasx", ""));
+        assert!(!is_canvas_page("/canvas/other", ""));
+    }
     use axum::body::to_bytes;
 
     async fn response_body(response: Response) -> Vec<u8> {

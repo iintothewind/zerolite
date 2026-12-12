@@ -25,8 +25,26 @@ use crate::canvas_images::{ImageInliner, read_permitted_file};
 use crate::image_info::ImageInfoTool;
 use crate::web_fetch::WebFetchTool;
 
-/// Maximum content size per canvas frame (256 KB).
-pub const MAX_CONTENT_SIZE: usize = 256 * 1024;
+/// Maximum authored source per canvas frame (2 MB), from `content` or
+/// `content_path`. Big enough to inline a script library such as p5.js.
+pub const MAX_CONTENT_SIZE: usize = 2 * 1024 * 1024;
+
+/// Most of a frame's source `snapshot` hands back to the model (256 KB); the
+/// rest is cut and the total size reported.
+pub const MAX_SNAPSHOT_CHARS: usize = 256 * 1024;
+
+/// The first [`MAX_SNAPSHOT_CHARS`] bytes of `source`, cut on a char
+/// boundary, and whether anything was cut.
+fn snapshot_content(source: &str) -> (&str, bool) {
+    if source.len() <= MAX_SNAPSHOT_CHARS {
+        return (source, false);
+    }
+    let mut end = MAX_SNAPSHOT_CHARS;
+    while !source.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&source[..end], true)
+}
 
 /// Maximum decoded size of a screenshot a viewer may hand back (512 KB).
 pub const MAX_SCREENSHOT_BYTES: usize = 512 * 1024;
@@ -1194,8 +1212,12 @@ impl Tool for CanvasTool {
          just write <img src=\"/local/path.jpg\"> or <img src=\"https://...\"> (SVG <image href> \
          too); the server reads or downloads the file, inlines it, and the render result lists \
          each image with its format and pixel size, so no extra eval is needed to confirm it. \
-         Never build or paste base64 yourself. eval and screenshot need the user's Canvas window open on that canvas. \
-         canvas_id defaults to this agent's own canvas."
+         Never build or paste base64 yourself. Scripts: inline <script> always runs; \
+         <script src=\"https://...\"> (e.g. a CDN library) and fetch() work only when the operator \
+         set [canvas] allow_network = true. If a library does not load, put it in the page \
+         itself (download it, then render with content_path; up to 2 MB). eval and screenshot \
+         need the user's Canvas window open on that canvas. canvas_id defaults to this agent's \
+         own canvas."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -1304,15 +1326,26 @@ impl Tool for CanvasTool {
             }
 
             "snapshot" => match self.store.snapshot(canvas_id) {
-                Some(frame) => success(
-                    serde_json::to_string_pretty(&json!({
+                Some(frame) => {
+                    let authored = frame.authored();
+                    let (content, truncated) = snapshot_content(authored);
+                    let mut body = json!({
                         "frame_id": frame.frame_id,
                         "content_type": frame.content_type,
-                        "content": frame.authored(),
+                        "content": content,
                         "timestamp": frame.timestamp,
-                    }))
-                    .unwrap_or_else(|_| frame.authored().to_string()),
-                ),
+                    });
+                    if truncated {
+                        body["truncated"] = json!(format!(
+                            "showing the first {} of {} bytes",
+                            content.len(),
+                            authored.len()
+                        ));
+                    }
+                    success(
+                        serde_json::to_string_pretty(&body).unwrap_or_else(|_| content.to_string()),
+                    )
+                }
                 None => success(format!("Canvas '{canvas_id}' is empty")),
             },
 
@@ -1890,6 +1923,18 @@ mod tests {
         assert_eq!(frame.content, "<h1>New</h1><b>$24</b>");
         assert_eq!(frame.content_type, "html");
         assert_eq!(store.history("test").len(), 2);
+    }
+
+    #[test]
+    fn snapshot_content_cuts_long_sources_on_a_char_boundary() {
+        assert_eq!(snapshot_content("<p>short</p>"), ("<p>short</p>", false));
+        // 'é' is two bytes, so the limit falls inside a character.
+        let long = format!("a{}", "é".repeat(MAX_SNAPSHOT_CHARS));
+        let (cut, truncated) = snapshot_content(&long);
+        assert!(truncated);
+        assert!(cut.len() <= MAX_SNAPSHOT_CHARS);
+        assert!(cut.len() >= MAX_SNAPSHOT_CHARS - 1);
+        assert!(long.starts_with(cut));
     }
 
     #[test]

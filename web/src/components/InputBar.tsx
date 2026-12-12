@@ -21,7 +21,7 @@ interface InputBarProps {
   connected: boolean;
   /** The composer may send: the socket is open, or the first message will open it. */
   canSend: boolean;
-  /** Image attachments are offered (operator accounts only). */
+  /** File attachments are offered (operator accounts only). */
   canAttach: boolean;
   /** No socket yet; the first message starts the conversation. */
   startsConversationOnSend: boolean;
@@ -135,7 +135,6 @@ export function InputBar(props: InputBarProps) {
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/*"
             multiple
             className="hidden"
             onChange={(e) => {
@@ -169,8 +168,8 @@ export function InputBar(props: InputBarProps) {
                 onClick={() => fileInputRef.current?.click()}
                 disabled={uploading}
                 className={css.attach}
-                aria-label={t('agent.attach_image')}
-                title={t('agent.attach_image')}
+                aria-label={t('agent.attach_file')}
+                title={t('agent.attach_file')}
               >
                 {uploading
                   ? <Loader2 className="animate-spin" strokeWidth={2} />

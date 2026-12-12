@@ -2635,7 +2635,7 @@ const scopedSession = {
 function chatControls(renderer: ReactTestRenderer) {
   const buttons = renderer.root.findAllByType('button');
   return {
-    attach: buttons.some((button) => button.props['aria-label'] === 'Attach image'),
+    attach: buttons.some((button) => button.props['aria-label'] === 'Attach file'),
     workspaceLink: renderer.root.findAll((node) =>
       typeof node.props.to === 'string' && node.props.to.endsWith('/workspace')).length > 0,
     modelReadOnly: renderer.root.findAll((node) =>

@@ -26,8 +26,8 @@ use crate::web_fetch::WebFetchTool;
 /// Largest single image that is inlined (2 MB).
 pub const MAX_INLINE_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Largest frame after inlining (4 MB). Images past this budget stay links.
-pub const MAX_INLINED_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Largest frame after inlining (6 MB). Images past this budget stay links.
+pub const MAX_INLINED_FRAME_BYTES: usize = 6 * 1024 * 1024;
 
 /// Total bytes of fetched URL images kept for re-inlining after `update`.
 const URL_CACHE_BYTES: usize = 16 * 1024 * 1024;

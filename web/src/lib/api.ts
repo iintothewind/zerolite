@@ -2578,28 +2578,36 @@ export function getCliTools(): Promise<CliTool[]> {
 }
 
 // ---------------------------------------------------------------------------
-// Chat image upload
+// Chat file upload
 // ---------------------------------------------------------------------------
 
-export interface UploadImageResult {
-  /** Absolute path of the saved file inside the agent workspace. */
+export interface UploadFileResult {
+  /** Absolute path of the saved file. */
   path: string;
-  /** `[IMAGE:<path>]` marker ready to embed in a chat message. */
+  /** `[IMAGE:<path>]` or `[Document: <name>] <path>`, ready to embed in a
+   *  chat message. */
   marker: string;
+  /** `image` (sent to the model as an image) or `document` (read by the
+   *  agent with its tools). */
+  kind: 'image' | 'document';
 }
 
 /**
- * Upload an image for the given agent's chat. The body is the raw file — the
- * gateway types it by magic bytes (client MIME and filename are never
- * trusted), saves it under the agent workspace, and returns the
- * `[IMAGE:<path>]` marker to embed in the next message.
+ * Upload a file for the given agent's chat. The body is the raw file — the
+ * gateway types it by its content (an image, PDF, Office/OpenDocument file or
+ * UTF-8 text; never by the client MIME), saves it under a server-generated
+ * name, and returns the marker to embed in the next message. `name` is only
+ * shown in a document marker and supplies a text file's extension.
  */
-export function uploadChatImage(
+export function uploadChatFile(
   agent: string,
   file: Blob,
-): Promise<UploadImageResult> {
-  return apiFetch<UploadImageResult>(
-    `/api/upload?agent=${encodeURIComponent(agent)}`,
-    { method: "POST", body: file },
-  );
+  name?: string,
+): Promise<UploadFileResult> {
+  const query = new URLSearchParams({ agent });
+  if (name) query.set("name", name);
+  return apiFetch<UploadFileResult>(`/api/upload?${query.toString()}`, {
+    method: "POST",
+    body: file,
+  });
 }

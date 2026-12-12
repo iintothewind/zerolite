@@ -64,15 +64,19 @@ pub async fn handle_canvas_result(
 }
 
 /// Serialize a broadcast event into its WebSocket message.
+/// `allow_network` is `[canvas] allow_network`, read when the frame is sent,
+/// so the viewer builds the frame's CSP from the setting in force now.
 fn event_message(
     canvas_id: &str,
     event: zeroclaw_runtime::tools::CanvasEvent,
+    allow_network: bool,
 ) -> serde_json::Value {
     match event {
         zeroclaw_runtime::tools::CanvasEvent::Frame(frame) => serde_json::json!({
             "type": "frame",
             "canvas_id": canvas_id,
             "frame": frame,
+            "allow_network": allow_network,
         }),
         zeroclaw_runtime::tools::CanvasEvent::Control(request) => serde_json::json!({
             "type": "control",
@@ -287,6 +291,10 @@ pub async fn handle_ws_canvas(
         .into_response()
 }
 
+fn canvas_allow_network(state: &AppState) -> bool {
+    state.config.read().canvas.allow_network
+}
+
 async fn handle_canvas_socket(
     socket: WebSocket,
     state: AppState,
@@ -317,6 +325,7 @@ async fn handle_canvas_socket(
                 "type": "frame",
                 "canvas_id": canvas_id,
                 "frame": frame,
+                "allow_network": canvas_allow_network(&state),
             });
             let _ = sender.send(Message::Text(msg.to_string().into())).await;
         }
@@ -334,7 +343,7 @@ async fn handle_canvas_socket(
         loop {
             match rx.recv().await {
                 Ok(event) => {
-                    let msg = event_message(&canvas_id_clone, event);
+                    let msg = event_message(&canvas_id_clone, event, canvas_allow_network(&state));
                     if sender
                         .send(Message::Text(msg.to_string().into()))
                         .await
@@ -462,7 +471,7 @@ mod tests {
             .unwrap();
         let event = rx.try_recv().unwrap();
         assert!(matches!(event, CanvasEvent::Control(_)));
-        let msg = event_message("c", event);
+        let msg = event_message("c", event, false);
         assert_eq!(msg["type"], "control");
         assert_eq!(msg["canvas_id"], "c");
         assert_eq!(msg["request"]["kind"], "eval");
@@ -470,8 +479,9 @@ mod tests {
         assert_eq!(msg["request"]["request_id"], request.request_id());
 
         store.render("c", "svg", "<svg/>");
-        let msg = event_message("c", rx.try_recv().unwrap());
+        let msg = event_message("c", rx.try_recv().unwrap(), true);
         assert_eq!(msg["type"], "frame");
         assert_eq!(msg["frame"]["content_type"], "svg");
+        assert_eq!(msg["allow_network"], true);
     }
 }
