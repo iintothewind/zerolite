@@ -525,7 +525,7 @@ test("a session check from before sign-out cannot dismiss the sign-out notice", 
   assert.equal(state().isAuthenticated, false);
   const notices = renderer!.root.findAllByProps({ role: "status" });
   assert.ok(notices.some((node) =>
-    node.children.includes("You're signed out of ZeroClaw. You may still be signed in at corp."),
+    node.children.includes("You're signed out of ZeroLite. You may still be signed in at corp."),
   ));
 
   sessionResponse = () => json(200, session({ csrf_token: "csrf-fresh" }));

@@ -22,6 +22,15 @@
 - **R3 — Fork identity is visible, not just a version string.** The
   zerolite mark is the web logo and the release names are zerolite's.
   Upstream branding assets must not silently replace them in a merge.
+  Dashboard text a user reads says ZeroLite: the tab title, sign-in
+  screen, sidebar brand and version tooltip, Canvas window title, ACP
+  console default name, the settings font preview, the unsupported-browser
+  notice, and every `ZeroClaw` in `web/src/lib/i18n.ts` (all locales).
+  Kept as is: wire names (`X-ZeroClaw-CSRF`, `X-ZeroClaw-Override-Drift`),
+  the `zeroclaw` command in help text, config-field help generated from
+  Rust doc comments (`web/src/lib/api-descriptions.ts`), console logs,
+  code comments, and everything the gateway or CLI prints. A merge
+  conflict on one of these lines keeps ZeroLite.
 - **R4 — Chat images load over plain `http:` too.** Agents link images
   served by LAN / private services (e.g. `http://10.x.x.x:port/...`). The
   dashboard CSP `img-src` therefore admits `http:` beside `https:`; the
@@ -35,7 +44,7 @@
 | 1 | Transcript cut locally on `HistoryTrimmed`, no store re-read | `fix(web): cut the transcript locally on history_trimmed` |
 | 2 | Context bar + trim notice from published runtime numbers | `web/src/lib/contextBar.ts`, `historyTrimNotice.ts` (+ tests) |
 | 3 | Transcript-aligned composer stats in the InputBar toolbar | `feat(web): put transcript-aligned composer stats in the InputBar toolbar` |
-| 4 | Zerolite mark as web logo; zerolite release names | `9548ae163`, `31fb2d06b`, release notes in `docs/releases/` |
+| 4 | Zerolite mark as web logo; zerolite release names; dashboard text says ZeroLite (R3) | `9548ae163`, `31fb2d06b`, release notes in `docs/releases/`; `web/index.html`, `Layout.tsx`, `SignInScreen.tsx`, `Canvas.tsx`, `AcpConsole.tsx`, `SettingsModal.tsx`, `i18n.ts` |
 | 5 | Zerocode keymap: QueueWiden / QueueNarrow | `apps/zerocode/src/keymap/actions.rs` |
 | 6 | Dashboard CSP `img-src 'self' data: https: http:` | `crates/zeroclaw-gateway/src/security_headers.rs` (+ `csp_permits_same_origin_dashboard_assets`) |
 | 7 | `output_truncated` frame renders an ephemeral notice below the cut reply ("not a context trim"); never persisted | `web/src/lib/outputTruncatedNotice.ts` (+ `.test.ts`), gateway sends it after `done` |

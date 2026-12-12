@@ -62,7 +62,7 @@ export default function Layout() {
       const key = TITLE_KEYS[first];
       name = key ? t(key) : null;
     }
-    document.title = name ? `${name} — ZeroClaw` : 'ZeroClaw';
+    document.title = name ? `${name} — ZeroLite` : 'ZeroLite';
   }, [pathname]);
 
   // Keep the shell above the on-screen keyboard (see fitToVisualViewport).

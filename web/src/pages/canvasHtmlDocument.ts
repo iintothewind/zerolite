@@ -6,8 +6,14 @@ import {
   serializeDocument,
 } from './canvasRaster.ts';
 
-const htmlFrameCsp =
-  '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob: https: http:; font-src data:; connect-src \'none\'; form-action \'none\'; object-src \'none\'; frame-src \'none\'; base-uri \'none\'">';
+/** The html frame's CSP. Without network only inline scripts run and
+ *  `fetch` is blocked; `[canvas] allow_network` adds http(s) script URLs and
+ *  http(s) `fetch`. */
+function htmlFrameCsp(allowNetwork: boolean): string {
+  const scriptSrc = allowNetwork ? "'unsafe-inline' https: http:" : "'unsafe-inline'";
+  const connectSrc = allowNetwork ? 'https: http:' : "'none'";
+  return `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${scriptSrc}; style-src 'unsafe-inline'; img-src data: blob: https: http:; font-src data:; connect-src ${connectSrc}; form-action 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'">`;
+}
 
 /** Marker on every bridge message, both directions. */
 export const CANVAS_BRIDGE_TAG = '__zcCanvas';
@@ -145,11 +151,14 @@ const bridgeSource = `(function () {
   });
 })();`;
 
-export function canvasHtmlDocument(content: string): string {
+export function canvasHtmlDocument(
+  content: string,
+  options: { allowNetwork?: boolean } = {},
+): string {
   // Install the policy before parsing user HTML. The HTML parser preserves body
   // attributes and literal tag text (e.g. inside <textarea> or scripts) and
   // closes <head> automatically for fragments or full documents. The bridge
   // script runs next, before any frame content, so the frame's own scripts
   // cannot run ahead of it.
-  return `<!DOCTYPE html><html><head>${htmlFrameCsp}<script>${bridgeSource}</script>${content}`;
+  return `<!DOCTYPE html><html><head>${htmlFrameCsp(options.allowNetwork === true)}<script>${bridgeSource}</script>${content}`;
 }

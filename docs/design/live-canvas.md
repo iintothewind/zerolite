@@ -96,7 +96,7 @@ rendered.
     and per-hop redirect checks apply. No Firecrawl. With `web_fetch`
     disabled, URLs stay links.
   The bytes must sniff as png, jpeg, gif, webp, bmp or svg. Per image ≤ 2 MB,
-  frame after inlining ≤ 4 MB. The tool result lists each image with its
+  frame after inlining ≤ 6 MB. The tool result lists each image with its
   format, pixel size and bytes (`inlined (jpeg 169×300, 6400 bytes)`), so one
   `render` both shows and confirms it; there is no separate `attach_image`. A
   reference that fails stays as written and the result says why; the render
@@ -151,6 +151,24 @@ rendered.
   frame sandboxed without `allow-scripts` and exported from the dashboard.
   Measured in Chrome: 1100×6000 CSS px → 3300×18000, 4 tiles, about 1 s;
   1100×40000 → 3300×120000, 25 tiles, 15 MB, about 4 s; no step at the seams.
+- **R17: The operator decides whether a page may use the network
+  (`[canvas] allow_network`, off by default).** Off: the html frame runs only
+  inline scripts and `connect-src 'none'` blocks `fetch`. On: `script-src`
+  adds `https: http:` so a page can load a library from a CDN, and
+  `connect-src https: http:` lets it call `fetch`. The gateway reads the
+  setting each time it sends a frame (`allow_network` on the WS `frame`
+  message), so a config change applies from the next frame. The cost of
+  turning it on: with `eval`, an agent can make the viewer's browser request
+  any URL that browser reaches, including the viewer's local network, outside
+  the `web_fetch` allowlist and private-host block. `img-src`, `frame-src`,
+  `form-action` and the lack of `'unsafe-eval'` do not change.
+  Found in production (conversation 961b0ec9): a page with
+  `<script src="https://unpkg.com/konva…">` rendered blank, and a page with
+  p5.js (1 MB) pasted in was refused by the old 256 KB source limit.
+  The authored source limit (`content` and `content_path`) is therefore 2 MB,
+  enough to inline a library with the network off. `snapshot` returns at most
+  the first 256 KB of the source and says how much was cut, so one call
+  cannot fill the model's context.
 
 ## Limits
 

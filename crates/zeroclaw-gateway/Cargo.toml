@@ -86,6 +86,8 @@ parking_lot = "0.12"
 toml = "1.0"
 toml_edit = "0.25"
 uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
+# Dashboard upload: tells Office / OpenDocument files from other zip archives.
+zip = { version = "9.0.3", default-features = false, features = ["deflate-flate2"] }
 # Dashboard sign-in session and CSRF tokens.
 rand = "0.10"
 
