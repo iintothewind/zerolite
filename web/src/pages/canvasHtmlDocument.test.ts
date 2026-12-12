@@ -39,3 +39,11 @@ test('canvasHtmlDocument runs the bridge after the CSP and before frame content'
   assert.doesNotThrow(() => new Function(body));
   assert.ok(!body.toLowerCase().includes('</script'), 'bridge cannot end its own script element');
 });
+
+test('the bridge answers capture and full-page export requests', () => {
+  const doc = canvasHtmlDocument('<p>hi</p>');
+  const bridge = doc.slice(doc.indexOf('<script>(function () {'), doc.indexOf('</script>'));
+  assert.ok(bridge.includes("m.op === 'capture'"));
+  assert.ok(bridge.includes("m.op === 'export'"));
+  assert.ok(bridge.includes('progress: [done, total]'), 'export reports progress before answering');
+});

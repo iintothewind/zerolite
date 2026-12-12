@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { usePolling } from '@/hooks/usePolling';
-import { Monitor, Trash2, History, RefreshCw, Camera, ScanLine, X, Send, AlertTriangle } from 'lucide-react';
+import { Monitor, Trash2, History, RefreshCw, Camera, ScanLine, X, Send, AlertTriangle, ImageDown } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { basePath } from '@/lib/basePath';
 import { AUTH_EVENTS, getToken } from '@/lib/auth';
@@ -8,8 +8,21 @@ import { routeSessionClose } from '@/lib/ws';
 import { Badge, Button } from '@/components/ui';
 import { t } from '@/lib/i18n';
 import { lastCanvas, onCanvasMessage, postCanvasMessage, rememberCanvas } from '@/lib/canvasWindow';
-import { canvasHtmlDocument, type CanvasBridgeOp, type CanvasBridgeReply, type CanvasBridgeRequest } from './canvasHtmlDocument';
-import { rasterizeDocument, type RasterCrop } from './canvasRaster';
+import {
+  canvasHtmlDocument,
+  type CanvasBridgeOp,
+  type CanvasBridgeReply,
+  type CanvasBridgeRequest,
+  type CanvasExportValue,
+} from './canvasHtmlDocument';
+import {
+  createPngWriter,
+  exportXhtmlPng,
+  measureDocument,
+  rasterizeXhtml,
+  serializeDocument,
+  type RasterCrop,
+} from './canvasRaster';
 
 interface CanvasFrame {
   frame_id: string;
@@ -45,6 +58,11 @@ const CAPTURE_BRIDGE_TIMEOUT_MS = 18000;
 // The capture indicator stays up at least this long so the user notices it.
 const CAPTURE_PILL_MIN_MS = 1500;
 const REGION_ACK_TIMEOUT_MS = 2000;
+// Full-page image export: output pixels per CSS px, and the tallest page drawn.
+const EXPORT_SCALE = 3;
+const MAX_EXPORT_HEIGHT = 50000;
+// An export may run long; it fails only when no part finishes for this long.
+const EXPORT_IDLE_TIMEOUT_MS = 60000;
 
 function initialCanvasId(): string {
   const fromUrl = new URLSearchParams(window.location.search ?? '').get('canvas')?.trim();
@@ -57,6 +75,24 @@ function popupWasBlocked(): boolean {
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function exportFileName(canvasId: string): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  return `${canvasId.replace(/[^\w.-]+/g, '_') || 'canvas'}-${stamp}.png`;
+}
+
+function downloadBlob(blob: Blob, name: string) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 function dataUrlToBlob(dataUrl: string): Blob {
@@ -79,6 +115,7 @@ export default function Canvas() {
   const [clearArmed, setClearArmed] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'error' | 'ok'; text: string } | null>(null);
   const [capturing, setCapturing] = useState(false);
+  const [exporting, setExporting] = useState<string | null>(null);
   const [blocked, setBlocked] = useState(popupWasBlocked);
   const wsRef = useRef<WebSocket | null>(null);
   const armTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -160,27 +197,40 @@ export default function Canvas() {
 
   // ── Bridge into the html frame ────────────────────────────────────────────
   const bridgeCall = useCallback(
-    (request: CanvasBridgeOp, timeoutMs: number): Promise<string> => {
+    <T = string,>(
+      request: CanvasBridgeOp,
+      timeoutMs: number,
+      onProgress?: (done: number, total: number) => void,
+    ): Promise<T> => {
       const target = iframeRef.current?.contentWindow;
       if (!target) return Promise.reject(new Error('the canvas frame is not available'));
       const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-      return new Promise<string>((resolve, reject) => {
-        const timer = setTimeout(() => {
+      return new Promise<T>((resolve, reject) => {
+        const onTimeout = () => {
           window.removeEventListener('message', onMessage);
           reject(
             new Error(
-              `timed out after ${timeoutMs} ms with no answer from the page (an awaited promise ` +
-                'never settled, or a script is still running); pass a larger timeout_secs or ' +
-                'race the slow part against a timer',
+              onProgress
+                ? `the page stopped answering for ${timeoutMs} ms`
+                : `timed out after ${timeoutMs} ms with no answer from the page (an awaited promise ` +
+                    'never settled, or a script is still running); pass a larger timeout_secs or ' +
+                    'race the slow part against a timer',
             ),
           );
-        }, timeoutMs);
+        };
+        // With progress messages the limit is idle time: each one restarts it.
+        let timer = setTimeout(onTimeout, timeoutMs);
         function onMessage(event: MessageEvent) {
           const data = event.data as CanvasBridgeReply | null;
           if (event.source !== target || !data || data.__zcCanvas !== 1 || data.id !== id) return;
           clearTimeout(timer);
+          if (data.progress && data.ok === undefined) {
+            onProgress?.(data.progress[0], data.progress[1]);
+            timer = setTimeout(onTimeout, timeoutMs);
+            return;
+          }
           window.removeEventListener('message', onMessage);
-          if (data.ok) resolve(data.value ?? '');
+          if (data.ok) resolve((data.value ?? '') as T);
           else reject(new Error(data.error || 'the canvas frame reported an error'));
         }
         window.addEventListener('message', onMessage);
@@ -215,7 +265,7 @@ export default function Canvas() {
       const doc = new DOMParser().parseFromString(srcdoc, 'text/html');
       const background =
         getComputedStyle(document.documentElement).getPropertyValue('--pc-bg-base').trim() || '#1e1e24';
-      const result = await rasterizeDocument(doc, {
+      const result = await rasterizeXhtml(serializeDocument(doc), {
         width: iframe.clientWidth,
         height: iframe.clientHeight,
         crop,
@@ -225,6 +275,52 @@ export default function Canvas() {
         pixelRatio: window.devicePixelRatio || 1,
       });
       return result.dataUrl;
+    },
+    [bridgeCall],
+  );
+
+  /** Draw the whole shown frame, past the visible area, into one full-resolution PNG. */
+  const exportShown = useCallback(
+    async (frame: CanvasFrame, onProgress: (done: number, total: number) => void): Promise<CanvasExportValue> => {
+      if (frame.content_type === 'html') {
+        return bridgeCall<CanvasExportValue>(
+          { op: 'export', scale: EXPORT_SCALE, maxHeight: MAX_EXPORT_HEIGHT },
+          EXPORT_IDLE_TIMEOUT_MS,
+          onProgress,
+        );
+      }
+      // Non-scriptable frames: lay out a copy in a hidden frame that runs no
+      // script (sandboxed without allow-scripts), so its full size can be read.
+      const iframe = iframeRef.current;
+      const srcdoc = iframe?.getAttribute('srcdoc');
+      if (!iframe || !srcdoc) throw new Error('the canvas frame is not available');
+      const probe = document.createElement('iframe');
+      probe.setAttribute('sandbox', 'allow-same-origin');
+      probe.setAttribute('aria-hidden', 'true');
+      probe.tabIndex = -1;
+      probe.style.cssText =
+        `position:fixed;left:-100000px;top:0;width:${iframe.clientWidth}px;` +
+        `height:${iframe.clientHeight}px;border:0;visibility:hidden`;
+      try {
+        await new Promise<void>((resolve) => {
+          probe.onload = () => resolve();
+          probe.srcdoc = srcdoc;
+          document.body.appendChild(probe);
+        });
+        const doc = probe.contentDocument;
+        if (!doc) throw new Error('the canvas frame could not be laid out');
+        const extent = measureDocument(doc, MAX_EXPORT_HEIGHT);
+        const background =
+          getComputedStyle(document.documentElement).getPropertyValue('--pc-bg-base').trim() || '#1e1e24';
+        const out = await exportXhtmlPng(
+          serializeDocument(doc),
+          { width: extent.width, height: extent.height, scale: EXPORT_SCALE, background, onProgress },
+          createPngWriter,
+        );
+        return { blob: out.blob, width: out.width, height: out.height, truncated: extent.truncated };
+      } finally {
+        probe.remove();
+      }
     },
     [bridgeCall],
   );
@@ -525,6 +621,20 @@ export default function Canvas() {
     setSelection(null);
   };
 
+  // Esc cancels region selection (but not a capture already being sent).
+  useEffect(() => {
+    if (!regionMode || sending) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      setRegionMode(false);
+      setDragStart(null);
+      setSelection(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [regionMode, sending]);
+
   const pointIn = (event: React.PointerEvent<HTMLDivElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
     return {
@@ -598,6 +708,29 @@ export default function Canvas() {
     }
   };
 
+  const exportImage = async () => {
+    const frame = displayedFrameRef.current;
+    if (!frame || exporting) return;
+    setNotice(null);
+    setExporting(t('canvas.exporting').replace('{done}', '0').replace('{total}', '…'));
+    try {
+      await showLoaded(frame);
+      const out = await exportShown(frame, (done, total) =>
+        setExporting(t('canvas.exporting').replace('{done}', String(done)).replace('{total}', String(total))),
+      );
+      downloadBlob(out.blob, exportFileName(canvasId));
+      let text = t('canvas.export_done')
+        .replace('{width}', String(out.width))
+        .replace('{height}', String(out.height));
+      if (out.truncated) text += t('canvas.export_truncated').replace('{max}', String(MAX_EXPORT_HEIGHT));
+      showNotice('ok', text);
+    } catch (err) {
+      showNotice('error', `${t('canvas.export_failed')}${errorText(err)}`);
+    } finally {
+      setExporting(null);
+    }
+  };
+
   const isLive = !!currentFrame && currentFrame.frame_id === liveFrameRef.current?.frame_id;
 
   // ── Render ────────────────────────────────────────────────────────────────
@@ -648,6 +781,16 @@ export default function Canvas() {
           )}
         </span>
         <Button
+          variant="ghost"
+          size="sm"
+          onClick={exportImage}
+          disabled={!currentFrame || !!exporting}
+          title={t('canvas.export_image_hint')}
+        >
+          <ImageDown className="h-4 w-4" />
+          <span aria-live="polite">{exporting ?? t('canvas.export_image')}</span>
+        </Button>
+        <Button
           variant={regionMode ? 'primary' : 'ghost'}
           size="sm"
           onClick={() => (regionMode ? exitRegionMode() : setRegionMode(true))}
@@ -683,6 +826,7 @@ export default function Canvas() {
           variant="ghost"
           size="sm"
           onClick={handleReconnect}
+          disabled={connected}
           title={t('canvas.reconnect')}
           aria-label={t('canvas.reconnect')}
         >
