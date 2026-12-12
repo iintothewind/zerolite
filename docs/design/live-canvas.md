@@ -127,12 +127,40 @@ rendered.
   rather than through model output, and `mode=append|prepend` to add inside
   the current `<body>` (html) or root `<svg>` without a snapshot round trip.
   A missing or unknown action lists the valid ones.
+- **R16: The user exports the whole frame as one high-resolution PNG, in the
+  browser.** The canvas window's "Export image" button draws the frame past
+  the visible area at 3x and downloads it; nothing reaches the gateway or the
+  agent (the export is for the user, so a server or tool path would only add
+  an upload). One canvas cannot hold a long page at 3x (Chrome caps a side at
+  about 16384 px, Safari caps the area lower), so `exportXhtmlPng` draws the
+  page in tiles of at most 16 Mpx: each tile is its own SVG whose intrinsic
+  size is the tile's pixels and whose `viewBox` is the tile's slice, so the
+  vector content is rendered at full resolution for that slice only. Tile
+  heights are a multiple of the scale, so seams fall on whole CSS pixels.
+  `createPngWriter` streams the rows through `CompressionStream('deflate')`
+  (zlib, the IDAT format; available on plain-http pages too) into a single
+  RGB PNG, so memory holds one tile plus the compressed output and the image
+  has no size limit of its own.
+  The exported area: the full scroll height up to 50000 CSS px (a taller page
+  is cut there and the user is told), and a width fitted to the content (a
+  fixed-width poster exports at its own width, a full-width page at the
+  viewport width; overflow counts only when the page can scroll to it). A page
+  wider than 16384 / 3 CSS px is drawn at a lower scale. html frames export
+  through the bridge (`op: 'export'`, with progress messages that also reset
+  a 60 s idle timeout); svg, markdown and text frames are laid out in a hidden
+  frame sandboxed without `allow-scripts` and exported from the dashboard.
+  Measured in Chrome: 1100×6000 CSS px → 3300×18000, 4 tiles, about 1 s;
+  1100×40000 → 3300×120000, 25 tiles, 15 MB, about 4 s; no step at the seams.
 
 ## Limits
 
 - The canvas store lives in memory: a gateway restart loses all canvases.
 - With several open viewers, each one runs an `eval`, so side effects repeat.
   Only the first answer counts.
+- An export shows what a capture shows: images the browser loads from
+  http(s) without server inlining, cross-origin fonts, nested frames and video
+  come out blank. Many image viewers cannot open a PNG taller than about
+  32767 px.
 - Rasterizing SVG `foreignObject` depends on the browser. If a browser taints
   the canvas, the capture fails with a named error.
 - A region is offered to every chat tab of that agent in the browser. Within

@@ -1,4 +1,10 @@
-import { rasterizeDocument } from './canvasRaster.ts';
+import {
+  createPngWriter,
+  exportXhtmlPng,
+  measureDocument,
+  rasterizeXhtml,
+  serializeDocument,
+} from './canvasRaster.ts';
 
 const htmlFrameCsp =
   '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob: https: http:; font-src data:; connect-src \'none\'; form-action \'none\'; object-src \'none\'; frame-src \'none\'; base-uri \'none\'">';
@@ -15,7 +21,8 @@ export type CanvasBridgeOp =
       maxEdge: number;
       maxBytes: number;
       maxHeight: number;
-    };
+    }
+  | { op: 'export'; scale: number; maxHeight: number };
 
 /** Request the dashboard posts into an `html` frame. */
 export type CanvasBridgeRequest = CanvasBridgeOp & { __zcCanvas: 1; id: string };
@@ -24,9 +31,22 @@ export type CanvasBridgeRequest = CanvasBridgeOp & { __zcCanvas: 1; id: string }
 export interface CanvasBridgeReply {
   __zcCanvas: 1;
   id: string;
-  ok: boolean;
-  value?: string;
+  /** Absent on progress messages, which come before the answer. */
+  ok?: boolean;
+  /** `eval` / `capture`: a string; `export`: a {@link CanvasExportValue}. */
+  value?: unknown;
   error?: string;
+  /** `export` only: tiles done, tiles in all. */
+  progress?: [number, number];
+}
+
+/** What an `export` answers with. */
+export interface CanvasExportValue {
+  blob: Blob;
+  width: number;
+  height: number;
+  /** The page was taller than `maxHeight`; the image stops there. */
+  truncated: boolean;
 }
 
 // Runs inside the sandboxed frame (opaque origin, scripts allowed). It answers
@@ -35,9 +55,15 @@ export interface CanvasBridgeReply {
 //             frame CSP allows inline scripts but not eval()), first as an
 //             expression, then as a function body, and replies with the
 //             JSON-serialized value;
-//   capture — rasterizes the live document (see canvasRaster.ts).
+//   capture — rasterizes the live document into a bounded JPEG;
+//   export  — draws the whole page into one full-resolution PNG, posting
+//             progress messages before the answer (see canvasRaster.ts).
 const bridgeSource = `(function () {
-  var rasterize = ${rasterizeDocument.toString()};
+  var serializeDocument = ${serializeDocument.toString()};
+  var rasterize = ${rasterizeXhtml.toString()};
+  var measure = ${measureDocument.toString()};
+  var exportPng = ${exportXhtmlPng.toString()};
+  var pngWriter = ${createPngWriter.toString()};
   var results = (window.__zcEvalResults = {});
   function serialize(value) {
     if (value === undefined) return 'undefined';
@@ -73,19 +99,31 @@ const bridgeSource = `(function () {
     if (attempt.error) throw new Error(attempt.error);
     return serialize(await attempt.promise);
   }
+  function background() {
+    var de = document.documentElement;
+    var bg = getComputedStyle(document.body || de).backgroundColor;
+    if (!bg || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)') bg = getComputedStyle(de).backgroundColor;
+    if (!bg || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)') bg = '#ffffff';
+    return bg;
+  }
   async function capture(m) {
     var de = document.documentElement;
     var width = Math.max(de.clientWidth, window.innerWidth || 0);
     var height = Math.min(Math.max(de.scrollHeight, window.innerHeight || 0), m.maxHeight);
-    var bg = getComputedStyle(document.body || de).backgroundColor;
-    if (!bg || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)') bg = getComputedStyle(de).backgroundColor;
-    if (!bg || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)') bg = '#ffffff';
     var crop = m.crop ? { x: m.crop.x + window.scrollX, y: m.crop.y + window.scrollY, w: m.crop.w, h: m.crop.h } : null;
-    var out = await rasterize(document, {
-      width: width, height: height, crop: crop, background: bg,
+    var out = await rasterize(serializeDocument(document), {
+      width: width, height: height, crop: crop, background: background(),
       maxEdge: m.maxEdge, maxBytes: m.maxBytes, pixelRatio: window.devicePixelRatio || 1
     });
     return out.dataUrl;
+  }
+  async function exportPage(m, onProgress) {
+    var extent = measure(document, m.maxHeight);
+    var out = await exportPng(serializeDocument(document), {
+      width: extent.width, height: extent.height, scale: m.scale,
+      background: background(), onProgress: onProgress
+    }, pngWriter);
+    return { blob: out.blob, width: out.width, height: out.height, truncated: extent.truncated };
   }
   window.addEventListener('message', async function (ev) {
     if (ev.source !== window.parent) return;
@@ -95,6 +133,11 @@ const bridgeSource = `(function () {
     try {
       if (m.op === 'eval') reply({ ok: true, value: await evaluate(m.id, String(m.expression)) });
       else if (m.op === 'capture') reply({ ok: true, value: await capture(m) });
+      else if (m.op === 'export') {
+        reply({ ok: true, value: await exportPage(m, function (done, total) {
+          window.parent.postMessage({ ${CANVAS_BRIDGE_TAG}: 1, id: m.id, progress: [done, total] }, '*');
+        }) });
+      }
       else reply({ ok: false, error: 'unknown canvas bridge request' });
     } catch (e) {
       reply({ ok: false, error: String((e && e.message) || e) });
