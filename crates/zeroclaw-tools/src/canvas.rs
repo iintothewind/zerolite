@@ -21,7 +21,9 @@ use zeroclaw_api::media::{MarkerKind, RenderedMarker};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 
+use crate::canvas_images::{ImageInliner, read_permitted_file};
 use crate::image_info::ImageInfoTool;
+use crate::web_fetch::WebFetchTool;
 
 /// Maximum content size per canvas frame (256 KB).
 pub const MAX_CONTENT_SIZE: usize = 256 * 1024;
@@ -50,8 +52,17 @@ const MAX_CANVAS_COUNT: usize = 100;
 /// Maximum number of eval/screenshot requests waiting for a viewer at once.
 const MAX_PENDING_REQUESTS: usize = 32;
 
-/// How long `eval` waits for a viewer's answer.
-const EVAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Total bytes of history frames kept per canvas; the oldest go first, the
+/// current frame always stays. Inlined images make frames large.
+const MAX_HISTORY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Default and bounds of `eval`'s `timeout_secs`.
+const EVAL_TIMEOUT_DEFAULT_SECS: u64 = 10;
+const EVAL_TIMEOUT_MAX_SECS: u64 = 60;
+
+/// Extra time the tool waits beyond the viewer's own eval timeout, so the
+/// viewer's precise "timed out" answer arrives before the tool gives up.
+const EVAL_ANSWER_MARGIN: Duration = Duration::from_secs(3);
 
 /// How long `screenshot` waits for a viewer's answer.
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -61,6 +72,17 @@ const FALLBACK_CANVAS_ID: &str = "default";
 
 /// Allowed content types for canvas frames via the REST API.
 pub const ALLOWED_CONTENT_TYPES: &[&str] = &["html", "svg", "markdown", "text"];
+
+/// Actions the canvas tool accepts.
+const ACTIONS: &[&str] = &[
+    "render",
+    "update",
+    "snapshot",
+    "list",
+    "clear",
+    "eval",
+    "screenshot",
+];
 
 /// A single canvas frame (one render).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +95,32 @@ pub struct CanvasFrame {
     pub content: String,
     /// ISO-8601 timestamp of when the frame was created.
     pub timestamp: String,
+    /// The source as the agent wrote it, when it differs from `content`
+    /// (image references the tool inlined). Server-side only: viewers get
+    /// `content`; `snapshot` and `update` work on this.
+    #[serde(skip)]
+    pub source: Option<String>,
+}
+
+impl CanvasFrame {
+    /// The source as the agent wrote it.
+    pub fn authored(&self) -> &str {
+        self.source.as_deref().unwrap_or(&self.content)
+    }
+}
+
+/// One canvas as `list` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CanvasInfo {
+    pub canvas_id: String,
+    /// Content type of the current frame; `None` when the canvas is empty.
+    pub content_type: Option<String>,
+    /// Bytes of the authored source of the current frame.
+    pub bytes: usize,
+    pub frame_id: Option<String>,
+    pub updated_at: Option<String>,
+    /// Canvas windows currently showing this canvas.
+    pub viewers: usize,
 }
 
 /// What a control request asks the viewer to do.
@@ -95,6 +143,10 @@ pub struct CanvasControl {
     /// The expression for `eval`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expression: Option<String>,
+    /// How long the viewer lets the request run before answering that it
+    /// timed out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 /// One item on a canvas's broadcast channel.
@@ -180,6 +232,8 @@ pub enum PatchError {
     Ambiguous(usize, usize),
     /// The patched frame would exceed [`MAX_CONTENT_SIZE`].
     TooLarge,
+    /// Another frame replaced the one the change was based on.
+    Changed,
 }
 
 impl std::fmt::Display for PatchError {
@@ -199,6 +253,10 @@ impl std::fmt::Display for PatchError {
             Self::TooLarge => write!(
                 f,
                 "the patched frame exceeds the maximum size of {MAX_CONTENT_SIZE} bytes"
+            ),
+            Self::Changed => write!(
+                f,
+                "the canvas changed while this change was being prepared; try again"
             ),
         }
     }
@@ -227,6 +285,12 @@ impl CanvasEntry {
         if self.history.len() > MAX_HISTORY_FRAMES {
             let excess = self.history.len() - MAX_HISTORY_FRAMES;
             self.history.drain(..excess);
+        }
+        let frame_bytes =
+            |f: &CanvasFrame| f.content.len() + f.source.as_ref().map_or(0, String::len);
+        let mut total: usize = self.history.iter().map(frame_bytes).sum();
+        while total > MAX_HISTORY_BYTES && self.history.len() > 1 {
+            total -= frame_bytes(&self.history.remove(0));
         }
         // Best-effort broadcast — ignore errors (no receivers is fine).
         let _ = self.tx.send(CanvasEvent::Frame(frame));
@@ -278,6 +342,98 @@ fn new_frame(content_type: &str, content: &str) -> CanvasFrame {
         content_type: content_type.to_string(),
         content: content.to_string(),
         timestamp: chrono::Utc::now().to_rfc3339(),
+        source: None,
+    }
+}
+
+/// A frame showing `rendered`, remembering `authored` when they differ.
+pub fn frame_with_source(content_type: &str, authored: &str, rendered: String) -> CanvasFrame {
+    let mut frame = new_frame(content_type, "");
+    if rendered != authored {
+        frame.source = Some(authored.to_string());
+    }
+    frame.content = rendered;
+    frame
+}
+
+/// Apply exact-text edits to `source` in order; all or nothing.
+pub fn apply_edits(source: &str, edits: &[CanvasEdit]) -> Result<String, PatchError> {
+    if edits.is_empty() {
+        return Err(PatchError::NoEdits);
+    }
+    let mut content = source.to_string();
+    for (index, edit) in edits.iter().enumerate() {
+        let n = index + 1;
+        if edit.old_text.is_empty() {
+            return Err(PatchError::EmptyOldText(n));
+        }
+        match content.matches(edit.old_text.as_str()).count() {
+            0 => return Err(PatchError::NotFound(n)),
+            1 => content = content.replacen(&edit.old_text, &edit.new_text, 1),
+            count => return Err(PatchError::Ambiguous(n, count)),
+        }
+    }
+    if content.len() > MAX_CONTENT_SIZE {
+        return Err(PatchError::TooLarge);
+    }
+    Ok(content)
+}
+
+/// Where `render` puts new content relative to the current frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderMode {
+    Replace,
+    Append,
+    Prepend,
+}
+
+/// Case-insensitive byte offset of the last `needle` (ASCII) in `haystack`.
+fn rfind_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    haystack.to_ascii_lowercase().rfind(needle)
+}
+
+/// End offset of the first opening `<tag ...>` (ASCII, case-insensitive).
+fn after_open_tag(haystack: &str, tag: &str) -> Option<usize> {
+    let lower = haystack.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find(&format!("<{tag}")) {
+        let start = from + pos;
+        let next = lower.as_bytes().get(start + tag.len() + 1).copied();
+        if matches!(next, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            return lower[start..].find('>').map(|end| start + end + 1);
+        }
+        from = start + 1;
+    }
+    None
+}
+
+/// Combine the current authored source with new content for append/prepend:
+/// inside `<body>` for html, inside the root `<svg>` for svg, else on a new line.
+pub fn combine_sources(content_type: &str, current: &str, added: &str, mode: RenderMode) -> String {
+    let container = match content_type {
+        "html" => Some("body"),
+        "svg" => Some("svg"),
+        _ => None,
+    };
+    let joined = |a: &str, b: &str| {
+        if a.is_empty() || b.is_empty() || a.ends_with('\n') {
+            format!("{a}{b}")
+        } else {
+            format!("{a}\n{b}")
+        }
+    };
+    match mode {
+        RenderMode::Replace => added.to_string(),
+        RenderMode::Append => {
+            match container.and_then(|t| rfind_ascii_ci(current, &format!("</{t}"))) {
+                Some(at) => format!("{}{added}{}", &current[..at], &current[at..]),
+                None => joined(current, added),
+            }
+        }
+        RenderMode::Prepend => match container.and_then(|t| after_open_tag(current, t)) {
+            Some(at) => format!("{}{added}{}", &current[..at], &current[at..]),
+            None => joined(added, current),
+        },
     }
 }
 
@@ -390,26 +546,62 @@ impl CanvasStore {
         let mut store = self.inner.write();
         let entry = store.get_mut(canvas_id).ok_or(PatchError::Empty)?;
         let current = entry.current.as_ref().ok_or(PatchError::Empty)?;
-
-        let mut content = current.content.clone();
-        for (index, edit) in edits.iter().enumerate() {
-            let n = index + 1;
-            if edit.old_text.is_empty() {
-                return Err(PatchError::EmptyOldText(n));
-            }
-            match content.matches(edit.old_text.as_str()).count() {
-                0 => return Err(PatchError::NotFound(n)),
-                1 => content = content.replacen(&edit.old_text, &edit.new_text, 1),
-                count => return Err(PatchError::Ambiguous(n, count)),
-            }
-        }
-        if content.len() > MAX_CONTENT_SIZE {
-            return Err(PatchError::TooLarge);
-        }
-
+        let content = apply_edits(&current.content, edits)?;
         let frame = new_frame(&current.content_type, &content);
         entry.push(frame.clone());
         Ok(frame)
+    }
+
+    /// Publish `frame` like [`Self::render`]. Returns `None` if the maximum
+    /// canvas count has been reached and this is a new canvas.
+    pub fn render_frame(&self, canvas_id: &str, frame: CanvasFrame) -> Option<CanvasFrame> {
+        let mut store = self.inner.write();
+        Self::prune_unused_empty_locked(&mut store);
+        if !store.contains_key(canvas_id) && store.len() >= MAX_CANVAS_COUNT {
+            return None;
+        }
+        store
+            .entry(canvas_id.to_string())
+            .or_insert_with(CanvasEntry::new)
+            .push(frame.clone());
+        Some(frame)
+    }
+
+    /// Publish `frame` only if the canvas still shows `base_frame_id`, so a
+    /// change prepared outside the lock never overwrites a newer frame.
+    pub fn commit_over(
+        &self,
+        canvas_id: &str,
+        base_frame_id: &str,
+        frame: CanvasFrame,
+    ) -> Result<CanvasFrame, PatchError> {
+        let mut store = self.inner.write();
+        let entry = store.get_mut(canvas_id).ok_or(PatchError::Changed)?;
+        match &entry.current {
+            Some(current) if current.frame_id == base_frame_id => {}
+            _ => return Err(PatchError::Changed),
+        }
+        entry.push(frame.clone());
+        Ok(frame)
+    }
+
+    /// Every canvas that has content or a viewer, sorted by id.
+    pub fn list_info(&self) -> Vec<CanvasInfo> {
+        let store = self.inner.read();
+        let mut infos: Vec<CanvasInfo> = store
+            .iter()
+            .filter(|(_, entry)| entry.current.is_some() || entry.tx.receiver_count() > 0)
+            .map(|(id, entry)| CanvasInfo {
+                canvas_id: id.clone(),
+                content_type: entry.current.as_ref().map(|f| f.content_type.clone()),
+                bytes: entry.current.as_ref().map_or(0, |f| f.authored().len()),
+                frame_id: entry.current.as_ref().map(|f| f.frame_id.clone()),
+                updated_at: entry.current.as_ref().map(|f| f.timestamp.clone()),
+                viewers: entry.tx.receiver_count(),
+            })
+            .collect();
+        infos.sort_by(|a, b| a.canvas_id.cmp(&b.canvas_id));
+        infos
     }
 
     /// Get the current (most recent) frame for a canvas.
@@ -482,6 +674,17 @@ impl CanvasStore {
         kind: CanvasRequestKind,
         expression: Option<String>,
     ) -> Result<PendingRequest, RequestError> {
+        self.request_with_timeout(canvas_id, kind, expression, None)
+    }
+
+    /// [`Self::request`] telling the viewer how long it may run the request.
+    pub fn request_with_timeout(
+        &self,
+        canvas_id: &str,
+        kind: CanvasRequestKind,
+        expression: Option<String>,
+        timeout_ms: Option<u64>,
+    ) -> Result<PendingRequest, RequestError> {
         let store = self.inner.read();
         let entry = store.get(canvas_id).ok_or(RequestError::NoViewer)?;
         if entry.tx.receiver_count() == 0 {
@@ -513,6 +716,7 @@ impl CanvasStore {
             request_id,
             kind,
             expression,
+            timeout_ms,
         }));
         Ok(request)
     }
@@ -613,7 +817,9 @@ pub struct CanvasTool {
     store: CanvasStore,
     default_canvas_id: String,
     screenshot_dir: Option<PathBuf>,
-    screenshot_policy: Option<Arc<SecurityPolicy>>,
+    policy: Option<Arc<SecurityPolicy>>,
+    image_fetcher: Option<Arc<WebFetchTool>>,
+    inliner: ImageInliner,
 }
 
 impl CanvasTool {
@@ -622,7 +828,9 @@ impl CanvasTool {
             store,
             default_canvas_id: FALLBACK_CANVAS_ID.to_string(),
             screenshot_dir: None,
-            screenshot_policy: None,
+            policy: None,
+            image_fetcher: None,
+            inliner: ImageInliner::new(None, None),
         }
     }
 
@@ -645,43 +853,239 @@ impl CanvasTool {
         self
     }
 
-    /// Agent policy deciding whether screenshots go to its temp directory
+    /// The agent's policy: decides which local files `content_path` and image
+    /// references may read, and whether screenshots go to its temp directory
     /// (`/tmp/zeroclaw/<agent>/screenshots`) instead of the fallback.
     #[must_use]
-    pub fn with_screenshot_policy(mut self, policy: Arc<SecurityPolicy>) -> Self {
-        self.screenshot_policy = Some(policy);
+    pub fn with_policy(mut self, policy: Arc<SecurityPolicy>) -> Self {
+        self.policy = Some(policy);
+        self.inliner = ImageInliner::new(self.policy.clone(), self.image_fetcher.clone());
+        self
+    }
+
+    /// Fetcher for http(s) image references, carrying the `web_fetch` domain
+    /// and private-host rules. Without one, URLs are left for the browser.
+    #[must_use]
+    pub fn with_image_fetcher(mut self, fetcher: Arc<WebFetchTool>) -> Self {
+        self.image_fetcher = Some(fetcher);
+        self.inliner = ImageInliner::new(self.policy.clone(), self.image_fetcher.clone());
         self
     }
 
     fn request_failure(&self, canvas_id: &str, error: RequestError) -> ToolResult {
         match error {
-            RequestError::NoViewer => failure(format!(
-                "No canvas viewer is open for '{canvas_id}'. Ask the user to open the Canvas window \
-                 (sidebar Canvas icon) on this canvas, then try again."
-            )),
+            RequestError::NoViewer => {
+                let watched: Vec<String> = self
+                    .store
+                    .list_info()
+                    .into_iter()
+                    .filter(|info| info.viewers > 0)
+                    .map(|info| info.canvas_id)
+                    .collect();
+                let open = if watched.is_empty() {
+                    "No canvas window is open at all.".to_string()
+                } else {
+                    format!(
+                        "Canvas windows are open on: {}. Render to one of those, or",
+                        watched.join(", ")
+                    )
+                };
+                failure(format!(
+                    "No canvas viewer is open for '{canvas_id}'. {open} ask the user to show \
+                     '{canvas_id}' in the Canvas window (sidebar Canvas icon, canvas dropdown), \
+                     then try again."
+                ))
+            }
             RequestError::TooMany => {
                 failure("Too many canvas requests are already waiting; try again shortly.")
             }
         }
     }
 
-    async fn eval(&self, canvas_id: &str, expression: &str) -> ToolResult {
-        let request = match self.store.request(
+    async fn eval(&self, canvas_id: &str, expression: &str, timeout_secs: u64) -> ToolResult {
+        let timeout = Duration::from_secs(timeout_secs);
+        let request = match self.store.request_with_timeout(
             canvas_id,
             CanvasRequestKind::Eval,
             Some(expression.to_string()),
+            Some(timeout.as_millis() as u64),
         ) {
             Ok(request) => request,
             Err(error) => return self.request_failure(canvas_id, error),
         };
-        match request.wait(EVAL_TIMEOUT).await {
+        match request.wait(timeout + EVAL_ANSWER_MARGIN).await {
             Some(Ok(CanvasResponse::Text(text))) => success(text),
             Some(Ok(CanvasResponse::Image(_))) => failure("Viewer answered eval with an image"),
             Some(Err(error)) => failure(format!("Eval failed in the canvas viewer: {error}")),
             None => failure(format!(
-                "No canvas viewer answered within {}s; the canvas window may be closed or busy.",
-                EVAL_TIMEOUT.as_secs()
+                "No canvas viewer answered within {}s; the canvas window may have been closed \
+                 or the page is busy.",
+                (timeout + EVAL_ANSWER_MARGIN).as_secs()
             )),
+        }
+    }
+
+    /// The authored content a `render` call asks for: `content`, or the file
+    /// at `content_path`, with its content type.
+    async fn render_input(&self, args: &serde_json::Value) -> Result<(String, String), String> {
+        let explicit_type = args.get("content_type").and_then(|v| v.as_str());
+        let content = args.get("content").and_then(|v| v.as_str());
+        let path = args
+            .get("content_path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let (content, inferred) = match (content, path) {
+            (Some(_), Some(_)) => {
+                return Err("Give either content or content_path, not both".into());
+            }
+            (None, None) => {
+                return Err(
+                    "Missing required parameter: content or content_path (for render action)"
+                        .into(),
+                );
+            }
+            (Some(content), None) => (content.to_string(), None),
+            (None, Some(path)) => {
+                let Some(policy) = &self.policy else {
+                    return Err("content_path is unavailable: no agent policy to check it".into());
+                };
+                let bytes = read_permitted_file(policy, path, MAX_CONTENT_SIZE)
+                    .await
+                    .map_err(|e| format!("content_path: {e}"))?;
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| format!("content_path: {path} is not UTF-8 text"))?;
+                let ext = std::path::Path::new(path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase);
+                let inferred = match ext.as_deref() {
+                    Some("html" | "htm") => Some("html"),
+                    Some("svg") => Some("svg"),
+                    Some("md" | "markdown") => Some("markdown"),
+                    Some("txt") => Some("text"),
+                    _ => None,
+                };
+                (text, inferred)
+            }
+        };
+        let content_type = explicit_type.or(inferred).unwrap_or("html").to_string();
+        if !ALLOWED_CONTENT_TYPES.contains(&content_type.as_str()) {
+            return Err(format!(
+                "Invalid content_type '{content_type}'. Allowed: {}",
+                ALLOWED_CONTENT_TYPES.join(", ")
+            ));
+        }
+        if content.len() > MAX_CONTENT_SIZE {
+            return Err(format!(
+                "Content exceeds maximum size of {MAX_CONTENT_SIZE} bytes"
+            ));
+        }
+        Ok((content_type, content))
+    }
+
+    async fn render(&self, canvas_id: &str, args: &serde_json::Value) -> ToolResult {
+        let mode = match args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("replace")
+        {
+            "replace" => RenderMode::Replace,
+            "append" => RenderMode::Append,
+            "prepend" => RenderMode::Prepend,
+            other => {
+                return failure(format!(
+                    "Invalid mode '{other}'. Allowed: replace, append, prepend"
+                ));
+            }
+        };
+        let (content_type, added) = match self.render_input(args).await {
+            Ok(input) => input,
+            Err(error) => return failure(error),
+        };
+
+        let base = match mode {
+            RenderMode::Replace => None,
+            _ => self.store.snapshot(canvas_id),
+        };
+        let authored = match &base {
+            None => added,
+            Some(current) => {
+                if current.content_type != content_type {
+                    return failure(format!(
+                        "Cannot {} {content_type} content to canvas '{canvas_id}', which shows \
+                         {}; render with mode=replace instead.",
+                        if mode == RenderMode::Append {
+                            "append"
+                        } else {
+                            "prepend"
+                        },
+                        current.content_type
+                    ));
+                }
+                let combined = combine_sources(&content_type, current.authored(), &added, mode);
+                if combined.len() > MAX_CONTENT_SIZE {
+                    return failure(format!(
+                        "The combined frame exceeds the maximum size of {MAX_CONTENT_SIZE} bytes"
+                    ));
+                }
+                combined
+            }
+        };
+
+        let inlined = self.inliner.inline(&content_type, &authored).await;
+        let summary = inlined.summary();
+        let frame = frame_with_source(&content_type, &authored, inlined.content);
+        let verb = match mode {
+            RenderMode::Replace => "Rendered",
+            RenderMode::Append => "Appended",
+            RenderMode::Prepend => "Prepended",
+        };
+        let published = match &base {
+            None => self.store.render_frame(canvas_id, frame).ok_or_else(|| {
+                format!(
+                    "Maximum canvas count ({MAX_CANVAS_COUNT}) reached. Clear unused canvases first."
+                )
+            }),
+            Some(current) => self
+                .store
+                .commit_over(canvas_id, &current.frame_id, frame)
+                .map_err(|e| format!("{verb} nothing to canvas '{canvas_id}': {e}")),
+        };
+        match published {
+            Ok(frame) => success(format!(
+                "{verb} {content_type} content to canvas '{canvas_id}' (frame: {}, {} bytes){summary}",
+                frame.frame_id,
+                authored.len()
+            )),
+            Err(error) => failure(error),
+        }
+    }
+
+    async fn update(&self, canvas_id: &str, edits: &[CanvasEdit]) -> ToolResult {
+        let fail = |e: PatchError| {
+            failure(format!(
+                "Update of canvas '{canvas_id}' failed, nothing changed: {e}"
+            ))
+        };
+        let Some(current) = self.store.snapshot(canvas_id) else {
+            return fail(PatchError::Empty);
+        };
+        let authored = match apply_edits(current.authored(), edits) {
+            Ok(authored) => authored,
+            Err(e) => return fail(e),
+        };
+        let inlined = self.inliner.inline(&current.content_type, &authored).await;
+        let summary = inlined.summary();
+        let frame = frame_with_source(&current.content_type, &authored, inlined.content);
+        match self.store.commit_over(canvas_id, &current.frame_id, frame) {
+            Ok(frame) => success(format!(
+                "Applied {} edit(s) to canvas '{canvas_id}' (frame: {}, {} bytes){summary}",
+                edits.len(),
+                frame.frame_id,
+                authored.len()
+            )),
+            Err(e) => fail(e),
         }
     }
 
@@ -717,7 +1121,7 @@ impl CanvasTool {
             }
         };
 
-        let dir = match &self.screenshot_policy {
+        let dir = match &self.policy {
             Some(policy) => {
                 policy.agent_file_dir(zeroclaw_config::policy::AGENT_TEMP_SCREENSHOTS, &fallback)
             }
@@ -761,13 +1165,16 @@ impl Tool for CanvasTool {
 
     fn description(&self) -> &str {
         "Show content (HTML, SVG, Markdown, text) to the user on a live web canvas and read back \
-         what they see. Actions: render (replace the whole canvas), update (change part of the \
-         current frame: edits=[{old_text,new_text}], each old_text must occur exactly once in \
-         the current source; prefer it over render for small changes), snapshot (current \
-         source), clear, eval (run a JavaScript expression inside the live html frame and get \
-         its JSON result), screenshot (capture the canvas as rendered in the user's browser and \
-         see it as an image). eval and screenshot need the user's Canvas window open. canvas_id \
-         defaults to this agent's own canvas."
+         what they see. Actions: render (content, or content_path to a file; mode=replace by \
+         default, or append/prepend to the current frame), update (change part of the current \
+         frame: edits=[{old_text,new_text}], each old_text must occur exactly once in the \
+         current source; prefer it over render for small changes), snapshot (current source), \
+         list (all canvases and whether a window shows them), clear, eval (run JavaScript inside \
+         the live html frame and get its JSON result; timeout_secs), screenshot (capture the \
+         canvas as rendered in the user's browser and see it as an image). Images: in html/svg \
+         write <img src> as a local file path or an http(s) URL; the server inlines it. Never \
+         paste base64. eval and screenshot need the user's Canvas window open on that canvas. \
+         canvas_id defaults to this agent's own canvas."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -777,7 +1184,7 @@ impl Tool for CanvasTool {
                 "action": {
                     "type": "string",
                     "description": "Action to perform on the canvas.",
-                    "enum": ["render", "update", "snapshot", "clear", "eval", "screenshot"]
+                    "enum": ["render", "update", "snapshot", "list", "clear", "eval", "screenshot"]
                 },
                 "canvas_id": {
                     "type": "string",
@@ -785,12 +1192,25 @@ impl Tool for CanvasTool {
                 },
                 "content_type": {
                     "type": "string",
-                    "description": "Content type for render action: html, svg, markdown, or text.",
+                    "description": "Content type for render: html (default), svg, markdown, or text. \
+                        With content_path it defaults from the file extension.",
                     "enum": ["html", "svg", "markdown", "text"]
                 },
                 "content": {
                     "type": "string",
-                    "description": "Full content to render (for render action)."
+                    "description": "Content to render. Image references (<img src>, SVG <image href>) \
+                        may be local file paths or http(s) URLs; the server inlines them."
+                },
+                "content_path": {
+                    "type": "string",
+                    "description": "For render, instead of content: a file to read the content from \
+                        (absolute, or relative to the workspace). Use it for large pages."
+                },
+                "mode": {
+                    "type": "string",
+                    "description": "For render: replace the frame (default), or append/prepend the \
+                        content inside the current frame's <body> (html) or <svg> (svg).",
+                    "enum": ["replace", "append", "prepend"]
                 },
                 "edits": {
                     "type": "array",
@@ -808,6 +1228,12 @@ impl Tool for CanvasTool {
                     "type": "string",
                     "description": "JavaScript expression for eval, run in the live html frame; may be async. \
                         Its value is returned JSON-serialized."
+                },
+                "timeout_secs": {
+                    "type": "integer",
+                    "description": "For eval: how long the expression may run (default 10, max 60).",
+                    "minimum": 1,
+                    "maximum": 60
                 }
             },
             "required": ["action"]
@@ -816,7 +1242,10 @@ impl Tool for CanvasTool {
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
         let Some(action) = args.get("action").and_then(|v| v.as_str()) else {
-            return Ok(failure("Missing required parameter: action"));
+            return Ok(failure(format!(
+                "Missing required parameter: action (one of: {})",
+                ACTIONS.join(", ")
+            )));
         };
 
         let canvas_id = args
@@ -827,37 +1256,7 @@ impl Tool for CanvasTool {
             .unwrap_or(&self.default_canvas_id);
 
         let result = match action {
-            "render" => {
-                let content_type = args
-                    .get("content_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("html");
-                if !ALLOWED_CONTENT_TYPES.contains(&content_type) {
-                    return Ok(failure(format!(
-                        "Invalid content_type '{content_type}'. Allowed: {}",
-                        ALLOWED_CONTENT_TYPES.join(", ")
-                    )));
-                }
-                let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
-                    return Ok(failure(
-                        "Missing required parameter: content (for render action)",
-                    ));
-                };
-                if content.len() > MAX_CONTENT_SIZE {
-                    return Ok(failure(format!(
-                        "Content exceeds maximum size of {MAX_CONTENT_SIZE} bytes"
-                    )));
-                }
-                match self.store.render(canvas_id, content_type, content) {
-                    Some(frame) => success(format!(
-                        "Rendered {content_type} content to canvas '{canvas_id}' (frame: {})",
-                        frame.frame_id
-                    )),
-                    None => failure(format!(
-                        "Maximum canvas count ({MAX_CANVAS_COUNT}) reached. Clear unused canvases first."
-                    )),
-                }
-            }
+            "render" => self.render(canvas_id, &args).await,
 
             "update" => {
                 let edits: Vec<CanvasEdit> = match args.get("edits") {
@@ -875,25 +1274,30 @@ impl Tool for CanvasTool {
                         ));
                     }
                 };
-                match self.store.patch(canvas_id, &edits) {
-                    Ok(frame) => success(format!(
-                        "Applied {} edit(s) to canvas '{canvas_id}' (frame: {}, {} bytes)",
-                        edits.len(),
-                        frame.frame_id,
-                        frame.content.len()
-                    )),
-                    Err(e) => failure(format!(
-                        "Update of canvas '{canvas_id}' failed, nothing changed: {e}"
-                    )),
-                }
+                self.update(canvas_id, &edits).await
             }
 
             "snapshot" => match self.store.snapshot(canvas_id) {
                 Some(frame) => success(
-                    serde_json::to_string_pretty(&frame).unwrap_or_else(|_| frame.content.clone()),
+                    serde_json::to_string_pretty(&json!({
+                        "frame_id": frame.frame_id,
+                        "content_type": frame.content_type,
+                        "content": frame.authored(),
+                        "timestamp": frame.timestamp,
+                    }))
+                    .unwrap_or_else(|_| frame.authored().to_string()),
                 ),
                 None => success(format!("Canvas '{canvas_id}' is empty")),
             },
+
+            "list" => {
+                let infos = self.store.list_info();
+                if infos.is_empty() {
+                    success("No canvases have content or an open window.")
+                } else {
+                    success(serde_json::to_string_pretty(&infos).unwrap_or_default())
+                }
+            }
 
             "clear" => {
                 if self.store.clear(canvas_id) {
@@ -909,13 +1313,19 @@ impl Tool for CanvasTool {
                         "Missing required parameter: expression (for eval action)",
                     ));
                 };
-                self.eval(canvas_id, expression).await
+                let timeout_secs = args
+                    .get("timeout_secs")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(EVAL_TIMEOUT_DEFAULT_SECS)
+                    .clamp(1, EVAL_TIMEOUT_MAX_SECS);
+                self.eval(canvas_id, expression, timeout_secs).await
             }
 
             "screenshot" => self.screenshot(canvas_id).await,
 
             other => failure(format!(
-                "Unknown action: '{other}'. Valid actions: render, update, snapshot, clear, eval, screenshot"
+                "Unknown action: '{other}'. Valid actions: {}",
+                ACTIONS.join(", ")
             )),
         };
         Ok(result)
@@ -1520,5 +1930,250 @@ mod tests {
             .unwrap();
         assert!(!result.success);
         assert!(store.snapshot("default").is_none());
+    }
+
+    fn png_1x1() -> Vec<u8> {
+        vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00,
+        ]
+    }
+
+    fn workspace_policy(workspace: &std::path::Path) -> Arc<SecurityPolicy> {
+        Arc::new(SecurityPolicy {
+            workspace_dir: workspace.to_path_buf(),
+            forbidden_paths: Vec::new(),
+            ..SecurityPolicy::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn render_inlines_local_images_but_snapshot_and_update_keep_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        std::fs::write(workspace.join("pic.png"), png_1x1()).unwrap();
+        let store = CanvasStore::new();
+        let tool = CanvasTool::new(store.clone()).with_policy(workspace_policy(&workspace));
+
+        let result = tool
+            .execute(json!({"action": "render", "canvas_id": "test",
+                "content": "<h1>A</h1><img src=\"pic.png\">"}))
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert!(
+            result.output.contains("pic.png: inlined"),
+            "{}",
+            result.output
+        );
+        let frame = store.snapshot("test").unwrap();
+        assert!(frame.content.contains("src=\"data:image/png;base64,"));
+        assert_eq!(frame.authored(), "<h1>A</h1><img src=\"pic.png\">");
+
+        let snap = tool
+            .execute(json!({"action": "snapshot", "canvas_id": "test"}))
+            .await
+            .unwrap();
+        assert!(snap.output.contains("pic.png"));
+        assert!(
+            !snap.output.contains("base64"),
+            "the model never sees base64"
+        );
+
+        let updated = tool
+            .execute(json!({"action": "update", "canvas_id": "test",
+                "edits": [{"old_text": "<h1>A</h1>", "new_text": "<h1>B</h1>"}]}))
+            .await
+            .unwrap();
+        assert!(updated.success, "{:?}", updated.error);
+        let frame = store.snapshot("test").unwrap();
+        assert!(
+            frame
+                .content
+                .starts_with("<h1>B</h1><img src=\"data:image/png;base64,")
+        );
+        assert_eq!(frame.authored(), "<h1>B</h1><img src=\"pic.png\">");
+    }
+
+    #[tokio::test]
+    async fn render_reads_content_path_and_infers_the_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        std::fs::write(workspace.join("chart.svg"), "<svg><rect/></svg>").unwrap();
+        let store = CanvasStore::new();
+        let tool = CanvasTool::new(store.clone()).with_policy(workspace_policy(&workspace));
+
+        let result = tool
+            .execute(json!({"action": "render", "canvas_id": "test", "content_path": "chart.svg"}))
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        let frame = store.snapshot("test").unwrap();
+        assert_eq!(frame.content_type, "svg");
+        assert_eq!(frame.content, "<svg><rect/></svg>");
+
+        let both = tool
+            .execute(json!({"action": "render", "content": "x", "content_path": "chart.svg"}))
+            .await
+            .unwrap();
+        assert!(both.error.unwrap().contains("not both"));
+
+        let missing = tool
+            .execute(json!({"action": "render", "content_path": "nope.html"}))
+            .await
+            .unwrap();
+        assert!(missing.error.unwrap().contains("content_path"));
+    }
+
+    #[tokio::test]
+    async fn content_path_without_policy_is_refused() {
+        let tool = CanvasTool::new(CanvasStore::new());
+        let result = tool
+            .execute(json!({"action": "render", "content_path": "/etc/hostname"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result.error.unwrap().contains("no agent policy"));
+    }
+
+    #[tokio::test]
+    async fn render_append_and_prepend_go_inside_body() {
+        let store = CanvasStore::new();
+        store.render("test", "html", "<html><body><p>chart</p></body></html>");
+        let tool = CanvasTool::new(store.clone());
+
+        let appended = tool
+            .execute(
+                json!({"action": "render", "canvas_id": "test", "mode": "append",
+                "content": "<p>after</p>"}),
+            )
+            .await
+            .unwrap();
+        assert!(appended.success, "{:?}", appended.error);
+        let prepended = tool
+            .execute(
+                json!({"action": "render", "canvas_id": "test", "mode": "prepend",
+                "content": "<p>before</p>"}),
+            )
+            .await
+            .unwrap();
+        assert!(prepended.success, "{:?}", prepended.error);
+        assert_eq!(
+            store.snapshot("test").unwrap().content,
+            "<html><body><p>before</p><p>chart</p><p>after</p></body></html>"
+        );
+        assert_eq!(store.history("test").len(), 3);
+
+        let mismatch = tool
+            .execute(
+                json!({"action": "render", "canvas_id": "test", "mode": "append",
+                "content_type": "svg", "content": "<svg/>"}),
+            )
+            .await
+            .unwrap();
+        assert!(mismatch.error.unwrap().contains("mode=replace"));
+    }
+
+    #[test]
+    fn combine_sources_handles_fragments_svg_and_text() {
+        assert_eq!(
+            combine_sources("html", "<p>a</p>", "<p>b</p>", RenderMode::Append),
+            "<p>a</p>\n<p>b</p>"
+        );
+        assert_eq!(
+            combine_sources(
+                "svg",
+                "<svg width=\"2\"><rect/></svg>",
+                "<circle/>",
+                RenderMode::Prepend
+            ),
+            "<svg width=\"2\"><circle/><rect/></svg>"
+        );
+        assert_eq!(
+            combine_sources("html", "<BODY class=x>a</BODY>", "b", RenderMode::Prepend),
+            "<BODY class=x>ba</BODY>"
+        );
+        assert_eq!(
+            combine_sources("text", "one\n", "two", RenderMode::Append),
+            "one\ntwo"
+        );
+    }
+
+    #[test]
+    fn commit_over_refuses_a_stale_base() {
+        let store = CanvasStore::new();
+        let first = store.render("test", "html", "a").unwrap();
+        store.render("test", "html", "b").unwrap();
+        let stale = store.commit_over("test", &first.frame_id, new_frame("html", "c"));
+        assert_eq!(stale.unwrap_err(), PatchError::Changed);
+        assert_eq!(store.snapshot("test").unwrap().content, "b");
+    }
+
+    #[tokio::test]
+    async fn list_reports_content_and_viewers() {
+        let store = CanvasStore::new();
+        store.render("zero", "html", "<p>x</p>");
+        let _viewer = store.subscribe("image-test").unwrap();
+        let tool = CanvasTool::new(store.clone());
+        let result = tool.execute(json!({"action": "list"})).await.unwrap();
+        assert!(result.success);
+        let infos: serde_json::Value = serde_json::from_str(result.output.as_str()).unwrap();
+        assert_eq!(infos[0]["canvas_id"], "image-test");
+        assert_eq!(infos[0]["viewers"], 1);
+        assert!(infos[0]["content_type"].is_null());
+        assert_eq!(infos[1]["canvas_id"], "zero");
+        assert_eq!(infos[1]["bytes"], 8);
+        assert_eq!(infos[1]["viewers"], 0);
+    }
+
+    #[tokio::test]
+    async fn no_viewer_error_names_the_watched_canvases() {
+        let store = CanvasStore::new();
+        store.render("image-test", "html", "<p>x</p>");
+        let _viewer = store.subscribe("zero").unwrap();
+        let tool = CanvasTool::new(store);
+        let result = tool
+            .execute(json!({"action": "eval", "canvas_id": "image-test", "expression": "1"}))
+            .await
+            .unwrap();
+        let error = result.error.unwrap();
+        assert!(error.contains("open on: zero"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn eval_sends_its_clamped_timeout_to_the_viewer() {
+        let store = CanvasStore::new();
+        store.render("test", "html", "<p>x</p>");
+        let rx = store.subscribe("test").unwrap();
+        let viewer = answer_next(store.clone(), rx, |_| (Some("1".into()), None));
+        let tool = CanvasTool::new(store.clone());
+        let result = tool
+            .execute(
+                json!({"action": "eval", "canvas_id": "test", "expression": "1",
+                "timeout_secs": 600}),
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(viewer.await.unwrap().timeout_ms, Some(60_000));
+    }
+
+    #[tokio::test]
+    async fn missing_action_lists_the_valid_actions() {
+        let tool = CanvasTool::new(CanvasStore::new());
+        let result = tool.execute(json!({})).await.unwrap();
+        let error = result.error.unwrap();
+        assert!(error.contains("render, update, snapshot, list"), "{error}");
+    }
+
+    #[test]
+    fn history_drops_old_frames_past_the_byte_budget() {
+        let store = CanvasStore::new();
+        let big = "x".repeat(MAX_HISTORY_BYTES / 3 + 1);
+        for _ in 0..4 {
+            store.render("test", "text", &big);
+        }
+        assert_eq!(store.history("test").len(), 2);
     }
 }

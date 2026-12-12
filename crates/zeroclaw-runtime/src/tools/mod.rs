@@ -2357,15 +2357,29 @@ fn all_tools_with_runtime_on_thread(
     register_tool!("calculator", Arc::new(CalculatorTool::new()));
     #[cfg(feature = "tools-external")]
     register_tool!("weather", Arc::new(WeatherTool::new()));
-    register_tool!(
-        "canvas",
-        Arc::new(
-            CanvasTool::new(canvas_store.unwrap_or_default())
-                .with_default_canvas(agent_alias)
-                .with_screenshot_dir(workspace_dir.join("canvas_screenshots"))
-                .with_screenshot_policy(security.clone())
-        )
-    );
+    register_tool!("canvas", {
+        let mut canvas = CanvasTool::new(canvas_store.unwrap_or_default())
+            .with_default_canvas(agent_alias)
+            .with_screenshot_dir(workspace_dir.join("canvas_screenshots"))
+            .with_policy(security.clone());
+        // http(s) image references are fetched under the web_fetch rules;
+        // with web_fetch off they stay links for the browser to load.
+        if web_fetch_config.enabled
+            && let Ok(fetcher) = WebFetchTool::new(
+                security.clone(),
+                web_fetch_config.allowed_domains.clone(),
+                web_fetch_config.blocked_domains.clone(),
+                web_fetch_config.max_response_size,
+                web_fetch_config.timeout_secs,
+                web_fetch_config.firecrawl.clone(),
+                web_fetch_config.allowed_private_hosts.clone(),
+                root_config.security.nat64_prefixes.clone(),
+            )
+        {
+            canvas = canvas.with_image_fetcher(Arc::new(fetcher));
+        }
+        Arc::new(canvas)
+    });
     register_tool!("TodoWrite", Arc::new(TodoWriteTool::new()));
 
     // Register discord_search if any configured Discord alias has

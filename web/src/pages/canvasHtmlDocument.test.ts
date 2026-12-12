@@ -12,6 +12,10 @@ test('canvasHtmlDocument installs CSP first without stripping literal tags or bo
     'CSP meta must be emitted first in application-controlled head',
   );
   assert.ok(doc.includes("connect-src 'none'"), 'connect-src must be locked down');
+  assert.ok(
+    doc.includes('img-src data: blob: https:;'),
+    'img-src allows https images as the fallback for links the server did not inline',
+  );
   assert.ok(doc.includes("form-action 'none'"), 'form-action must be locked down');
   assert.ok(
     doc.includes('<textarea><body>example</body></textarea>'),

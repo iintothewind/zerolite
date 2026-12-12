@@ -22,6 +22,7 @@ interface CanvasControl {
   request_id: string;
   kind: 'eval' | 'screenshot';
   expression?: string;
+  timeout_ms?: number;
 }
 
 interface WsCanvasMessage {
@@ -37,7 +38,9 @@ const MAX_SCREENSHOT_EDGE = 1600;
 const MAX_SCREENSHOT_BYTES = 512 * 1024;
 // Tallest html document captured for the agent, CSS px.
 const MAX_CAPTURE_HEIGHT = 4000;
-const EVAL_BRIDGE_TIMEOUT_MS = 9000;
+// Used when the agent did not send its own eval timeout (older gateways).
+const EVAL_BRIDGE_TIMEOUT_MS = 10000;
+const EVAL_BRIDGE_TIMEOUT_MAX_MS = 60000;
 const CAPTURE_BRIDGE_TIMEOUT_MS = 18000;
 // The capture indicator stays up at least this long so the user notices it.
 const CAPTURE_PILL_MIN_MS = 1500;
@@ -164,7 +167,13 @@ export default function Canvas() {
       return new Promise<string>((resolve, reject) => {
         const timer = setTimeout(() => {
           window.removeEventListener('message', onMessage);
-          reject(new Error('the canvas frame did not answer'));
+          reject(
+            new Error(
+              `timed out after ${timeoutMs} ms with no answer from the page (an awaited promise ` +
+                'never settled, or a script is still running); pass a larger timeout_secs or ' +
+                'race the slow part against a timer',
+            ),
+          );
         }, timeoutMs);
         function onMessage(event: MessageEvent) {
           const data = event.data as CanvasBridgeReply | null;
@@ -237,7 +246,11 @@ export default function Canvas() {
               `content_type '${live.content_type}' is not scriptable; use snapshot to read its source`,
             );
           }
-          payload = await bridgeCall({ op: 'eval', expression: request.expression ?? '' }, EVAL_BRIDGE_TIMEOUT_MS);
+          const timeoutMs = Math.min(
+            Math.max(request.timeout_ms ?? EVAL_BRIDGE_TIMEOUT_MS, 1000),
+            EVAL_BRIDGE_TIMEOUT_MAX_MS,
+          );
+          payload = await bridgeCall({ op: 'eval', expression: request.expression ?? '' }, timeoutMs);
         } else {
           payload = await captureShown(live, null);
         }
@@ -397,7 +410,7 @@ export default function Canvas() {
     // object-src would otherwise fall back to * and allow <object>,
     // <embed>, and <applet> to load external content from these frames.
     const noScriptCsp =
-      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; script-src \'none\'; object-src \'none\'">';
+      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data: https:; script-src \'none\'; object-src \'none\'">';
 
     // Inert placeholder document: the deny-by-default fallback for any
     // unrecognised content_type.

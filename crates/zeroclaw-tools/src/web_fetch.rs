@@ -194,6 +194,30 @@ impl WebFetchTool {
         R: Fn(String) -> F,
         F: std::future::Future<Output = anyhow::Result<ResolvedWebFetchTarget>>,
     {
+        match self
+            .follow_redirects_with(first, timeout_secs, resolve)
+            .await
+        {
+            Ok(response) => RedirectedFetch {
+                result: self.read_fetch_response(response).await,
+                redirect_refused: false,
+            },
+            Err(failed) => failed,
+        }
+    }
+
+    /// The redirect walk of `fetch_following_redirects_with`, ending at the
+    /// first non-redirect response, which is returned unread.
+    async fn follow_redirects_with<R, F>(
+        &self,
+        first: ResolvedWebFetchTarget,
+        timeout_secs: u64,
+        resolve: R,
+    ) -> Result<reqwest::Response, RedirectedFetch>
+    where
+        R: Fn(String) -> F,
+        F: std::future::Future<Output = anyhow::Result<ResolvedWebFetchTarget>>,
+    {
         let timed_out = || {
             RedirectedFetch::failed(format!(
                 "HTTP request failed: timed out after {timeout_secs}s while following redirects"
@@ -204,31 +228,32 @@ impl WebFetchTool {
         for hop in 0..=MAX_REDIRECTS {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
-                return timed_out();
+                return Err(timed_out());
             }
             let client = match self.build_pinned_client(&target, remaining) {
                 Ok(client) => client,
                 Err(e) => {
-                    return RedirectedFetch::failed(format!("Failed to build HTTP client: {e}"));
+                    return Err(RedirectedFetch::failed(format!(
+                        "Failed to build HTTP client: {e}"
+                    )));
                 }
             };
             let response = match client.get(&target.url).send().await {
                 Ok(response) => response,
-                Err(e) => return RedirectedFetch::failed(format!("HTTP request failed: {e}")),
+                Err(e) => {
+                    return Err(RedirectedFetch::failed(format!("HTTP request failed: {e}")));
+                }
             };
 
             let location = redirect_location(&response);
             let Some(location) = location else {
-                return RedirectedFetch {
-                    result: self.read_fetch_response(response).await,
-                    redirect_refused: false,
-                };
+                return Ok(response);
             };
 
             if hop == MAX_REDIRECTS {
-                return RedirectedFetch::refused(format!(
+                return Err(RedirectedFetch::refused(format!(
                     "Too many redirects (max {MAX_REDIRECTS})"
-                ));
+                )));
             }
 
             let next = match reqwest::Url::parse(&target.url)
@@ -236,15 +261,15 @@ impl WebFetchTool {
             {
                 Ok(next) => next,
                 Err(e) => {
-                    return RedirectedFetch::refused(format!(
+                    return Err(RedirectedFetch::refused(format!(
                         "Blocked redirect target: invalid Location: {e}"
-                    ));
+                    )));
                 }
             };
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let checked = tokio::time::timeout(remaining, resolve(next.to_string())).await;
             target = match checked {
-                Err(_elapsed) => return timed_out(),
+                Err(_elapsed) => return Err(timed_out()),
                 Ok(Ok(next_target)) => next_target,
                 Ok(Err(e)) => {
                     ::zeroclaw_log::record!(
@@ -257,13 +282,82 @@ impl WebFetchTool {
                             })),
                         "web_fetch: redirect target refused"
                     );
-                    return RedirectedFetch::refused(format!("Blocked redirect target: {e}"));
+                    return Err(RedirectedFetch::refused(format!(
+                        "Blocked redirect target: {e}"
+                    )));
                 }
             };
         }
         // The loop returns on every path: the last iteration either reads a
         // non-redirect response or refuses at the cap.
-        RedirectedFetch::refused(format!("Too many redirects (max {MAX_REDIRECTS})"))
+        Err(RedirectedFetch::refused(format!(
+            "Too many redirects (max {MAX_REDIRECTS})"
+        )))
+    }
+
+    /// Download an image for the canvas tool under the same checks as a page
+    /// fetch: scheme, allowed and blocked domains, private hosts, pinned DNS
+    /// and per-hop redirect validation. Never falls back to Firecrawl. Returns
+    /// the response `Content-Type` (lowercased, possibly empty) and the body,
+    /// refused once it would exceed `max_bytes`.
+    pub async fn fetch_image_bytes(
+        &self,
+        url: &str,
+        max_bytes: usize,
+    ) -> Result<(String, Vec<u8>), String> {
+        if proxy_conflicts_with_dns_pinning(&zeroclaw_config::schema::runtime_proxy_config()) {
+            return Err(WEB_FETCH_PROXY_PINNING_ERROR.into());
+        }
+        let target = self.resolve_target(url).await.map_err(|e| e.to_string())?;
+        let timeout_secs = if self.timeout_secs == 0 {
+            30
+        } else {
+            self.timeout_secs
+        };
+        let mut response = self
+            .follow_redirects_with(target, timeout_secs, |next| async move {
+                self.resolve_target(&next).await
+            })
+            .await
+            .map_err(|failed| {
+                failed
+                    .result
+                    .error
+                    .unwrap_or_else(|| "HTTP request failed".into())
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!(
+                "HTTP {} {}",
+                status.as_u16(),
+                status.canonical_reason().unwrap_or("Unknown")
+            ));
+        }
+        let too_large = || format!("image is larger than {max_bytes} bytes");
+        if response
+            .content_length()
+            .is_some_and(|len| len > max_bytes as u64)
+        {
+            return Err(too_large());
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| format!("HTTP read failed: {e}"))?
+        {
+            if body.len() + chunk.len() > max_bytes {
+                return Err(too_large());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok((content_type, body))
     }
 
     /// Whether the standard fetch result should trigger a Firecrawl fallback.
@@ -3126,5 +3220,34 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(err.contains("2001:db8::/33"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn fetch_image_bytes_honours_private_hosts_and_size_cap() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let body = vec![0x89u8, b'P', b'N', b'G', 1, 2, 3, 4];
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_raw(body.clone(), "image/png"),
+            )
+            .mount(&server)
+            .await;
+        let url = format!("http://{}/a.png", server.address());
+
+        let refused = test_tool_with_private_hosts(vec!["*"], vec![], vec![]);
+        assert!(refused.fetch_image_bytes(&url, 1024).await.is_err());
+
+        let allowed = test_tool_with_private_hosts(vec!["*"], vec![], vec!["127.0.0.1"]);
+        let (content_type, bytes) = allowed.fetch_image_bytes(&url, 1024).await.unwrap();
+        assert_eq!(content_type, "image/png");
+        assert_eq!(bytes, body);
+
+        let too_small = allowed.fetch_image_bytes(&url, 4).await.unwrap_err();
+        assert!(too_small.contains("larger than 4 bytes"), "{too_small}");
     }
 }

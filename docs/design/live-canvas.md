@@ -37,9 +37,13 @@ rendered.
   for another answer.
 - **R5: No viewer means an immediate, named failure.** `CanvasStore::request`
   refuses when the canvas has no subscriber. The tool tells the agent to ask
-  the user to open the Canvas window. A viewer that stays silent fails with
-  a timeout message (eval 10 s, screenshot 20 s). The tool never reports
-  success it did not get.
+  the user to open the Canvas window, and names the canvases that do have a
+  window open so it can render to one of those. A viewer that stays silent
+  fails with a timeout message (eval: `timeout_secs`, default 10, max 60, plus
+  a 3 s margin; screenshot 20 s). The viewer applies the same eval timeout and
+  answers "timed out after N ms" itself, so a hung promise is told apart from
+  a closed window or a frame that never loaded. The tool never reports success
+  it did not get.
 - **R6: eval runs only in `html` frames, without widening the CSP.** The
   frame CSP allows inline scripts but not `eval()`. The bridge in
   `canvasHtmlDocument` runs the expression by inserting an inline `<script>`:
@@ -80,6 +84,42 @@ rendered.
   (`region-ack`). This never blocks the agent. The agent's own `screenshot`
   always captures the whole frame.
 
+- **R12: Images are inlined on the server; the model never handles base64.**
+  The frame CSP keeps `connect-src 'none'`, and an image pasted as base64
+  through model output arrives truncated (seen in production). On `render`
+  and `update` of html and svg frames, `canvas_images::ImageInliner` rewrites
+  the `src`/`href` of each `<img>` and SVG `<image>`:
+  - a local path (absolute, `file://`, or relative to the workspace) is read
+    only if the agent's policy lets it read that file;
+  - an http(s) URL is downloaded through `WebFetchTool::fetch_image_bytes`, so
+    the `web_fetch` allowed/blocked domains, private-host block, DNS pinning
+    and per-hop redirect checks apply. No Firecrawl. With `web_fetch`
+    disabled, URLs stay links.
+  The bytes must sniff as png, jpeg, gif, webp, bmp or svg. Per image ≤ 2 MB,
+  frame after inlining ≤ 4 MB. A reference that fails stays as written and
+  the tool result says why; the render never fails because of an image.
+  Fetched URLs are cached (16 MB) so an `update` does not download them again.
+  Markdown and text frames are shown as plain text, so they are not inlined.
+- **R13: The authored source and the rendered frame are kept apart.** A frame
+  stores the inlined `content` that viewers get and, when it differs, the
+  agent's `source` (server-side only, never sent to viewers). `snapshot`
+  returns the source, `update` edits it and re-inlines, `list` counts its
+  bytes. Changes prepared outside the store lock (update, append, prepend)
+  commit only if the canvas still shows the frame they were based on.
+  History keeps 50 frames and at most 32 MB; the current frame always stays.
+- **R14: The CSP allows https images as a fallback.** `img-src` adds `https:`
+  in html, svg and text frames. A link the server did not inline still shows,
+  but it is missing from canvas screenshots (an SVG-as-image cannot load
+  external resources), and the user's browser contacts that host. Network
+  access from frame scripts stays blocked.
+- **R15: Agent ergonomics.** `list` reports every canvas with content or a
+  window (content type, bytes, frame id, updated time, viewer count).
+  `render` takes `content_path` instead of `content` (read under the agent's
+  policy, type from the extension) so a large page is written to a file
+  rather than through model output, and `mode=append|prepend` to add inside
+  the current `<body>` (html) or root `<svg>` without a snapshot round trip.
+  A missing or unknown action lists the valid ones.
+
 ## Limits
 
 - The canvas store lives in memory: a gateway restart loses all canvases.
@@ -89,11 +129,18 @@ rendered.
   the canvas, the capture fails with a named error.
 - A region is offered to every chat tab of that agent in the browser. Within
   one tab, the newest pane of that agent takes it.
+- eval and screenshot need a canvas window showing that canvas. There is no
+  headless evaluation: bun or Node have no layout engine, and a headless
+  Chromium on the server was deferred.
+- Only `<img>` and SVG `<image>` references are inlined; CSS `url()` and
+  `srcset` are not.
 
 ## Code anchors
 
-`crates/zeroclaw-tools/src/canvas.rs` (`CanvasStore::{request, resolve, patch}`,
-`decode_screenshot`, `CanvasTool`), `crates/zeroclaw-gateway/src/canvas.rs`
+`crates/zeroclaw-tools/src/canvas.rs` (`CanvasStore::{request, resolve, patch,
+commit_over, list_info}`, `apply_edits`, `combine_sources`,
+`decode_screenshot`, `CanvasTool`), `crates/zeroclaw-tools/src/canvas_images.rs`,
+`WebFetchTool::fetch_image_bytes` in `crates/zeroclaw-tools/src/web_fetch.rs`, `crates/zeroclaw-gateway/src/canvas.rs`
 (`handle_canvas_result`, `event_message`), the `canvas_result_router` in
 `crates/zeroclaw-gateway/src/lib.rs`, the canvas registration in
 `crates/zeroclaw-runtime/src/tools/mod.rs`, `web/src/pages/Canvas.tsx`,

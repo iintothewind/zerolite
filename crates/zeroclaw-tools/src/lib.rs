@@ -19,6 +19,7 @@ pub mod browser_delegate;
 pub mod browser_open;
 pub mod calculator;
 pub mod canvas;
+pub mod canvas_images;
 pub mod channel_room;
 #[cfg(feature = "tool-claude-code")]
 pub mod claude_code;
