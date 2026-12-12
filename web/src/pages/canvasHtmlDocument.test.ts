@@ -27,13 +27,17 @@ test('canvasHtmlDocument installs CSP first without stripping literal tags or bo
   );
 });
 
-test('allow_network opens http(s) scripts and fetch; off keeps them blocked', () => {
+test('allow_network opens http(s) scripts, styles, fonts and fetch; off keeps them blocked', () => {
   const closed = canvasHtmlDocument('<p>x</p>');
   assert.ok(closed.includes("script-src 'unsafe-inline';"), 'only inline scripts by default');
   assert.ok(closed.includes("connect-src 'none'"), 'fetch blocked by default');
+  assert.ok(closed.includes("style-src 'unsafe-inline';"), 'only inline styles by default');
+  assert.ok(closed.includes('font-src data:;'), 'only data: fonts by default');
   const open = canvasHtmlDocument('<p>x</p>', { allowNetwork: true });
   assert.ok(open.includes("script-src 'unsafe-inline' https: http:;"), 'script URLs allowed');
   assert.ok(open.includes('connect-src https: http:;'), 'fetch allowed over http(s)');
+  assert.ok(open.includes("style-src 'unsafe-inline' https: http:;"), 'stylesheet URLs allowed');
+  assert.ok(open.includes('font-src data: https: http:;'), 'web fonts allowed');
   for (const doc of [closed, open]) {
     assert.ok(!doc.includes("'unsafe-eval'"), 'eval stays off either way');
     assert.ok(doc.includes("frame-src 'none'"), 'nested frames stay off either way');

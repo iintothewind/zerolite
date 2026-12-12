@@ -11,8 +11,10 @@ import {
  *  http(s) `fetch`. */
 function htmlFrameCsp(allowNetwork: boolean): string {
   const scriptSrc = allowNetwork ? "'unsafe-inline' https: http:" : "'unsafe-inline'";
+  const styleSrc = allowNetwork ? "'unsafe-inline' https: http:" : "'unsafe-inline'";
+  const fontSrc = allowNetwork ? 'data: https: http:' : 'data:';
   const connectSrc = allowNetwork ? 'https: http:' : "'none'";
-  return `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${scriptSrc}; style-src 'unsafe-inline'; img-src data: blob: https: http:; font-src data:; connect-src ${connectSrc}; form-action 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'">`;
+  return `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${scriptSrc}; style-src ${styleSrc}; img-src data: blob: https: http:; font-src ${fontSrc}; connect-src ${connectSrc}; form-action 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'">`;
 }
 
 /** Marker on every bridge message, both directions. */
