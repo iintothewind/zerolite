@@ -113,6 +113,8 @@ impl CanvasFrame {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CanvasInfo {
     pub canvas_id: String,
+    /// Title set by the last `render` that gave one.
+    pub title: Option<String>,
     /// Content type of the current frame; `None` when the canvas is empty.
     pub content_type: Option<String>,
     /// Bytes of the authored source of the current frame.
@@ -266,6 +268,7 @@ impl std::fmt::Display for PatchError {
 struct CanvasEntry {
     current: Option<CanvasFrame>,
     history: Vec<CanvasFrame>,
+    title: Option<String>,
     tx: broadcast::Sender<CanvasEvent>,
 }
 
@@ -274,6 +277,7 @@ impl CanvasEntry {
         Self {
             current: None,
             history: Vec::new(),
+            title: None,
             tx: broadcast::channel(BROADCAST_CAPACITY).0,
         }
     }
@@ -585,6 +589,14 @@ impl CanvasStore {
         Ok(frame)
     }
 
+    /// Name a canvas for `list`; an empty title removes it.
+    pub fn set_title(&self, canvas_id: &str, title: &str) {
+        let title = title.trim();
+        if let Some(entry) = self.inner.write().get_mut(canvas_id) {
+            entry.title = (!title.is_empty()).then(|| truncate_chars(title.to_string(), 120));
+        }
+    }
+
     /// Every canvas that has content or a viewer, sorted by id.
     pub fn list_info(&self) -> Vec<CanvasInfo> {
         let store = self.inner.read();
@@ -593,6 +605,7 @@ impl CanvasStore {
             .filter(|(_, entry)| entry.current.is_some() || entry.tx.receiver_count() > 0)
             .map(|(id, entry)| CanvasInfo {
                 canvas_id: id.clone(),
+                title: entry.title.clone(),
                 content_type: entry.current.as_ref().map(|f| f.content_type.clone()),
                 bytes: entry.current.as_ref().map_or(0, |f| f.authored().len()),
                 frame_id: entry.current.as_ref().map(|f| f.frame_id.clone()),
@@ -630,6 +643,7 @@ impl CanvasStore {
         };
         entry.current = None;
         entry.history.clear();
+        entry.title = None;
         // Send an empty frame to signal clear to subscribers.
         let _ = entry.tx.send(CanvasEvent::Frame(new_frame("clear", "")));
         if entry.tx.receiver_count() == 0 {
@@ -1052,6 +1066,11 @@ impl CanvasTool {
                 .commit_over(canvas_id, &current.frame_id, frame)
                 .map_err(|e| format!("{verb} nothing to canvas '{canvas_id}': {e}")),
         };
+        if published.is_ok()
+            && let Some(title) = args.get("title").and_then(|v| v.as_str())
+        {
+            self.store.set_title(canvas_id, title);
+        }
         match published {
             Ok(frame) => success(format!(
                 "{verb} {content_type} content to canvas '{canvas_id}' (frame: {}, {} bytes){summary}",
@@ -1172,8 +1191,10 @@ impl Tool for CanvasTool {
          list (all canvases and whether a window shows them), clear, eval (run JavaScript inside \
          the live html frame and get its JSON result; timeout_secs), screenshot (capture the \
          canvas as rendered in the user's browser and see it as an image). Images: in html/svg \
-         write <img src> as a local file path or an http(s) URL; the server inlines it. Never \
-         paste base64. eval and screenshot need the user's Canvas window open on that canvas. \
+         just write <img src=\"/local/path.jpg\"> or <img src=\"https://...\"> (SVG <image href> \
+         too); the server reads or downloads the file, inlines it, and the render result lists \
+         each image with its format and pixel size, so no extra eval is needed to confirm it. \
+         Never build or paste base64 yourself. eval and screenshot need the user's Canvas window open on that canvas. \
          canvas_id defaults to this agent's own canvas."
     }
 
@@ -1205,6 +1226,11 @@ impl Tool for CanvasTool {
                     "type": "string",
                     "description": "For render, instead of content: a file to read the content from \
                         (absolute, or relative to the workspace). Use it for large pages."
+                },
+                "title": {
+                    "type": "string",
+                    "description": "For render: a short name for this canvas, shown by list. \
+                        Kept until another render gives one or the canvas is cleared."
                 },
                 "mode": {
                     "type": "string",
@@ -2125,6 +2151,27 @@ mod tests {
         assert_eq!(infos[1]["canvas_id"], "zero");
         assert_eq!(infos[1]["bytes"], 8);
         assert_eq!(infos[1]["viewers"], 0);
+    }
+
+    #[tokio::test]
+    async fn render_title_shows_in_list_until_clear() {
+        let store = CanvasStore::new();
+        let tool = CanvasTool::new(store.clone());
+        tool.execute(json!({"action": "render", "canvas_id": "c", "content": "a",
+            "title": "Sales chart"}))
+            .await
+            .unwrap();
+        tool.execute(json!({"action": "render", "canvas_id": "c", "content": "b"}))
+            .await
+            .unwrap();
+        assert_eq!(store.list_info()[0].title.as_deref(), Some("Sales chart"));
+        tool.execute(json!({"action": "clear", "canvas_id": "c"}))
+            .await
+            .unwrap();
+        tool.execute(json!({"action": "render", "canvas_id": "c", "content": "c"}))
+            .await
+            .unwrap();
+        assert_eq!(store.list_info()[0].title, None);
     }
 
     #[tokio::test]

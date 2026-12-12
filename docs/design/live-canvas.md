@@ -96,8 +96,11 @@ rendered.
     and per-hop redirect checks apply. No Firecrawl. With `web_fetch`
     disabled, URLs stay links.
   The bytes must sniff as png, jpeg, gif, webp, bmp or svg. Per image ≤ 2 MB,
-  frame after inlining ≤ 4 MB. A reference that fails stays as written and
-  the tool result says why; the render never fails because of an image.
+  frame after inlining ≤ 4 MB. The tool result lists each image with its
+  format, pixel size and bytes (`inlined (jpeg 169×300, 6400 bytes)`), so one
+  `render` both shows and confirms it; there is no separate `attach_image`. A
+  reference that fails stays as written and the result says why; the render
+  never fails because of an image.
   Fetched URLs are cached (16 MB) so an `update` does not download them again.
   Markdown and text frames are shown as plain text, so they are not inlined.
 - **R13: The authored source and the rendered frame are kept apart.** A frame
@@ -107,13 +110,18 @@ rendered.
   bytes. Changes prepared outside the store lock (update, append, prepend)
   commit only if the canvas still shows the frame they were based on.
   History keeps 50 frames and at most 32 MB; the current frame always stays.
-- **R14: The CSP allows https images as a fallback.** `img-src` adds `https:`
-  in html, svg and text frames. A link the server did not inline still shows,
-  but it is missing from canvas screenshots (an SVG-as-image cannot load
-  external resources), and the user's browser contacts that host. Network
-  access from frame scripts stays blocked.
+- **R14: The CSP allows http(s) images as a fallback.** `img-src` adds
+  `https:` and `http:` in html, svg and text frames. A link the server did not
+  inline still shows, and so do the gateway's own static files (`/logo.png`
+  resolves against the dashboard URL). `'self'` is not used: the frame is a
+  sandboxed srcdoc with an opaque origin, which `'self'` does not match
+  reliably. These images are missing from canvas screenshots (an
+  SVG-as-image cannot load external resources), and the user's browser
+  contacts that host. Network access from frame scripts stays blocked.
 - **R15: Agent ergonomics.** `list` reports every canvas with content or a
-  window (content type, bytes, frame id, updated time, viewer count).
+  window (title, content type, bytes, frame id, updated time, viewer count).
+  `render` takes an optional `title`, kept until another render gives one or
+  the canvas is cleared.
   `render` takes `content_path` instead of `content` (read under the agent's
   policy, type from the extension) so a large page is written to a file
   rather than through model output, and `mode=append|prepend` to add inside

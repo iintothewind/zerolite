@@ -410,7 +410,7 @@ export default function Canvas() {
     // object-src would otherwise fall back to * and allow <object>,
     // <embed>, and <applet> to load external content from these frames.
     const noScriptCsp =
-      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data: https:; script-src \'none\'; object-src \'none\'">';
+      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data: https: http:; script-src \'none\'; object-src \'none\'">';
 
     // Inert placeholder document: the deny-by-default fallback for any
     // unrecognised content_type.

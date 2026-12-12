@@ -1,7 +1,7 @@
 import { rasterizeDocument } from './canvasRaster.ts';
 
 const htmlFrameCsp =
-  '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob: https:; font-src data:; connect-src \'none\'; form-action \'none\'; object-src \'none\'; frame-src \'none\'; base-uri \'none\'">';
+  '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob: https: http:; font-src data:; connect-src \'none\'; form-action \'none\'; object-src \'none\'; frame-src \'none\'; base-uri \'none\'">';
 
 /** Marker on every bridge message, both directions. */
 export const CANVAS_BRIDGE_TAG = '__zcCanvas';

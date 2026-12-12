@@ -43,8 +43,14 @@ static IMAGE_ATTR: LazyLock<Regex> = LazyLock::new(|| {
 /// What happened to one image reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageOutcome {
-    /// Replaced with a `data:` URI of `bytes` bytes.
-    Inlined { bytes: usize },
+    /// Replaced with a `data:` URI of an image file of `bytes` bytes.
+    Inlined {
+        /// `jpeg`, `png`, `gif`, `webp`, `bmp` or `svg`.
+        format: &'static str,
+        /// Pixel size read from the image header, when it has one.
+        size: Option<(u32, u32)>,
+        bytes: usize,
+    },
     /// Left as written, with the reason.
     Left(String),
 }
@@ -73,8 +79,15 @@ impl InlineResult {
         for note in &self.notes {
             let shown = shorten(&note.reference, 120);
             match &note.outcome {
-                ImageOutcome::Inlined { bytes } => {
-                    out.push_str(&format!("\n- {shown}: inlined ({bytes} bytes)"));
+                ImageOutcome::Inlined {
+                    format,
+                    size,
+                    bytes,
+                } => {
+                    let size = size.map_or(String::new(), |(w, h)| format!(" {w}×{h}"));
+                    out.push_str(&format!(
+                        "\n- {shown}: inlined ({format}{size}, {bytes} bytes)"
+                    ));
                 }
                 ImageOutcome::Left(reason) => {
                     out.push_str(&format!("\n- {shown}: left as written ({reason})"));
@@ -205,29 +218,38 @@ pub async fn read_permitted_file(
         .map_err(|e| format!("cannot read {}: {e}", resolved.display()))
 }
 
+/// An image ready to inline.
+struct Loaded {
+    data_uri: String,
+    format: &'static str,
+    size: Option<(u32, u32)>,
+    bytes: usize,
+}
+
 /// Fetched URL images, kept so `update` does not download them again.
 #[derive(Default)]
 struct UrlCache {
-    entries: HashMap<String, Arc<String>>,
+    entries: HashMap<String, Arc<Loaded>>,
     bytes: usize,
 }
 
 impl UrlCache {
-    fn get(&self, url: &str) -> Option<Arc<String>> {
+    fn get(&self, url: &str) -> Option<Arc<Loaded>> {
         self.entries.get(url).cloned()
     }
 
-    fn insert(&mut self, url: String, data_uri: Arc<String>) {
-        if data_uri.len() > URL_CACHE_BYTES {
+    fn insert(&mut self, url: String, image: Arc<Loaded>) {
+        let len = image.data_uri.len();
+        if len > URL_CACHE_BYTES {
             return;
         }
-        if self.bytes + data_uri.len() > URL_CACHE_BYTES {
+        if self.bytes + len > URL_CACHE_BYTES {
             self.entries.clear();
             self.bytes = 0;
         }
-        self.bytes += data_uri.len();
-        if let Some(old) = self.entries.insert(url, data_uri) {
-            self.bytes -= old.len();
+        self.bytes += len;
+        if let Some(old) = self.entries.insert(url, image) {
+            self.bytes -= old.data_uri.len();
         }
     }
 }
@@ -248,7 +270,7 @@ impl ImageInliner {
         }
     }
 
-    async fn load(&self, source: &Source) -> Result<Arc<String>, String> {
+    async fn load(&self, source: &Source) -> Result<Arc<Loaded>, String> {
         let bytes = match source {
             Source::Url(url) => {
                 if let Some(hit) = self.cache.lock().get(url) {
@@ -273,14 +295,28 @@ impl ImageInliner {
             }
         };
         let mime = sniff_mime(&bytes).ok_or("not a png, jpeg, gif, webp, bmp or svg image")?;
-        let data_uri = Arc::new(format!(
-            "data:{mime};base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(&bytes)
-        ));
+        let format = match mime {
+            "image/svg+xml" => "svg",
+            other => other.trim_start_matches("image/"),
+        };
+        let size = if format == "svg" {
+            None
+        } else {
+            ImageInfoTool::extract_dimensions(&bytes, format)
+        };
+        let image = Arc::new(Loaded {
+            data_uri: format!(
+                "data:{mime};base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            ),
+            format,
+            size,
+            bytes: bytes.len(),
+        });
         if let Source::Url(url) = source {
-            self.cache.lock().insert(url.clone(), data_uri.clone());
+            self.cache.lock().insert(url.clone(), image.clone());
         }
-        Ok(data_uri)
+        Ok(image)
     }
 
     /// Inline the image references of an html or svg frame. Other content
@@ -293,7 +329,7 @@ impl ImageInliner {
             };
         }
         let references = find_references(source);
-        let mut resolved: HashMap<String, Result<Arc<String>, String>> = HashMap::new();
+        let mut resolved: HashMap<String, Result<Arc<Loaded>, String>> = HashMap::new();
         let mut notes = Vec::new();
         let mut budget = MAX_INLINED_FRAME_BYTES.saturating_sub(source.len());
         for (_, value) in &references {
@@ -304,20 +340,22 @@ impl ImageInliner {
                 continue;
             };
             let outcome = match self.load(&kind).await {
-                Ok(data_uri) if data_uri.len() > budget => Err(format!(
+                Ok(image) if image.data_uri.len() > budget => Err(format!(
                     "the frame would exceed {MAX_INLINED_FRAME_BYTES} bytes"
                 )),
-                Ok(data_uri) => {
-                    budget -= data_uri.len();
-                    Ok(data_uri)
+                Ok(image) => {
+                    budget -= image.data_uri.len();
+                    Ok(image)
                 }
                 Err(reason) => Err(reason),
             };
             notes.push(ImageNote {
                 reference: value.clone(),
                 outcome: match &outcome {
-                    Ok(data_uri) => ImageOutcome::Inlined {
-                        bytes: data_uri.len(),
+                    Ok(image) => ImageOutcome::Inlined {
+                        format: image.format,
+                        size: image.size,
+                        bytes: image.bytes,
                     },
                     Err(reason) => ImageOutcome::Left(reason.clone()),
                 },
@@ -328,9 +366,9 @@ impl ImageInliner {
         let mut content = String::with_capacity(source.len());
         let mut last = 0;
         for (range, value) in references {
-            if let Some(Ok(data_uri)) = resolved.get(&value) {
+            if let Some(Ok(image)) = resolved.get(&value) {
                 content.push_str(&source[last..range.start]);
-                content.push_str(data_uri);
+                content.push_str(&image.data_uri);
                 last = range.end;
             }
         }
@@ -430,7 +468,13 @@ mod tests {
         assert!(
             matches!(&result.notes[3].outcome, ImageOutcome::Left(r) if r.contains("web_fetch is disabled"))
         );
-        assert!(result.summary().contains("pic.png: inlined"));
+        assert!(
+            result
+                .summary()
+                .contains("pic.png: inlined (png 1×1, 29 bytes)"),
+            "{}",
+            result.summary()
+        );
     }
 
     #[tokio::test]
