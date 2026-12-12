@@ -162,6 +162,16 @@ rendered.
   any URL that browser reaches, including the viewer's local network, outside
   the `web_fetch` allowlist and private-host block. `img-src`, `frame-src`,
   `form-action` and the lack of `'unsafe-eval'` do not change.
+  A canvas frame is an `srcdoc` iframe, and an `srcdoc` document inherits
+  its parent page's CSP on top of its own, so the frame CSP alone opens
+  nothing: the dashboard header (`script-src 'self' 'unsafe-inline'`,
+  `connect-src 'self' ws: wss:`) still blocks. With the switch on, the
+  gateway therefore serves the `/canvas` page itself with a CSP that adds
+  `https: http:` to those two directives
+  (`security_headers::canvas_page_network_csp`, set in
+  `handle_spa_fallback`); every other dashboard page keeps the strict
+  header. The header is read when the page loads, so after turning the
+  switch on or off the Canvas window must be closed and opened again.
   Found in production (conversation 961b0ec9): a page with
   `<script src="https://unpkg.com/konva…">` rendered blank, and a page with
   p5.js (1 MB) pasted in was refused by the old 256 KB source limit.

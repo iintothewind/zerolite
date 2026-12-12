@@ -4,23 +4,41 @@ use axum::http::header::{HeaderMap, HeaderName};
 use axum::middleware::Next;
 use axum::response::Response;
 
+const DASHBOARD_CSP: &str = "default-src 'self'; \
+     script-src 'self' 'unsafe-inline'; \
+     style-src 'self' 'unsafe-inline'; \
+     img-src 'self' data: https: http:; \
+     font-src 'self'; \
+     connect-src 'self' ws: wss:; \
+     object-src 'none'; \
+     frame-ancestors 'none'; \
+     base-uri 'none'; \
+     form-action 'self'";
+
+/// The CSP of the Canvas window page when `[canvas] allow_network` is on.
+///
+/// A canvas frame is an `srcdoc` iframe, and an `srcdoc` document inherits
+/// its parent's CSP on top of its own: with the dashboard CSP above, a frame
+/// could never load an http(s) script or `fetch` cross-origin, whatever its
+/// own policy says. Only this page widens `script-src` and `connect-src`;
+/// every other dashboard page keeps [`DASHBOARD_CSP`].
+pub(crate) fn canvas_page_network_csp() -> String {
+    DASHBOARD_CSP
+        .replace(
+            "script-src 'self' 'unsafe-inline';",
+            "script-src 'self' 'unsafe-inline' https: http:;",
+        )
+        .replace(
+            "connect-src 'self' ws: wss:;",
+            "connect-src 'self' ws: wss: https: http:;",
+        )
+}
+
 const SECURITY_HEADERS: &[(&str, &str)] = &[
     ("x-content-type-options", "nosniff"),
     ("x-frame-options", "DENY"),
     ("referrer-policy", "no-referrer"),
-    (
-        "content-security-policy",
-        "default-src 'self'; \
-         script-src 'self' 'unsafe-inline'; \
-         style-src 'self' 'unsafe-inline'; \
-         img-src 'self' data: https: http:; \
-         font-src 'self'; \
-         connect-src 'self' ws: wss:; \
-         object-src 'none'; \
-         frame-ancestors 'none'; \
-         base-uri 'none'; \
-         form-action 'self'",
-    ),
+    ("content-security-policy", DASHBOARD_CSP),
     ("cross-origin-opener-policy", "same-origin"),
     ("cross-origin-resource-policy", "same-origin"),
     ("x-permitted-cross-domain-policies", "none"),
@@ -67,6 +85,37 @@ fn set_if_absent(headers: &mut HeaderMap, name: &'static str, value: &'static st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canvas_network_csp_widens_only_scripts_and_connect() {
+        let csp = canvas_page_network_csp();
+        assert!(csp.contains("script-src 'self' 'unsafe-inline' https: http:;"));
+        assert!(csp.contains("connect-src 'self' ws: wss: https: http:;"));
+        assert_ne!(csp, DASHBOARD_CSP);
+        // Everything else is the dashboard policy, unchanged.
+        fn rest(policy: &str) -> Vec<&str> {
+            policy
+                .split(';')
+                .map(str::trim)
+                .filter(|d| !d.starts_with("script-src") && !d.starts_with("connect-src"))
+                .collect()
+        }
+        assert_eq!(rest(&csp), rest(DASHBOARD_CSP));
+    }
+
+    #[test]
+    fn a_handler_csp_is_not_overwritten() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-security-policy",
+            HeaderValue::from_str(&canvas_page_network_csp()).unwrap(),
+        );
+        inject(&mut headers, false);
+        assert_eq!(
+            headers.get("content-security-policy").unwrap(),
+            canvas_page_network_csp().as_str()
+        );
+    }
 
     #[test]
     fn injects_baseline_headers_without_hsts() {
