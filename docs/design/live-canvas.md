@@ -94,8 +94,17 @@ rendered.
   and screenshot are separate: a region used to travel as an image
   attachment, and several in one message were cut by
   `multimodal.max_images` (conversation 582c8aff) while carrying no
-  position at all. The agent's own `screenshot` always captures the whole
-  frame. This never blocks the agent.
+  position at all. This never blocks the agent.
+  The text ends with a hint that the boxes' content is not attached and how
+  to see it: `canvas screenshot` takes `region: [x, y, width, height]` in
+  page CSS px (the selection's `page` numbers), and the viewer captures only
+  that area of the laid-out page, below the fold too (up to 50000 CSS px),
+  drawn larger when small (long edge to 1200 px, at most 4x, still within
+  the 1600 px / 512 KB screenshot caps; `rasterizeXhtml` `minLongEdge`,
+  `maxScale`). Without the hint an agent answered from the whole-page
+  screenshot and named the wrong text (conversation e82f1a13); it read the
+  right text only after cropping the screenshot itself with PIL. Without
+  `region` a screenshot captures the whole frame as before.
 
 - **R12: Images are inlined on the server; the model never handles base64.**
   The frame CSP keeps `connect-src 'none'`, and an image pasted as base64

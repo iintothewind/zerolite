@@ -44,6 +44,8 @@ interface CanvasControl {
   kind: 'eval' | 'screenshot';
   expression?: string;
   timeout_ms?: number;
+  /** screenshot: capture only this area, page CSS px [x, y, width, height]. */
+  region?: [number, number, number, number];
 }
 
 interface WsCanvasMessage {
@@ -61,6 +63,11 @@ const MAX_SCREENSHOT_EDGE = 1600;
 const MAX_SCREENSHOT_BYTES = 512 * 1024;
 // Tallest html document captured for the agent, CSS px.
 const MAX_CAPTURE_HEIGHT = 4000;
+/** A region screenshot may lie this far down the page (CSS px). */
+const MAX_REGION_PAGE_HEIGHT = 50000;
+/** A small region is drawn larger, up to this long edge and scale. */
+const REGION_MIN_LONG_EDGE = 1200;
+const REGION_MAX_SCALE = 4;
 // Used when the agent did not send its own eval timeout (older gateways).
 const EVAL_BRIDGE_TIMEOUT_MS = 10000;
 const EVAL_BRIDGE_TIMEOUT_MAX_MS = 60000;
@@ -250,17 +257,24 @@ export default function Canvas() {
     [],
   );
 
-  /** Rasterize the shown frame, as the user sees it, to a JPEG data URI. */
+  /**
+   * Rasterize the shown frame to a JPEG data URI: as the user sees it, or only
+   * `region` ([x, y, width, height] in page CSS px, as a Canvas selection
+   * gives it), drawn larger when small.
+   */
   const captureShown = useCallback(
-    async (frame: CanvasFrame): Promise<string> => {
+    async (frame: CanvasFrame, region?: [number, number, number, number]): Promise<string> => {
+      const crop = region ? { x: region[0], y: region[1], w: region[2], h: region[3] } : null;
+      const enlarge = region ? { minLongEdge: REGION_MIN_LONG_EDGE, maxScale: REGION_MAX_SCALE } : {};
       if (frame.content_type === 'html') {
         return bridgeCall(
           {
             op: 'capture',
-            crop: null,
+            crop,
             maxEdge: MAX_SCREENSHOT_EDGE,
             maxBytes: MAX_SCREENSHOT_BYTES,
-            maxHeight: MAX_CAPTURE_HEIGHT,
+            maxHeight: region ? MAX_REGION_PAGE_HEIGHT : MAX_CAPTURE_HEIGHT,
+            ...enlarge,
           },
           CAPTURE_BRIDGE_TIMEOUT_MS,
         );
@@ -273,14 +287,23 @@ export default function Canvas() {
       const doc = new DOMParser().parseFromString(srcdoc, 'text/html');
       const background =
         getComputedStyle(document.documentElement).getPropertyValue('--pc-bg-base').trim() || '#1e1e24';
+      // A region may lie below the fold: lay out the whole page (the live
+      // frame shares this origin, so its height can be read).
+      let height = iframe.clientHeight;
+      if (crop) {
+        const live = iframe.contentDocument?.documentElement;
+        height = Math.min(Math.max(live?.scrollHeight ?? 0, iframe.clientHeight), MAX_REGION_PAGE_HEIGHT);
+        if (crop.y >= height) throw new Error(`the region starts below the page (${height} CSS px tall)`);
+      }
       const result = await rasterizeXhtml(serializeDocument(doc), {
         width: iframe.clientWidth,
-        height: iframe.clientHeight,
-        crop: null,
+        height,
+        crop,
         background,
         maxEdge: MAX_SCREENSHOT_EDGE,
         maxBytes: MAX_SCREENSHOT_BYTES,
         pixelRatio: window.devicePixelRatio || 1,
+        ...enlarge,
       });
       return result.dataUrl;
     },
@@ -382,7 +405,7 @@ export default function Canvas() {
           );
           payload = await bridgeCall({ op: 'eval', expression: request.expression ?? '' }, timeoutMs);
         } else {
-          payload = await captureShown(live);
+          payload = await captureShown(live, request.region);
         }
       } catch (err) {
         error = errorText(err);

@@ -167,6 +167,10 @@ pub struct CanvasControl {
     /// timed out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// For `screenshot`: capture only this area, page CSS px
+    /// `[x, y, width, height]` (the numbers a Canvas selection gives).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<[f64; 4]>,
 }
 
 /// One item on a canvas's broadcast channel.
@@ -717,6 +721,27 @@ impl CanvasStore {
         expression: Option<String>,
         timeout_ms: Option<u64>,
     ) -> Result<PendingRequest, RequestError> {
+        self.send_request(canvas_id, kind, expression, timeout_ms, None)
+    }
+
+    /// Ask the viewers for a screenshot, of the whole frame or of `region`
+    /// (page CSS px `[x, y, width, height]`).
+    pub fn request_screenshot(
+        &self,
+        canvas_id: &str,
+        region: Option<[f64; 4]>,
+    ) -> Result<PendingRequest, RequestError> {
+        self.send_request(canvas_id, CanvasRequestKind::Screenshot, None, None, region)
+    }
+
+    fn send_request(
+        &self,
+        canvas_id: &str,
+        kind: CanvasRequestKind,
+        expression: Option<String>,
+        timeout_ms: Option<u64>,
+        region: Option<[f64; 4]>,
+    ) -> Result<PendingRequest, RequestError> {
         let store = self.inner.read();
         let entry = store.get(canvas_id).ok_or(RequestError::NoViewer)?;
         if entry.tx.receiver_count() == 0 {
@@ -749,6 +774,7 @@ impl CanvasStore {
             kind,
             expression,
             timeout_ms,
+            region,
         }));
         Ok(request)
     }
@@ -1126,7 +1152,7 @@ impl CanvasTool {
         }
     }
 
-    async fn screenshot(&self, canvas_id: &str) -> ToolResult {
+    async fn screenshot(&self, canvas_id: &str, region: Option<[f64; 4]>) -> ToolResult {
         let Some(fallback) = self.screenshot_dir.clone() else {
             return failure("Canvas screenshots are unavailable: no workspace to save them in.");
         };
@@ -1135,10 +1161,7 @@ impl CanvasTool {
                 "Canvas '{canvas_id}' is empty; render something before taking a screenshot."
             ));
         }
-        let request = match self
-            .store
-            .request(canvas_id, CanvasRequestKind::Screenshot, None)
-        {
+        let request = match self.store.request_screenshot(canvas_id, region) {
             Ok(request) => request,
             Err(error) => return self.request_failure(canvas_id, error),
         };
@@ -1180,8 +1203,18 @@ impl CanvasTool {
         }
 
         let target = path.display().to_string();
+        let what = match region {
+            Some(r) => format!(
+                "region {} (page CSS px x,y,width,height) of canvas '{canvas_id}'",
+                r.iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            None => format!("canvas '{canvas_id}' as the user sees it"),
+        };
         success(format!(
-            "Captured canvas '{canvas_id}' as the user sees it: {}x{} {}, {} bytes, saved to {target}",
+            "Captured {what}: {}x{} {}, {} bytes, saved to {target}",
             image.width,
             image.height,
             image.format,
@@ -1192,6 +1225,26 @@ impl CanvasTool {
             kind: MarkerKind::Image,
         })
     }
+}
+
+/// The screenshot `region` argument: absent, or four finite numbers
+/// `[x, y, width, height]` with x, y >= 0 and a positive width and height.
+fn parse_region(value: Option<&serde_json::Value>) -> Result<Option<[f64; 4]>, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let usage = "region must be [x, y, width, height] in page CSS px: four numbers, x and y >= 0, \
+                 width and height > 0";
+    let items = value.as_array().ok_or(usage)?;
+    let numbers: Vec<f64> = items.iter().filter_map(serde_json::Value::as_f64).collect();
+    if items.len() != 4 || numbers.len() != 4 || numbers.iter().any(|n| !n.is_finite()) {
+        return Err(usage.to_string());
+    }
+    let [x, y, w, h] = [numbers[0], numbers[1], numbers[2], numbers[3]];
+    if x < 0.0 || y < 0.0 || w <= 0.0 || h <= 0.0 {
+        return Err(usage.to_string());
+    }
+    Ok(Some([x, y, w, h]))
 }
 
 #[async_trait]
@@ -1208,7 +1261,9 @@ impl Tool for CanvasTool {
          current source; prefer it over render for small changes), snapshot (current source), \
          list (all canvases and whether a window shows them), clear, eval (run JavaScript inside \
          the live html frame and get its JSON result; timeout_secs), screenshot (capture the \
-         canvas as rendered in the user's browser and see it as an image). Images: in html/svg \
+         canvas as rendered in the user's browser and see it as an image; region=[x,y,width,height] \
+         in page CSS px captures only that area, enlarged when small: use it to read what the user \
+         selected, whose message gives each box's page numbers, before answering about it). Images: in html/svg \
          just write <img src=\"/local/path.jpg\"> or <img src=\"https://...\"> (SVG <image href> \
          too); the server reads or downloads the file, inlines it, and the render result lists \
          each image with its format and pixel size, so no extra eval is needed to confirm it. \
@@ -1276,6 +1331,15 @@ impl Tool for CanvasTool {
                     "type": "string",
                     "description": "JavaScript expression for eval, run in the live html frame; may be async. \
                         Its value is returned JSON-serialized."
+                },
+                "region": {
+                    "type": "array",
+                    "description": "For screenshot: capture only this area, [x, y, width, height] in page \
+                        CSS px from the page's top-left (the 'page' numbers of a Canvas selection). \
+                        Omit for the whole canvas.",
+                    "items": {"type": "number"},
+                    "minItems": 4,
+                    "maxItems": 4
                 },
                 "timeout_secs": {
                     "type": "integer",
@@ -1380,7 +1444,10 @@ impl Tool for CanvasTool {
                 self.eval(canvas_id, expression, timeout_secs).await
             }
 
-            "screenshot" => self.screenshot(canvas_id).await,
+            "screenshot" => match parse_region(args.get("region")) {
+                Ok(region) => self.screenshot(canvas_id, region).await,
+                Err(message) => failure(message),
+            },
 
             other => failure(format!(
                 "Unknown action: '{other}'. Valid actions: {}",
@@ -1886,6 +1953,75 @@ mod tests {
         let saved = std::fs::read(&attachments[0].target).unwrap();
         assert_eq!(saved, TINY_PNG);
         assert!(attachments[0].target.ends_with(".png"));
+    }
+
+    #[tokio::test]
+    async fn canvas_tool_screenshot_sends_a_region_and_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CanvasStore::new();
+        store.render("test", "html", "<p>x</p>");
+        let rx = store.subscribe("test").unwrap();
+        let viewer = answer_next(store.clone(), rx, |_| (Some(png_data_uri(TINY_PNG)), None));
+        let tool = CanvasTool::new(store).with_screenshot_dir(dir.path().join("shots"));
+        let result = tool
+            .execute(json!({"action": "screenshot", "canvas_id": "test",
+                "region": [236, 1259, 660, 249.5]}))
+            .await
+            .unwrap();
+        let control = viewer.await.unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(control.region, Some([236.0, 1259.0, 660.0, 249.5]));
+        // The viewer reads it as `region: [x, y, w, h]`.
+        let wire = serde_json::to_value(&control).unwrap();
+        assert_eq!(wire["region"], json!([236.0, 1259.0, 660.0, 249.5]));
+        assert!(
+            result
+                .output
+                .as_str()
+                .contains("Captured region 236,1259,660,249.5 (page CSS px x,y,width,height)"),
+            "{}",
+            result.output.as_str()
+        );
+    }
+
+    #[test]
+    fn screenshot_region_must_be_four_numbers_inside_the_page() {
+        assert_eq!(parse_region(None), Ok(None));
+        assert_eq!(parse_region(Some(&json!(null))), Ok(None));
+        assert_eq!(
+            parse_region(Some(&json!([0, 0, 10, 5]))),
+            Ok(Some([0.0, 0.0, 10.0, 5.0]))
+        );
+        for bad in [
+            json!([1, 2, 3]),
+            json!([1, 2, 3, 4, 5]),
+            json!("1,2,3,4"),
+            json!([1, 2, "3", 4]),
+            json!([-1, 0, 10, 10]),
+            json!([0, 0, 0, 10]),
+        ] {
+            assert!(parse_region(Some(&bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn canvas_tool_screenshot_refuses_a_bad_region_without_asking_the_viewer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CanvasStore::new();
+        store.render("test", "html", "<p>x</p>");
+        let _rx = store.subscribe("test").unwrap();
+        let tool = CanvasTool::new(store).with_screenshot_dir(dir.path().to_path_buf());
+        let result = tool
+            .execute(json!({"action": "screenshot", "canvas_id": "test", "region": [0, 0, 10]}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(
+            result
+                .error
+                .unwrap()
+                .contains("region must be [x, y, width, height]")
+        );
     }
 
     #[tokio::test]
