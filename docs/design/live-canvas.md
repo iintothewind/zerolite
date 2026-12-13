@@ -127,30 +127,47 @@ rendered.
   rather than through model output, and `mode=append|prepend` to add inside
   the current `<body>` (html) or root `<svg>` without a snapshot round trip.
   A missing or unknown action lists the valid ones.
-- **R16: The user exports the whole frame as one high-resolution PNG, in the
-  browser.** The canvas window's "Export image" button draws the frame past
-  the visible area at 3x and downloads it; nothing reaches the gateway or the
+- **R16: The user exports the drawn part of the frame as one high-resolution
+  PNG, in the browser.** The canvas window's "Export image" button draws the
+  frame past the visible area at 3x (more for a small area, below) and
+  downloads it; nothing reaches the gateway or the
   agent (the export is for the user, so a server or tool path would only add
   an upload). One canvas cannot hold a long page at 3x (Chrome caps a side at
   about 16384 px, Safari caps the area lower), so `exportXhtmlPng` draws the
-  page in tiles of at most 16 Mpx: each tile is its own SVG whose intrinsic
-  size is the tile's pixels and whose `viewBox` is the tile's slice, so the
-  vector content is rendered at full resolution for that slice only. Tile
+  page in tiles of at most 16 Mpx, each drawn at full resolution from the
+  page's SVG (below). Tile
   heights are a multiple of the scale, so seams fall on whole CSS pixels.
   `createPngWriter` streams the rows through `CompressionStream('deflate')`
   (zlib, the IDAT format; available on plain-http pages too) into a single
   RGB PNG, so memory holds one tile plus the compressed output and the image
   has no size limit of its own.
-  The exported area: the full scroll height up to 50000 CSS px (a taller page
-  is cut there and the user is told), and a width fitted to the content (a
-  fixed-width poster exports at its own width, a full-width page at the
-  viewport width; overflow counts only when the page can scroll to it). A page
-  wider than 16384 / 3 CSS px is drawn at a lower scale. html frames export
+  The exported area is always the box around what the page draws, found in
+  its pixels (`findContentBox`): the page is drawn once at low resolution (at
+  most about 8 Mpx) on the export background, the background is the colour
+  most common along the image's edges, and the box covers every pixel that
+  differs from it, plus a 16 CSS px margin. Pixels decide, not CSS: an
+  earlier element-based rule counted a full-screen wrapper with its own
+  background (`min-h-screen bg-…`) as content and kept the blank page. A page
+  with nothing drawn exports whole (`measureDocument`: layout width, full
+  scroll height, at least the viewport). The page is one SVG at its own
+  layout size and each tile draws its slice of the box from it with
+  `drawImage` (source rect, scaled): `vw`/`vh` inside a `foreignObject`
+  resolve against the SVG's width/height (measured in Chrome), so an SVG at
+  3x the size laid a viewport-fitted page out differently and the box no
+  longer matched (a poster scaled to fit was cut). Chrome re-renders the
+  vector content at the destination size (a 1 px line drawn at 3x is 3 sharp
+  px). The box is capped at 50000 CSS px tall (a taller one is cut there and
+  the user is told). A small box is drawn at a higher whole-number scale
+  until its long edge reaches 2400 px, at most 6x; a box wider than
+  16384 / scale CSS px is drawn at a lower scale. html frames export
   through the bridge (`op: 'export'`, with progress messages that also reset
   a 60 s idle timeout); svg, markdown and text frames are laid out in a hidden
   frame sandboxed without `allow-scripts` and exported from the dashboard.
-  Measured in Chrome: 1100×6000 CSS px → 3300×18000, 4 tiles, about 1 s;
-  1100×40000 → 3300×120000, 25 tiles, 15 MB, about 4 s; no step at the seams.
+  Measured in Chrome (cropped, one SVG): a 360×220 chart on a 2200×1229 page
+  → 2352×1512 (6x), about 0.3 s; a 1080×1350 poster fitted to the viewport →
+  3048×3687, about 1.3 s; a 1036×20349 article → 3108×61047, 12 tiles, about
+  8.5 s; no step at the seams. (The earlier per-tile SVG took about 4 s for
+  1100×40000.)
 - **R17: The operator decides whether a page may use the network
   (`[canvas] allow_network`, off by default).** Off: the html frame runs only
   inline scripts and `connect-src 'none'` blocks `fetch`. On: `script-src`

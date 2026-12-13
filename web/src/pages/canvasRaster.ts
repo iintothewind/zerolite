@@ -51,12 +51,24 @@ export interface RasterResult {
 }
 
 export interface ExportOptions {
-  /** Layout width of the document, CSS px. */
+  /** Left edge of the exported area, document CSS px (default 0). */
+  x?: number;
+  /** Top edge of the exported area, document CSS px (default 0). */
+  y?: number;
+  /** Width of the exported area, CSS px. */
   width: number;
-  /** Layout height to export, CSS px. */
+  /** Height of the exported area, CSS px. */
   height: number;
+  /** Layout width of the document, CSS px (default `x + width`). */
+  layoutWidth?: number;
+  /** Layout height of the document, CSS px (default `y + height`). */
+  layoutHeight?: number;
   /** Output pixels per CSS px. */
   scale: number;
+  /** A small area is drawn at a higher scale until its long edge reaches this many px. */
+  minLongEdge?: number;
+  /** Upper bound for that raised scale. */
+  maxScale?: number;
   /** Fill behind the content. */
   background?: string;
   /** Largest tile, in pixels; keeps every tile inside every browser's canvas limits. */
@@ -78,12 +90,20 @@ export interface PngWriter {
 }
 
 export interface DocumentExtent {
-  /** CSS px. */
+  /** Width the document is laid out at, CSS px. */
   width: number;
-  /** CSS px, after the cap. */
+  /** Height of the document to export, CSS px, after the cap. */
   height: number;
-  /** The content is taller than the cap. */
+  /** The document is taller than the cap. */
   truncated: boolean;
+}
+
+/** An area of the document, CSS px. */
+export interface ContentBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 /** Decoded byte size of a base64 data URI. */
@@ -95,11 +115,10 @@ export function dataUrlBytes(dataUrl: string): number {
 }
 
 /**
- * The area an export should cover. Height is the full scroll height (up to
- * `maxHeight`). Width fits the content: a fixed-width poster exports at its own
- * width, a full-width page at the viewport width, and content past the right
- * edge counts only when the page can scroll there. The right margin mirrors
- * the left one.
+ * The page an export starts from: the width the document is laid out at (the
+ * viewport width, or the scroll width when the page scrolls sideways) and the
+ * full scroll height, capped at `maxHeight`. `findContentBox` then trims the
+ * blank page around what is drawn.
  */
 export function measureDocument(doc: Document, maxHeight: number): DocumentExtent {
   const de = doc.documentElement;
@@ -109,23 +128,117 @@ export function measureDocument(doc: Document, maxHeight: number): DocumentExten
     const o = view ? view.getComputedStyle(el).overflowX : 'visible';
     return o === 'hidden' || o === 'clip';
   };
-  const scrollX = view ? view.scrollX : 0;
-  const outer = clipsX(de) || clipsX(body) ? de.clientWidth : Math.max(de.scrollWidth, de.clientWidth);
-  let minLeft = Infinity;
-  let maxRight = 0;
-  for (let i = 0; i < body.children.length; i++) {
-    const el = body.children[i]!;
-    const tag = el.tagName.toLowerCase();
-    if (tag === 'script' || tag === 'style') continue;
-    const r = el.getBoundingClientRect();
-    if (r.width === 0 && r.height === 0) continue;
-    minLeft = Math.min(minLeft, r.left + scrollX);
-    maxRight = Math.max(maxRight, r.right + scrollX);
-  }
-  const fitted = maxRight > 0 ? Math.ceil(maxRight + Math.max(0, minLeft)) : outer;
-  const width = Math.max(1, outer > 0 ? Math.min(outer, fitted) : fitted);
+  const width = clipsX(de) || clipsX(body) ? de.clientWidth : Math.max(de.scrollWidth, de.clientWidth);
   const full = Math.max(de.scrollHeight, body.scrollHeight, view ? view.innerHeight : 0);
-  return { width, height: Math.max(1, Math.min(full, maxHeight)), truncated: full > maxHeight };
+  return {
+    width: Math.max(1, width),
+    height: Math.max(1, Math.min(full, maxHeight)),
+    truncated: full > maxHeight,
+  };
+}
+
+/**
+ * The box around what the page draws, found in its pixels: the page is drawn
+ * once at low resolution (at most about 8 Mpx), the background is the colour
+ * most common along the image's edges, and the box covers every pixel that
+ * differs from it, plus `margin` CSS px. Pixels, not CSS, decide, so a
+ * full-screen wrapper in the page's own colour, a centred card, a poster
+ * scaled to fit, all trim the same way. `background` is the colour the export
+ * fills behind the page. `null` when nothing differs from the background
+ * (export the whole page).
+ */
+export async function findContentBox(
+  xhtml: string,
+  page: { width: number; height: number },
+  margin: number,
+  background?: string,
+): Promise<ContentBox | null> {
+  const W = Math.max(1, Math.round(page.width));
+  const H = Math.max(1, Math.round(page.height));
+  const s = Math.min(1, Math.sqrt(8000000 / (W * H)));
+  const w = Math.max(1, Math.round(W * s));
+  const h = Math.max(1, Math.round(H * s));
+  // Layout size, as exportXhtmlPng draws it (vw/vh follow the SVG's size).
+  const svg =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '">' +
+    '<foreignObject x="0" y="0" width="' + W + '" height="' + H + '">' + xhtml + '</foreignObject></svg>';
+  const image = new Image();
+  await new Promise<void>((resolve, reject) => {
+    image.onload = () => resolve();
+    image.onerror = () => reject(new Error('the page could not be rasterized'));
+    image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  });
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) throw new Error('no 2d canvas available');
+  // The export fills the same colour behind the page, so a strip the page
+  // leaves transparent (below a short document) is background, not content.
+  if (background) {
+    ctx.fillStyle = background;
+    ctx.fillRect(0, 0, w, h);
+  }
+  ctx.drawImage(image, 0, 0, W, H, 0, 0, w, h);
+  let px: Uint8ClampedArray;
+  try {
+    px = ctx.getImageData(0, 0, w, h).data;
+  } catch {
+    throw new Error('the browser refused to read back the rasterized page');
+  }
+  canvas.width = 0;
+  canvas.height = 0;
+
+  // Background: the most common colour (to 3 bits per channel) on the edges.
+  const counts = new Map<number, number>();
+  let best = -1;
+  let bestCount = 0;
+  const vote = (i: number) => {
+    const key =
+      ((px[i]! >> 3) << 15) | ((px[i + 1]! >> 3) << 10) | ((px[i + 2]! >> 3) << 5) | (px[i + 3]! >> 3);
+    const n = (counts.get(key) || 0) + 1;
+    counts.set(key, n);
+    if (n > bestCount) {
+      bestCount = n;
+      best = i;
+    }
+  };
+  for (let x = 0; x < w; x++) {
+    vote(x * 4);
+    vote(((h - 1) * w + x) * 4);
+  }
+  for (let y = 0; y < h; y++) {
+    vote(y * w * 4);
+    vote((y * w + w - 1) * 4);
+  }
+  const br = px[best]!;
+  const bg = px[best + 1]!;
+  const bb = px[best + 2]!;
+  const ba = px[best + 3]!;
+
+  let minX = w;
+  let minY = h;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < h; y++) {
+    let i = y * w * 4;
+    for (let x = 0; x < w; x++, i += 4) {
+      const d =
+        Math.abs(px[i]! - br) + Math.abs(px[i + 1]! - bg) + Math.abs(px[i + 2]! - bb) + Math.abs(px[i + 3]! - ba);
+      if (d > 24) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < 0) return null;
+  const x0 = Math.max(0, Math.floor(minX / s - margin));
+  const y0 = Math.max(0, Math.floor(minY / s - margin));
+  const x1 = Math.min(W, Math.ceil((maxX + 1) / s + margin));
+  const y1 = Math.min(H, Math.ceil((maxY + 1) / s + margin));
+  return { x: x0, y: y0, width: Math.max(1, x1 - x0), height: Math.max(1, y1 - y0) };
 }
 
 /**
@@ -305,10 +418,12 @@ export function createPngWriter(width: number, height: number): PngWriter {
 }
 
 /**
- * Draw serialized XHTML at `scale` into one lossless PNG. Each tile is its own
- * SVG whose intrinsic size is the tile's pixel size and whose viewBox is the
- * tile's slice of the page, so the browser renders the vector content at full
- * resolution for that slice only. Tiles are whole CSS pixels tall, so every
+ * Draw the area `x, y, width, height` of serialized XHTML, laid out at
+ * `layoutWidth` x `layoutHeight`, at `scale` (raised for a small area, see
+ * `minLongEdge`) into one lossless PNG. The page is one SVG at its layout
+ * size (so vw/vh lay out as on screen); each tile draws its slice of the area
+ * from it, scaled, and the browser renders the vector content at the tile's
+ * resolution. Tiles are whole CSS pixels tall, so every
  * seam falls on an integer page offset.
  */
 export async function exportXhtmlPng(
@@ -316,10 +431,18 @@ export async function exportXhtmlPng(
   opts: ExportOptions,
   makeWriter: (width: number, height: number) => PngWriter,
 ): Promise<ExportResult> {
+  const x = Math.round(opts.x || 0);
+  const y = Math.round(opts.y || 0);
   const width = Math.max(1, Math.round(opts.width));
   const height = Math.max(1, Math.round(opts.height));
+  const layoutWidth = Math.max(x + width, Math.round(opts.layoutWidth || 0));
+  const layoutHeight = Math.max(y + height, Math.round(opts.layoutHeight || 0));
+  // A small area is drawn larger, up to maxScale, so it stays legible. The
+  // raised scale is a whole number so tile seams stay on whole CSS px.
+  const raised = opts.minLongEdge ? Math.ceil(opts.minLongEdge / Math.max(width, height)) : 0;
+  const wanted = Math.max(opts.scale, Math.min(raised, opts.maxScale || opts.scale));
   // A very wide page is drawn at a lower scale, so a row still fits a canvas.
-  const scale = Math.min(opts.scale, 16384 / width);
+  const scale = Math.min(wanted, 16384 / width);
   const outW = Math.round(width * scale);
   const outH = Math.round(height * scale);
   let tileH = Math.max(1, Math.min(8192, Math.floor((opts.maxTilePixels || 16000000) / outW)));
@@ -328,19 +451,23 @@ export async function exportXhtmlPng(
   const tiles = Math.ceil(outH / tileH);
   const png = makeWriter(outW, outH);
 
+  // One SVG at the document's own layout size: vw/vh in the page resolve
+  // against the SVG's width/height, so any other size changes the layout.
+  // Each tile draws its slice from it at scale; the browser renders the
+  // vector content at the destination resolution.
+  const svg =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="' + layoutWidth + '" height="' + layoutHeight + '">' +
+    '<foreignObject x="0" y="0" width="' + layoutWidth + '" height="' + layoutHeight + '">' + xhtml + '</foreignObject></svg>';
+  const image = new Image();
+  await new Promise<void>((resolve, reject) => {
+    image.onload = () => resolve();
+    image.onerror = () => reject(new Error('the page could not be rasterized'));
+    image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  });
+
   for (let t = 0; t < tiles; t++) {
     const py = t * tileH;
     const ph = Math.min(tileH, outH - py);
-    const svg =
-      '<svg xmlns="http://www.w3.org/2000/svg" width="' + outW + '" height="' + ph +
-      '" viewBox="0 ' + py / scale + ' ' + width + ' ' + ph / scale + '" preserveAspectRatio="none">' +
-      '<foreignObject x="0" y="0" width="' + width + '" height="' + height + '">' + xhtml + '</foreignObject></svg>';
-    const image = new Image();
-    await new Promise<void>((resolve, reject) => {
-      image.onload = () => resolve();
-      image.onerror = () => reject(new Error('part ' + (t + 1) + ' of the page could not be rasterized'));
-      image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
-    });
     const canvas = document.createElement('canvas');
     canvas.width = outW;
     canvas.height = ph;
@@ -348,7 +475,7 @@ export async function exportXhtmlPng(
     if (!ctx) throw new Error('no 2d canvas available');
     ctx.fillStyle = opts.background || '#ffffff';
     ctx.fillRect(0, 0, outW, ph);
-    ctx.drawImage(image, 0, 0, outW, ph);
+    ctx.drawImage(image, x, y + py / scale, width, ph / scale, 0, 0, outW, ph);
     let pixels: Uint8ClampedArray;
     try {
       pixels = ctx.getImageData(0, 0, outW, ph).data;
