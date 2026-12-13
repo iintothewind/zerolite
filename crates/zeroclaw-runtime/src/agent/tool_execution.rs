@@ -108,6 +108,26 @@ pub(crate) fn is_excluded_tool(name: &str, excluded_tools: &[String]) -> bool {
         .any(|excluded| excluded.trim().eq_ignore_ascii_case(name))
 }
 
+/// ZeroLite: the names this dispatch could run, for the unknown-tool hint.
+/// Excluded tools are left out so the hint never points at a refused tool.
+fn callable_tool_names(dispatch: ToolDispatchContext<'_>) -> Vec<String> {
+    let mut names: Vec<String> = dispatch
+        .tools_registry
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+    if let Some(activated) = dispatch.activated_tools {
+        let guard = activated
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        names.extend(guard.tool_names().into_iter().map(str::to_string));
+    }
+    names.retain(|name| !is_excluded_tool(name, dispatch.excluded_tools));
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 enum DispatchResolution<'a> {
     Available(ResolvedTool<'a>),
     Unavailable,
@@ -219,6 +239,7 @@ pub(crate) fn undispatchable_tool_outcome(
             call_name,
             tool_call_id_owned,
             &full_args,
+            &callable_tool_names(dispatch),
             meta,
             observer,
             duration,
@@ -239,11 +260,18 @@ fn unknown_tool_outcome(
     call_name: &str,
     tool_call_id_owned: Option<String>,
     full_args: &str,
+    callable: &[String],
     meta: &TurnMeta<'_>,
     observer: &dyn Observer,
     duration: Duration,
 ) -> ToolExecutionOutcome {
     let reason = format!("Unknown tool: {call_name}");
+    // ZeroLite: the model reads `output`; when a callable name is close, name
+    // it. `error_reason` and telemetry keep the bare reason.
+    let output = match crate::agent::tool_name_hint::unknown_tool_suggestion(call_name, callable) {
+        Some(hint) => format!("{reason}\n{hint}"),
+        None => reason.clone(),
+    };
     observer.record_event(&ObserverEvent::ToolCall {
         tool: call_name.to_string(),
         tool_call_id: tool_call_id_owned,
@@ -257,7 +285,7 @@ fn unknown_tool_outcome(
         turn_id: Some(meta.turn_id.to_string()),
     });
     ToolExecutionOutcome {
-        output: reason.clone(),
+        output,
         success: false,
         error_reason: Some(reason),
         duration,
@@ -408,6 +436,7 @@ async fn execute_one_tool_with_provenance(
                     call_name,
                     tool_call_id_owned,
                     &full_args,
+                    &callable_tool_names(dispatch),
                     meta,
                     observer,
                     start.elapsed(),

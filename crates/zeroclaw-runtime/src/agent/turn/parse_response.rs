@@ -118,6 +118,9 @@ pub(crate) struct InterpretedResponse {
     pub(crate) assistant_history_content: String,
     pub(crate) native_tool_calls: Vec<ToolCall>,
     pub(crate) parse_issue_detected: bool,
+    /// ZeroLite: when the response was rejected and it called tools by names
+    /// that are not callable, one hint per name naming the closest tools.
+    pub(crate) unknown_tool_feedback: Option<String>,
     pub(crate) input_tokens: Option<u64>,
     /// Full cumulative provider usage.  The caller records this as rejected
     /// when protocol classification rejects the response.
@@ -223,6 +226,9 @@ pub(crate) async fn interpret_chat_response(
             .collect()
     };
     let mut parsed_text = String::new();
+    // ZeroLite: text calls to a name that is not a callable tool are dropped
+    // below; their names feed the retry feedback (see `tool_name_hint`).
+    let mut unknown_tool_names: Vec<String> = Vec::new();
 
     if calls.is_empty()
         && !specs.tool_specs.is_empty()
@@ -230,14 +236,17 @@ pub(crate) async fn interpret_chat_response(
         && !looks_like_tool_protocol_example(&response_text)
     {
         let (fallback_text, fallback_calls) = parse_tool_calls(&response_text);
-        let filtered_calls: Vec<ParsedToolCall> = fallback_calls
-            .into_iter()
-            .filter(|call| {
+        let (filtered_calls, unknown_calls): (Vec<ParsedToolCall>, Vec<ParsedToolCall>) =
+            fallback_calls.into_iter().partition(|call| {
                 specs
                     .known_tool_names
                     .contains(&call.name.to_ascii_lowercase())
-            })
-            .collect();
+            });
+        for call in unknown_calls {
+            if !unknown_tool_names.contains(&call.name) {
+                unknown_tool_names.push(call.name);
+            }
+        }
         if !fallback_text.is_empty() && !filtered_calls.is_empty() {
             parsed_text = fallback_text;
         }
@@ -319,6 +328,18 @@ pub(crate) async fn interpret_chat_response(
         )
     };
 
+    // Only a rejected response is retried with feedback; a response whose
+    // other calls run keeps today's behaviour.
+    let unknown_tool_feedback =
+        (parse_issue.is_some() && !unknown_tool_names.is_empty()).then(|| {
+            let callable: Vec<String> = specs.tool_specs.iter().map(|s| s.name.clone()).collect();
+            unknown_tool_names
+                .iter()
+                .map(|name| crate::agent::tool_name_hint::unknown_tool_hint(name, &callable))
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+
     let native_calls = resp.tool_calls;
     InterpretedResponse {
         response_text,
@@ -327,6 +348,7 @@ pub(crate) async fn interpret_chat_response(
         assistant_history_content,
         native_tool_calls: native_calls,
         parse_issue_detected: parse_issue.is_some(),
+        unknown_tool_feedback,
         input_tokens: resp_input_tokens,
         usage: resp.usage,
     }
@@ -597,6 +619,39 @@ mod argument_preservation_tests {
         use_native_tools: bool,
         hide_schema: bool,
     ) -> InterpretedResponse {
+        let name = spec.name.clone();
+        let resp = if native {
+            ChatResponse {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    id: "call-test".into(),
+                    name,
+                    arguments: arguments.to_string(),
+                    extra_content: None,
+                }],
+                usage: None,
+                reasoning_content: None,
+            }
+        } else {
+            ChatResponse {
+                text: Some(format!(
+                    "<tool_call>{}</tool_call>",
+                    json!({"id": "call-test", "name": name, "arguments": arguments})
+                )),
+                tool_calls: vec![],
+                usage: None,
+                reasoning_content: None,
+            }
+        };
+        interpret_response(spec, resp, use_native_tools, hide_schema).await
+    }
+
+    async fn interpret_response(
+        spec: ToolSpec,
+        resp: ChatResponse,
+        use_native_tools: bool,
+        hide_schema: bool,
+    ) -> InterpretedResponse {
         let pacing = zeroclaw_config::schema::PacingConfig::default();
         let ctx = TurnCtx {
             parent_agent_alias: None,
@@ -622,35 +677,11 @@ mod argument_preservation_tests {
             serving_provider_name: None,
             serving_model: None,
         };
-        let name = spec.name.clone();
         let specs = IterationToolSpecs {
-            known_tool_names: HashSet::from([name.clone()]),
+            known_tool_names: HashSet::from([spec.name.clone()]),
             tool_specs: vec![spec],
             exposed_tool_specs: hide_schema.then(Vec::new),
             use_native_tools,
-        };
-        let resp = if native {
-            ChatResponse {
-                text: None,
-                tool_calls: vec![ToolCall {
-                    id: "call-test".into(),
-                    name,
-                    arguments: arguments.to_string(),
-                    extra_content: None,
-                }],
-                usage: None,
-                reasoning_content: None,
-            }
-        } else {
-            ChatResponse {
-                text: Some(format!(
-                    "<tool_call>{}</tool_call>",
-                    json!({"id": "call-test", "name": name, "arguments": arguments})
-                )),
-                tool_calls: vec![],
-                usage: None,
-                reasoning_content: None,
-            }
         };
         interpret_chat_response(
             &ctx,
@@ -664,6 +695,70 @@ mod argument_preservation_tests {
             false,
         )
         .await
+    }
+
+    // Conversation 6e3225e1: a native-tools engine (strata) returned a call to
+    // the alias `web_search` as Qwen3-Coder text because the declared tool is
+    // `web_search_tool`. It must run, not exhaust the malformed-protocol retries.
+    #[tokio::test]
+    async fn qwen_text_call_under_an_alias_runs_on_a_native_tools_provider() {
+        let interpreted = interpret_response(
+            ToolSpec::new(
+                "web_search_tool",
+                "search the web",
+                json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+            ),
+            ChatResponse {
+                text: Some(
+                    "<tool_call>\n<function=web_search>\n<parameter=query>\nFirebase Spark plan FCM\n</parameter>\n</function>\n</tool_call>"
+                        .into(),
+                ),
+                tool_calls: vec![],
+                usage: None,
+                reasoning_content: None,
+            },
+            true,
+            false,
+        )
+        .await;
+        assert!(!interpreted.parse_issue_detected);
+        assert_eq!(interpreted.tool_calls.len(), 1);
+        assert_eq!(interpreted.tool_calls[0].name, "web_search_tool");
+        assert_eq!(
+            interpreted.tool_calls[0].arguments,
+            json!({"query": "Firebase Spark plan FCM"})
+        );
+    }
+
+    #[tokio::test]
+    async fn text_call_to_an_unknown_tool_feeds_back_the_closest_name() {
+        let interpreted = interpret_response(
+            ToolSpec::new(
+                "memory_recall",
+                "recall memories",
+                json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+            ),
+            ChatResponse {
+                text: Some(
+                    "<tool_call>\n<function=memory_recal>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>"
+                        .into(),
+                ),
+                tool_calls: vec![],
+                usage: None,
+                reasoning_content: None,
+            },
+            true,
+            false,
+        )
+        .await;
+        assert!(interpreted.parse_issue_detected);
+        assert!(interpreted.tool_calls.is_empty());
+        assert_eq!(
+            interpreted.unknown_tool_feedback.as_deref(),
+            Some(
+                "`memory_recal` is not an available tool. Did you mean `memory_recall`? Call it again with that name."
+            )
+        );
     }
 
     #[tokio::test]

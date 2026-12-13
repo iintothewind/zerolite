@@ -643,6 +643,44 @@ async fn turn_handles_unknown_tool_gracefully() {
     );
 }
 
+/// ZeroLite: a native call under a wrong name is answered with the tool the
+/// model most likely meant, not only `Unknown tool`.
+#[tokio::test]
+async fn unknown_native_tool_result_names_the_closest_tool() {
+    let model_provider = Box::new(ScriptedModelProvider::new(vec![
+        tool_response(vec![ToolCall {
+            id: "tc1".into(),
+            name: "echoo".into(),
+            arguments: "{}".into(),
+            extra_content: None,
+        }]),
+        text_response("done"),
+    ]));
+
+    let mut agent = build_agent_with(
+        model_provider,
+        vec![Box::new(EchoTool)],
+        Box::new(NativeToolDispatcher),
+    );
+    agent.turn("use echoo").await.unwrap();
+
+    let result = agent
+        .history()
+        .iter()
+        .find_map(|msg| match msg {
+            ConversationMessage::ToolResults(results) => results
+                .iter()
+                .find(|r| r.content.contains("Unknown tool: echoo"))
+                .map(|r| r.content.clone()),
+            _ => None,
+        })
+        .expect("unknown tool result");
+    assert!(
+        result.contains("Did you mean `echo`?"),
+        "result names the intended tool: {result}"
+    );
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // 6. Tool execution failure recovery
 // ═══════════════════════════════════════════════════════════════════════════
