@@ -30,7 +30,7 @@ export type CanvasBridgeOp =
       maxBytes: number;
       maxHeight: number;
     }
-  | { op: 'export'; scale: number; maxHeight: number };
+  | { op: 'export'; scale: number; maxScale: number; minLongEdge: number; maxHeight: number };
 
 /** Request the dashboard posts into an `html` frame. */
 export type CanvasBridgeRequest = CanvasBridgeOp & { __zcCanvas: 1; id: string };
@@ -64,8 +64,9 @@ export interface CanvasExportValue {
 //             expression, then as a function body, and replies with the
 //             JSON-serialized value;
 //   capture — rasterizes the live document into a bounded JPEG;
-//   export  — draws the whole page into one full-resolution PNG, posting
-//             progress messages before the answer (see canvasRaster.ts).
+//   export  — draws the drawn part of the page (measureDocument) into one
+//             full-resolution PNG, posting progress messages before the
+//             answer (see canvasRaster.ts).
 const bridgeSource = `(function () {
   var serializeDocument = ${serializeDocument.toString()};
   var rasterize = ${rasterizeXhtml.toString()};
@@ -128,7 +129,9 @@ const bridgeSource = `(function () {
   async function exportPage(m, onProgress) {
     var extent = measure(document, m.maxHeight);
     var out = await exportPng(serializeDocument(document), {
-      width: extent.width, height: extent.height, scale: m.scale,
+      x: extent.x, y: extent.y, width: extent.width, height: extent.height,
+      layoutWidth: extent.layoutWidth, layoutHeight: extent.layoutHeight,
+      scale: m.scale, maxScale: m.maxScale, minLongEdge: m.minLongEdge,
       background: background(), onProgress: onProgress
     }, pngWriter);
     return { blob: out.blob, width: out.width, height: out.height, truncated: extent.truncated };

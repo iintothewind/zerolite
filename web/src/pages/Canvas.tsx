@@ -62,6 +62,10 @@ const CAPTURE_PILL_MIN_MS = 1500;
 const REGION_ACK_TIMEOUT_MS = 2000;
 // Full-page image export: output pixels per CSS px, and the tallest page drawn.
 const EXPORT_SCALE = 3;
+/** A small exported area is drawn larger, up to this scale... */
+const EXPORT_MAX_SCALE = 6;
+/** ...until its long edge reaches this many px. */
+const EXPORT_MIN_LONG_EDGE = 2400;
 const MAX_EXPORT_HEIGHT = 50000;
 // An export may run long; it fails only when no part finishes for this long.
 const EXPORT_IDLE_TIMEOUT_MS = 60000;
@@ -282,12 +286,18 @@ export default function Canvas() {
     [bridgeCall],
   );
 
-  /** Draw the whole shown frame, past the visible area, into one full-resolution PNG. */
+  /** Draw the drawn part of the shown frame, past the visible area, into one full-resolution PNG. */
   const exportShown = useCallback(
     async (frame: CanvasFrame, onProgress: (done: number, total: number) => void): Promise<CanvasExportValue> => {
       if (frame.content_type === 'html') {
         return bridgeCall<CanvasExportValue>(
-          { op: 'export', scale: EXPORT_SCALE, maxHeight: MAX_EXPORT_HEIGHT },
+          {
+            op: 'export',
+            scale: EXPORT_SCALE,
+            maxScale: EXPORT_MAX_SCALE,
+            minLongEdge: EXPORT_MIN_LONG_EDGE,
+            maxHeight: MAX_EXPORT_HEIGHT,
+          },
           EXPORT_IDLE_TIMEOUT_MS,
           onProgress,
         );
@@ -317,7 +327,19 @@ export default function Canvas() {
           getComputedStyle(document.documentElement).getPropertyValue('--pc-bg-base').trim() || '#1e1e24';
         const out = await exportXhtmlPng(
           serializeDocument(doc),
-          { width: extent.width, height: extent.height, scale: EXPORT_SCALE, background, onProgress },
+          {
+            x: extent.x,
+            y: extent.y,
+            width: extent.width,
+            height: extent.height,
+            layoutWidth: extent.layoutWidth,
+            layoutHeight: extent.layoutHeight,
+            scale: EXPORT_SCALE,
+            maxScale: EXPORT_MAX_SCALE,
+            minLongEdge: EXPORT_MIN_LONG_EDGE,
+            background,
+            onProgress,
+          },
           createPngWriter,
         );
         return { blob: out.blob, width: out.width, height: out.height, truncated: extent.truncated };

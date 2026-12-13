@@ -51,12 +51,24 @@ export interface RasterResult {
 }
 
 export interface ExportOptions {
-  /** Layout width of the document, CSS px. */
+  /** Left edge of the exported area, document CSS px (default 0). */
+  x?: number;
+  /** Top edge of the exported area, document CSS px (default 0). */
+  y?: number;
+  /** Width of the exported area, CSS px. */
   width: number;
-  /** Layout height to export, CSS px. */
+  /** Height of the exported area, CSS px. */
   height: number;
+  /** Layout width of the document, CSS px (default `x + width`). */
+  layoutWidth?: number;
+  /** Layout height of the document, CSS px (default `y + height`). */
+  layoutHeight?: number;
   /** Output pixels per CSS px. */
   scale: number;
+  /** A small area is drawn at a higher scale until its long edge reaches this many px. */
+  minLongEdge?: number;
+  /** Upper bound for that raised scale. */
+  maxScale?: number;
   /** Fill behind the content. */
   background?: string;
   /** Largest tile, in pixels; keeps every tile inside every browser's canvas limits. */
@@ -78,10 +90,18 @@ export interface PngWriter {
 }
 
 export interface DocumentExtent {
+  /** Left edge of the content box, document CSS px. */
+  x: number;
+  /** Top edge of the content box, document CSS px. */
+  y: number;
   /** CSS px. */
   width: number;
   /** CSS px, after the cap. */
   height: number;
+  /** Width the document is laid out at, CSS px. */
+  layoutWidth: number;
+  /** Height of the document to lay out, CSS px: down to the bottom of the box. */
+  layoutHeight: number;
   /** The content is taller than the cap. */
   truncated: boolean;
 }
@@ -95,37 +115,121 @@ export function dataUrlBytes(dataUrl: string): number {
 }
 
 /**
- * The area an export should cover. Height is the full scroll height (up to
- * `maxHeight`). Width fits the content: a fixed-width poster exports at its own
- * width, a full-width page at the viewport width, and content past the right
- * edge counts only when the page can scroll there. The right margin mirrors
- * the left one.
+ * The area an export should cover: the box around what the page actually
+ * draws, with a 16 CSS px margin, inside the laid-out document. Drawn means
+ * non-blank text, replaced and graphic elements (img, svg, canvas, video,
+ * form controls, hr), and elements with a visible box of their own (a
+ * background unlike the page's, a background image, a border, a shadow or an
+ * outline). The html/body background is the page, not content. A page with
+ * nothing drawn exports whole. Height is capped at `maxHeight`.
  */
 export function measureDocument(doc: Document, maxHeight: number): DocumentExtent {
   const de = doc.documentElement;
   const view = doc.defaultView;
   const body = doc.body || de;
+  const MARGIN = 16;
+  const style = (el: Element) => (view ? view.getComputedStyle(el) : null);
   const clipsX = (el: Element) => {
-    const o = view ? view.getComputedStyle(el).overflowX : 'visible';
+    const s = style(el);
+    const o = s ? s.overflowX : 'visible';
     return o === 'hidden' || o === 'clip';
   };
   const scrollX = view ? view.scrollX : 0;
-  const outer = clipsX(de) || clipsX(body) ? de.clientWidth : Math.max(de.scrollWidth, de.clientWidth);
-  let minLeft = Infinity;
-  let maxRight = 0;
-  for (let i = 0; i < body.children.length; i++) {
-    const el = body.children[i]!;
+  const scrollY = view ? view.scrollY : 0;
+  const layoutWidth = Math.max(
+    1,
+    clipsX(de) || clipsX(body) ? de.clientWidth : Math.max(de.scrollWidth, de.clientWidth),
+  );
+  const fullHeight = Math.max(1, de.scrollHeight, body.scrollHeight, view ? view.innerHeight : 0);
+
+  const clear = (c: string | null | undefined) =>
+    !c || c === 'transparent' || /^rgba\(.*,\s*0(\.0*)?\)$/.test(c);
+  const bodyStyle = style(body);
+  const rootStyle = style(de);
+  let pageBackground = bodyStyle ? bodyStyle.backgroundColor : '';
+  if (clear(pageBackground)) pageBackground = rootStyle ? rootStyle.backgroundColor : '';
+  if (clear(pageBackground)) pageBackground = '';
+  const borderShows = (s: CSSStyleDeclaration, side: string) =>
+    s.getPropertyValue('border-' + side + '-style') !== 'none' &&
+    s.getPropertyValue('border-' + side + '-style') !== 'hidden' &&
+    parseFloat(s.getPropertyValue('border-' + side + '-width')) > 0 &&
+    !clear(s.getPropertyValue('border-' + side + '-color'));
+  const paintsBox = (s: CSSStyleDeclaration) =>
+    (!clear(s.backgroundColor) && s.backgroundColor !== pageBackground) ||
+    (!!s.backgroundImage && s.backgroundImage !== 'none') ||
+    borderShows(s, 'top') ||
+    borderShows(s, 'right') ||
+    borderShows(s, 'bottom') ||
+    borderShows(s, 'left') ||
+    (!!s.boxShadow && s.boxShadow !== 'none') ||
+    (!!s.outlineStyle && s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0);
+  const graphic = /^(img|svg|canvas|video|picture|input|textarea|select|button|hr|meter|progress)$/;
+  const skipped = /^(head|script|style|template|noscript|iframe|object|embed)$/;
+
+  let left = Infinity;
+  let top = Infinity;
+  let right = -Infinity;
+  let bottom = -Infinity;
+  const add = (r: { left: number; top: number; right: number; bottom: number; width: number; height: number }) => {
+    if (r.width <= 0 && r.height <= 0) return;
+    left = Math.min(left, r.left + scrollX);
+    top = Math.min(top, r.top + scrollY);
+    right = Math.max(right, r.right + scrollX);
+    bottom = Math.max(bottom, r.bottom + scrollY);
+  };
+  const range = doc.createRange();
+  const walk = (el: Element) => {
     const tag = el.tagName.toLowerCase();
-    if (tag === 'script' || tag === 'style') continue;
-    const r = el.getBoundingClientRect();
-    if (r.width === 0 && r.height === 0) continue;
-    minLeft = Math.min(minLeft, r.left + scrollX);
-    maxRight = Math.max(maxRight, r.right + scrollX);
+    if (skipped.test(tag)) return;
+    const s = style(el);
+    if (s && s.display === 'none') return;
+    const visible = !s || (s.visibility !== 'hidden' && s.visibility !== 'collapse');
+    if (el !== de && el !== body) {
+      if (graphic.test(tag)) {
+        if (visible) add(el.getBoundingClientRect());
+        return;
+      }
+      if (visible && s && paintsBox(s)) add(el.getBoundingClientRect());
+    }
+    const children = el.childNodes;
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i]!;
+      if (child.nodeType === 1) walk(child as Element);
+      else if (child.nodeType === 3 && visible && /\S/.test(child.nodeValue || '')) {
+        range.selectNodeContents(child);
+        add(range.getBoundingClientRect());
+      }
+    }
+  };
+  walk(de);
+
+  let x = 0;
+  let y = 0;
+  let width = layoutWidth;
+  let fullBottom = fullHeight;
+  if (right > left && bottom > top) {
+    x = Math.max(0, Math.floor(left - MARGIN));
+    y = Math.max(0, Math.floor(top - MARGIN));
+    const r = Math.min(layoutWidth, Math.ceil(right + MARGIN));
+    fullBottom = Math.min(fullHeight, Math.ceil(bottom + MARGIN));
+    if (r > x && fullBottom > y) {
+      width = r - x;
+    } else {
+      x = 0;
+      y = 0;
+      fullBottom = fullHeight;
+    }
   }
-  const fitted = maxRight > 0 ? Math.ceil(maxRight + Math.max(0, minLeft)) : outer;
-  const width = Math.max(1, outer > 0 ? Math.min(outer, fitted) : fitted);
-  const full = Math.max(de.scrollHeight, body.scrollHeight, view ? view.innerHeight : 0);
-  return { width, height: Math.max(1, Math.min(full, maxHeight)), truncated: full > maxHeight };
+  const height = Math.max(1, Math.min(fullBottom - y, maxHeight));
+  return {
+    x: x,
+    y: y,
+    width: Math.max(1, width),
+    height: height,
+    layoutWidth: layoutWidth,
+    layoutHeight: y + height,
+    truncated: fullBottom - y > maxHeight,
+  };
 }
 
 /**
@@ -305,9 +409,11 @@ export function createPngWriter(width: number, height: number): PngWriter {
 }
 
 /**
- * Draw serialized XHTML at `scale` into one lossless PNG. Each tile is its own
+ * Draw the area `x, y, width, height` of serialized XHTML, laid out at
+ * `layoutWidth` x `layoutHeight`, at `scale` (raised for a small area, see
+ * `minLongEdge`) into one lossless PNG. Each tile is its own
  * SVG whose intrinsic size is the tile's pixel size and whose viewBox is the
- * tile's slice of the page, so the browser renders the vector content at full
+ * tile's slice of the area, so the browser renders the vector content at full
  * resolution for that slice only. Tiles are whole CSS pixels tall, so every
  * seam falls on an integer page offset.
  */
@@ -316,10 +422,18 @@ export async function exportXhtmlPng(
   opts: ExportOptions,
   makeWriter: (width: number, height: number) => PngWriter,
 ): Promise<ExportResult> {
+  const x = Math.round(opts.x || 0);
+  const y = Math.round(opts.y || 0);
   const width = Math.max(1, Math.round(opts.width));
   const height = Math.max(1, Math.round(opts.height));
+  const layoutWidth = Math.max(x + width, Math.round(opts.layoutWidth || 0));
+  const layoutHeight = Math.max(y + height, Math.round(opts.layoutHeight || 0));
+  // A small area is drawn larger, up to maxScale, so it stays legible. The
+  // raised scale is a whole number so tile seams stay on whole CSS px.
+  const raised = opts.minLongEdge ? Math.ceil(opts.minLongEdge / Math.max(width, height)) : 0;
+  const wanted = Math.max(opts.scale, Math.min(raised, opts.maxScale || opts.scale));
   // A very wide page is drawn at a lower scale, so a row still fits a canvas.
-  const scale = Math.min(opts.scale, 16384 / width);
+  const scale = Math.min(wanted, 16384 / width);
   const outW = Math.round(width * scale);
   const outH = Math.round(height * scale);
   let tileH = Math.max(1, Math.min(8192, Math.floor((opts.maxTilePixels || 16000000) / outW)));
@@ -333,8 +447,8 @@ export async function exportXhtmlPng(
     const ph = Math.min(tileH, outH - py);
     const svg =
       '<svg xmlns="http://www.w3.org/2000/svg" width="' + outW + '" height="' + ph +
-      '" viewBox="0 ' + py / scale + ' ' + width + ' ' + ph / scale + '" preserveAspectRatio="none">' +
-      '<foreignObject x="0" y="0" width="' + width + '" height="' + height + '">' + xhtml + '</foreignObject></svg>';
+      '" viewBox="' + x + ' ' + (y + py / scale) + ' ' + width + ' ' + ph / scale + '" preserveAspectRatio="none">' +
+      '<foreignObject x="0" y="0" width="' + layoutWidth + '" height="' + layoutHeight + '">' + xhtml + '</foreignObject></svg>';
     const image = new Image();
     await new Promise<void>((resolve, reject) => {
       image.onload = () => resolve();

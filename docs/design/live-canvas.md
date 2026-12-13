@@ -127,9 +127,10 @@ rendered.
   rather than through model output, and `mode=append|prepend` to add inside
   the current `<body>` (html) or root `<svg>` without a snapshot round trip.
   A missing or unknown action lists the valid ones.
-- **R16: The user exports the whole frame as one high-resolution PNG, in the
-  browser.** The canvas window's "Export image" button draws the frame past
-  the visible area at 3x and downloads it; nothing reaches the gateway or the
+- **R16: The user exports the drawn part of the frame as one high-resolution
+  PNG, in the browser.** The canvas window's "Export image" button draws the
+  frame past the visible area at 3x (more for a small area, below) and
+  downloads it; nothing reaches the gateway or the
   agent (the export is for the user, so a server or tool path would only add
   an upload). One canvas cannot hold a long page at 3x (Chrome caps a side at
   about 16384 px, Safari caps the area lower), so `exportXhtmlPng` draws the
@@ -141,11 +142,20 @@ rendered.
   (zlib, the IDAT format; available on plain-http pages too) into a single
   RGB PNG, so memory holds one tile plus the compressed output and the image
   has no size limit of its own.
-  The exported area: the full scroll height up to 50000 CSS px (a taller page
-  is cut there and the user is told), and a width fitted to the content (a
-  fixed-width poster exports at its own width, a full-width page at the
-  viewport width; overflow counts only when the page can scroll to it). A page
-  wider than 16384 / 3 CSS px is drawn at a lower scale. html frames export
+  The exported area is always the box around what the page draws
+  (`measureDocument`), plus a 16 CSS px margin: non-blank text, replaced and
+  graphic elements (img, svg, canvas, video, form controls, hr), and elements
+  with a visible box of their own (a background unlike the page's, a
+  background image, a border, a shadow, an outline). The html/body background
+  is the page, not content, and hidden or undisplayed elements do not count,
+  so a small chart on a tall page, or in a full-width transparent wrapper, no
+  longer exports a mostly blank image; a full-width coloured bar still counts.
+  A page with nothing drawn exports whole. The document is still laid out at
+  its own width and only the box is drawn (`viewBox` offset), so text wraps as
+  on screen. The box is capped at 50000 CSS px tall (a taller one is cut there
+  and the user is told). A small box is drawn at a higher whole-number scale
+  until its long edge reaches 2400 px, at most 6x; a box wider than
+  16384 / scale CSS px is drawn at a lower scale. html frames export
   through the bridge (`op: 'export'`, with progress messages that also reset
   a 60 s idle timeout); svg, markdown and text frames are laid out in a hidden
   frame sandboxed without `allow-scripts` and exported from the dashboard.
