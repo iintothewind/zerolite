@@ -8,7 +8,7 @@ import { ApiError, uploadChatFile } from '@/lib/api';
 import { useDraft } from '@/hooks/useDraft';
 import { useAvailableAgents, useNavAccess } from '@/hooks/useNavAccess';
 import { t } from '@/lib/i18n';
-import { takeCanvasRegions } from '@/lib/canvasWindow';
+import { takeCanvasSelections } from '@/lib/canvasWindow';
 import {
   commandsFor,
   helpText,
@@ -753,14 +753,16 @@ export function AgentChatInner({
     }
   }, [agentAlias, addLocalMessage, applyInput]);
 
-  // A region the user selects in this agent's canvas window arrives here as
-  // an image attachment, like a dropped file.
+  // Boxes the user selects in this agent's canvas window arrive here as their
+  // coordinates, put into the draft (on a line of their own) so the user can
+  // say what to do with them before sending.
   useEffect(() => {
     if (!operator) return;
-    return takeCanvasRegions(agentAlias, (image) => {
-      void uploadImages([image]);
+    return takeCanvasSelections(agentAlias, (text) => {
+      applyInput((prev) => (prev ? `${prev.replace(/\s+$/, '')}\n${text}\n` : `${text}\n`));
+      inputRef.current?.focus();
     });
-  }, [agentAlias, operator, uploadImages]);
+  }, [agentAlias, operator, applyInput]);
 
   const dragHasFiles = (e: React.DragEvent) => e.dataTransfer.types.includes('Files');
 

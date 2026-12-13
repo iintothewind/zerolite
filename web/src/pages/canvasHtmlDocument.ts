@@ -6,6 +6,7 @@ import {
   rasterizeXhtml,
   serializeDocument,
 } from './canvasRaster.ts';
+import { readFrameGeometry } from './canvasSelection.logic.ts';
 
 /** The html frame's CSP. Without network only inline scripts run and
  *  `fetch` is blocked; `[canvas] allow_network` adds http(s) script URLs and
@@ -31,7 +32,8 @@ export type CanvasBridgeOp =
       maxBytes: number;
       maxHeight: number;
     }
-  | { op: 'export'; scale: number; maxScale: number; minLongEdge: number; margin: number; maxHeight: number };
+  | { op: 'export'; scale: number; maxScale: number; minLongEdge: number; margin: number; maxHeight: number }
+  | { op: 'geometry' };
 
 /** Request the dashboard posts into an `html` frame. */
 export type CanvasBridgeRequest = CanvasBridgeOp & { __zcCanvas: 1; id: string };
@@ -42,7 +44,8 @@ export interface CanvasBridgeReply {
   id: string;
   /** Absent on progress messages, which come before the answer. */
   ok?: boolean;
-  /** `eval` / `capture`: a string; `export`: a {@link CanvasExportValue}. */
+  /** `eval` / `capture`: a string; `export`: a {@link CanvasExportValue};
+   *  `geometry`: a `FrameGeometry`. */
   value?: unknown;
   error?: string;
   /** `export` only: tiles done, tiles in all. */
@@ -75,6 +78,7 @@ const bridgeSource = `(function () {
   var exportPng = ${exportXhtmlPng.toString()};
   var findBox = ${findContentBox.toString()};
   var pngWriter = ${createPngWriter.toString()};
+  var geometry = ${readFrameGeometry.toString()};
   var results = (window.__zcEvalResults = {});
   function serialize(value) {
     if (value === undefined) return 'undefined';
@@ -149,6 +153,7 @@ const bridgeSource = `(function () {
     try {
       if (m.op === 'eval') reply({ ok: true, value: await evaluate(m.id, String(m.expression)) });
       else if (m.op === 'capture') reply({ ok: true, value: await capture(m) });
+      else if (m.op === 'geometry') reply({ ok: true, value: geometry(window) });
       else if (m.op === 'export') {
         reply({ ok: true, value: await exportPage(m, function (done, total) {
           window.parent.postMessage({ ${CANVAS_BRIDGE_TAG}: 1, id: m.id, progress: [done, total] }, '*');

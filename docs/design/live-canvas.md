@@ -76,13 +76,26 @@ rendered.
   saves model tokens. It does not preserve in-frame interactive state, because
   the frame reloads. A selector-based op log would preserve state, but it was
   rejected for its replay and consistency cost.
-- **R11: The user can send a region to the chat.** Select region in the canvas
-  window → drag → Send to chat. The crop travels over BroadcastChannel
-  (`region`) to the chat pane of the agent whose canvas it is
-  (`takeCanvasRegions`). That chat uploads it as an image attachment through
-  the normal upload path. The window shows whether a chat took it
-  (`region-ack`). This never blocks the agent. The agent's own `screenshot`
-  always captures the whole frame.
+- **R11: The user can point at places in the canvas; the chat gets their
+  coordinates, not pictures.** Select region in the canvas window → drag one
+  or more boxes (numbered, each removable, Reset clears them, at most 10;
+  a new frame drops them) → Send coordinates to chat. The text travels over
+  BroadcastChannel (`selection`) to the chat pane of the agent whose canvas
+  it is (`takeCanvasSelections`), which appends it to the draft for the user
+  to add an instruction to; the window shows whether a chat took it
+  (`selection-ack`). Each box is given as x,y,width,height in page CSS px
+  (scroll added) and, when the frame's content is one SVG (a direct child of
+  `<body>`), in that SVG's user units through the inverse of its screen CTM,
+  the numbers an agent edits (`canvasSelection.logic.ts`,
+  `readFrameGeometry`, `describeSelection`). The html frame reports its
+  geometry over the bridge (`geometry`); script-free frames (svg, markdown,
+  text) are sandboxed `allow-same-origin` without `allow-scripts`, so the
+  window reads it directly (no script can run in them either way). Selection
+  and screenshot are separate: a region used to travel as an image
+  attachment, and several in one message were cut by
+  `multimodal.max_images` (conversation 582c8aff) while carrying no
+  position at all. The agent's own `screenshot` always captures the whole
+  frame. This never blocks the agent.
 
 - **R12: Images are inlined on the server; the model never handles base64.**
   The frame CSP keeps `connect-src 'none'`, and an image pasted as base64
@@ -213,8 +226,8 @@ rendered.
   32767 px.
 - Rasterizing SVG `foreignObject` depends on the browser. If a browser taints
   the canvas, the capture fails with a named error.
-- A region is offered to every chat tab of that agent in the browser. Within
-  one tab, the newest pane of that agent takes it.
+- A selection is offered to every chat tab of that agent in the browser.
+  Within one tab, the newest pane of that agent takes it.
 - eval and screenshot need a canvas window showing that canvas. There is no
   headless evaluation: bun or Node have no layout engine, and a headless
   Chromium on the server was deferred.
@@ -232,4 +245,4 @@ commit_over, list_info}`, `apply_edits`, `combine_sources`,
 `crates/zeroclaw-runtime/src/tools/mod.rs`, `web/src/pages/Canvas.tsx`,
 `canvasHtmlDocument.ts`, `canvasRaster.ts`, `web/src/lib/canvasWindow.ts`,
 the Canvas entry in `Sidebar.tsx` / `CommandPalette.tsx`, and
-`takeCanvasRegions` in `AgentChat.tsx`.
+`canvasSelection.logic.ts`, and `takeCanvasSelections` in `AgentChat.tsx`.
