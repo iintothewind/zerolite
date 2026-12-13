@@ -50,6 +50,7 @@ import {
   type RenderBlock,
 } from '@/lib/messageFlow.logic';
 import type { TurnSegments } from '@/lib/turnSegments';
+import { composerEnterAction } from '@/pages/composerEnter.logic';
 
 const DRAFT_KEY_PREFIX = 'agent-chat';
 
@@ -702,7 +703,13 @@ export function AgentChatInner({
       setShowCommandHint(false);
       return;
     }
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !isComposingRef.current) {
+    const action = composerEnterAction({
+      key: e.key,
+      ctrlKey: e.ctrlKey,
+      metaKey: e.metaKey,
+      composing: e.nativeEvent.isComposing || isComposingRef.current,
+    });
+    if (action === 'send') {
       e.preventDefault();
       handleSend();
     }
