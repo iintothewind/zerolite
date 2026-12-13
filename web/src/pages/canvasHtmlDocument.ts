@@ -1,6 +1,7 @@
 import {
   createPngWriter,
   exportXhtmlPng,
+  findContentBox,
   measureDocument,
   rasterizeXhtml,
   serializeDocument,
@@ -30,7 +31,7 @@ export type CanvasBridgeOp =
       maxBytes: number;
       maxHeight: number;
     }
-  | { op: 'export'; scale: number; maxScale: number; minLongEdge: number; maxHeight: number };
+  | { op: 'export'; scale: number; maxScale: number; minLongEdge: number; margin: number; maxHeight: number };
 
 /** Request the dashboard posts into an `html` frame. */
 export type CanvasBridgeRequest = CanvasBridgeOp & { __zcCanvas: 1; id: string };
@@ -64,7 +65,7 @@ export interface CanvasExportValue {
 //             expression, then as a function body, and replies with the
 //             JSON-serialized value;
 //   capture — rasterizes the live document into a bounded JPEG;
-//   export  — draws the drawn part of the page (measureDocument) into one
+//   export  — draws the drawn part of the page (findContentBox) into one
 //             full-resolution PNG, posting progress messages before the
 //             answer (see canvasRaster.ts).
 const bridgeSource = `(function () {
@@ -72,6 +73,7 @@ const bridgeSource = `(function () {
   var rasterize = ${rasterizeXhtml.toString()};
   var measure = ${measureDocument.toString()};
   var exportPng = ${exportXhtmlPng.toString()};
+  var findBox = ${findContentBox.toString()};
   var pngWriter = ${createPngWriter.toString()};
   var results = (window.__zcEvalResults = {});
   function serialize(value) {
@@ -128,11 +130,14 @@ const bridgeSource = `(function () {
   }
   async function exportPage(m, onProgress) {
     var extent = measure(document, m.maxHeight);
-    var out = await exportPng(serializeDocument(document), {
-      x: extent.x, y: extent.y, width: extent.width, height: extent.height,
-      layoutWidth: extent.layoutWidth, layoutHeight: extent.layoutHeight,
+    var xhtml = serializeDocument(document);
+    var fill = background();
+    var box = (await findBox(xhtml, extent, m.margin, fill)) || { x: 0, y: 0, width: extent.width, height: extent.height };
+    var out = await exportPng(xhtml, {
+      x: box.x, y: box.y, width: box.width, height: box.height,
+      layoutWidth: extent.width, layoutHeight: extent.height,
       scale: m.scale, maxScale: m.maxScale, minLongEdge: m.minLongEdge,
-      background: background(), onProgress: onProgress
+      background: fill, onProgress: onProgress
     }, pngWriter);
     return { blob: out.blob, width: out.width, height: out.height, truncated: extent.truncated };
   }

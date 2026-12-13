@@ -90,20 +90,20 @@ export interface PngWriter {
 }
 
 export interface DocumentExtent {
-  /** Left edge of the content box, document CSS px. */
-  x: number;
-  /** Top edge of the content box, document CSS px. */
-  y: number;
-  /** CSS px. */
-  width: number;
-  /** CSS px, after the cap. */
-  height: number;
   /** Width the document is laid out at, CSS px. */
-  layoutWidth: number;
-  /** Height of the document to lay out, CSS px: down to the bottom of the box. */
-  layoutHeight: number;
-  /** The content is taller than the cap. */
+  width: number;
+  /** Height of the document to export, CSS px, after the cap. */
+  height: number;
+  /** The document is taller than the cap. */
   truncated: boolean;
+}
+
+/** An area of the document, CSS px. */
+export interface ContentBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 /** Decoded byte size of a base64 data URI. */
@@ -115,121 +115,130 @@ export function dataUrlBytes(dataUrl: string): number {
 }
 
 /**
- * The area an export should cover: the box around what the page actually
- * draws, with a 16 CSS px margin, inside the laid-out document. Drawn means
- * non-blank text, replaced and graphic elements (img, svg, canvas, video,
- * form controls, hr), and elements with a visible box of their own (a
- * background unlike the page's, a background image, a border, a shadow or an
- * outline). The html/body background is the page, not content. A page with
- * nothing drawn exports whole. Height is capped at `maxHeight`.
+ * The page an export starts from: the width the document is laid out at (the
+ * viewport width, or the scroll width when the page scrolls sideways) and the
+ * full scroll height, capped at `maxHeight`. `findContentBox` then trims the
+ * blank page around what is drawn.
  */
 export function measureDocument(doc: Document, maxHeight: number): DocumentExtent {
   const de = doc.documentElement;
   const view = doc.defaultView;
   const body = doc.body || de;
-  const MARGIN = 16;
-  const style = (el: Element) => (view ? view.getComputedStyle(el) : null);
   const clipsX = (el: Element) => {
-    const s = style(el);
-    const o = s ? s.overflowX : 'visible';
+    const o = view ? view.getComputedStyle(el).overflowX : 'visible';
     return o === 'hidden' || o === 'clip';
   };
-  const scrollX = view ? view.scrollX : 0;
-  const scrollY = view ? view.scrollY : 0;
-  const layoutWidth = Math.max(
-    1,
-    clipsX(de) || clipsX(body) ? de.clientWidth : Math.max(de.scrollWidth, de.clientWidth),
-  );
-  const fullHeight = Math.max(1, de.scrollHeight, body.scrollHeight, view ? view.innerHeight : 0);
-
-  const clear = (c: string | null | undefined) =>
-    !c || c === 'transparent' || /^rgba\(.*,\s*0(\.0*)?\)$/.test(c);
-  const bodyStyle = style(body);
-  const rootStyle = style(de);
-  let pageBackground = bodyStyle ? bodyStyle.backgroundColor : '';
-  if (clear(pageBackground)) pageBackground = rootStyle ? rootStyle.backgroundColor : '';
-  if (clear(pageBackground)) pageBackground = '';
-  const borderShows = (s: CSSStyleDeclaration, side: string) =>
-    s.getPropertyValue('border-' + side + '-style') !== 'none' &&
-    s.getPropertyValue('border-' + side + '-style') !== 'hidden' &&
-    parseFloat(s.getPropertyValue('border-' + side + '-width')) > 0 &&
-    !clear(s.getPropertyValue('border-' + side + '-color'));
-  const paintsBox = (s: CSSStyleDeclaration) =>
-    (!clear(s.backgroundColor) && s.backgroundColor !== pageBackground) ||
-    (!!s.backgroundImage && s.backgroundImage !== 'none') ||
-    borderShows(s, 'top') ||
-    borderShows(s, 'right') ||
-    borderShows(s, 'bottom') ||
-    borderShows(s, 'left') ||
-    (!!s.boxShadow && s.boxShadow !== 'none') ||
-    (!!s.outlineStyle && s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0);
-  const graphic = /^(img|svg|canvas|video|picture|input|textarea|select|button|hr|meter|progress)$/;
-  const skipped = /^(head|script|style|template|noscript|iframe|object|embed)$/;
-
-  let left = Infinity;
-  let top = Infinity;
-  let right = -Infinity;
-  let bottom = -Infinity;
-  const add = (r: { left: number; top: number; right: number; bottom: number; width: number; height: number }) => {
-    if (r.width <= 0 && r.height <= 0) return;
-    left = Math.min(left, r.left + scrollX);
-    top = Math.min(top, r.top + scrollY);
-    right = Math.max(right, r.right + scrollX);
-    bottom = Math.max(bottom, r.bottom + scrollY);
+  const width = clipsX(de) || clipsX(body) ? de.clientWidth : Math.max(de.scrollWidth, de.clientWidth);
+  const full = Math.max(de.scrollHeight, body.scrollHeight, view ? view.innerHeight : 0);
+  return {
+    width: Math.max(1, width),
+    height: Math.max(1, Math.min(full, maxHeight)),
+    truncated: full > maxHeight,
   };
-  const range = doc.createRange();
-  const walk = (el: Element) => {
-    const tag = el.tagName.toLowerCase();
-    if (skipped.test(tag)) return;
-    const s = style(el);
-    if (s && s.display === 'none') return;
-    const visible = !s || (s.visibility !== 'hidden' && s.visibility !== 'collapse');
-    if (el !== de && el !== body) {
-      if (graphic.test(tag)) {
-        if (visible) add(el.getBoundingClientRect());
-        return;
-      }
-      if (visible && s && paintsBox(s)) add(el.getBoundingClientRect());
-    }
-    const children = el.childNodes;
-    for (let i = 0; i < children.length; i++) {
-      const child = children[i]!;
-      if (child.nodeType === 1) walk(child as Element);
-      else if (child.nodeType === 3 && visible && /\S/.test(child.nodeValue || '')) {
-        range.selectNodeContents(child);
-        add(range.getBoundingClientRect());
-      }
+}
+
+/**
+ * The box around what the page draws, found in its pixels: the page is drawn
+ * once at low resolution (at most about 8 Mpx), the background is the colour
+ * most common along the image's edges, and the box covers every pixel that
+ * differs from it, plus `margin` CSS px. Pixels, not CSS, decide, so a
+ * full-screen wrapper in the page's own colour, a centred card, a poster
+ * scaled to fit, all trim the same way. `background` is the colour the export
+ * fills behind the page. `null` when nothing differs from the background
+ * (export the whole page).
+ */
+export async function findContentBox(
+  xhtml: string,
+  page: { width: number; height: number },
+  margin: number,
+  background?: string,
+): Promise<ContentBox | null> {
+  const W = Math.max(1, Math.round(page.width));
+  const H = Math.max(1, Math.round(page.height));
+  const s = Math.min(1, Math.sqrt(8000000 / (W * H)));
+  const w = Math.max(1, Math.round(W * s));
+  const h = Math.max(1, Math.round(H * s));
+  // Layout size, as exportXhtmlPng draws it (vw/vh follow the SVG's size).
+  const svg =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '">' +
+    '<foreignObject x="0" y="0" width="' + W + '" height="' + H + '">' + xhtml + '</foreignObject></svg>';
+  const image = new Image();
+  await new Promise<void>((resolve, reject) => {
+    image.onload = () => resolve();
+    image.onerror = () => reject(new Error('the page could not be rasterized'));
+    image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  });
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) throw new Error('no 2d canvas available');
+  // The export fills the same colour behind the page, so a strip the page
+  // leaves transparent (below a short document) is background, not content.
+  if (background) {
+    ctx.fillStyle = background;
+    ctx.fillRect(0, 0, w, h);
+  }
+  ctx.drawImage(image, 0, 0, W, H, 0, 0, w, h);
+  let px: Uint8ClampedArray;
+  try {
+    px = ctx.getImageData(0, 0, w, h).data;
+  } catch {
+    throw new Error('the browser refused to read back the rasterized page');
+  }
+  canvas.width = 0;
+  canvas.height = 0;
+
+  // Background: the most common colour (to 3 bits per channel) on the edges.
+  const counts = new Map<number, number>();
+  let best = -1;
+  let bestCount = 0;
+  const vote = (i: number) => {
+    const key =
+      ((px[i]! >> 3) << 15) | ((px[i + 1]! >> 3) << 10) | ((px[i + 2]! >> 3) << 5) | (px[i + 3]! >> 3);
+    const n = (counts.get(key) || 0) + 1;
+    counts.set(key, n);
+    if (n > bestCount) {
+      bestCount = n;
+      best = i;
     }
   };
-  walk(de);
+  for (let x = 0; x < w; x++) {
+    vote(x * 4);
+    vote(((h - 1) * w + x) * 4);
+  }
+  for (let y = 0; y < h; y++) {
+    vote(y * w * 4);
+    vote((y * w + w - 1) * 4);
+  }
+  const br = px[best]!;
+  const bg = px[best + 1]!;
+  const bb = px[best + 2]!;
+  const ba = px[best + 3]!;
 
-  let x = 0;
-  let y = 0;
-  let width = layoutWidth;
-  let fullBottom = fullHeight;
-  if (right > left && bottom > top) {
-    x = Math.max(0, Math.floor(left - MARGIN));
-    y = Math.max(0, Math.floor(top - MARGIN));
-    const r = Math.min(layoutWidth, Math.ceil(right + MARGIN));
-    fullBottom = Math.min(fullHeight, Math.ceil(bottom + MARGIN));
-    if (r > x && fullBottom > y) {
-      width = r - x;
-    } else {
-      x = 0;
-      y = 0;
-      fullBottom = fullHeight;
+  let minX = w;
+  let minY = h;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < h; y++) {
+    let i = y * w * 4;
+    for (let x = 0; x < w; x++, i += 4) {
+      const d =
+        Math.abs(px[i]! - br) + Math.abs(px[i + 1]! - bg) + Math.abs(px[i + 2]! - bb) + Math.abs(px[i + 3]! - ba);
+      if (d > 24) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
     }
   }
-  const height = Math.max(1, Math.min(fullBottom - y, maxHeight));
-  return {
-    x: x,
-    y: y,
-    width: Math.max(1, width),
-    height: height,
-    layoutWidth: layoutWidth,
-    layoutHeight: y + height,
-    truncated: fullBottom - y > maxHeight,
-  };
+  if (maxX < 0) return null;
+  const x0 = Math.max(0, Math.floor(minX / s - margin));
+  const y0 = Math.max(0, Math.floor(minY / s - margin));
+  const x1 = Math.min(W, Math.ceil((maxX + 1) / s + margin));
+  const y1 = Math.min(H, Math.ceil((maxY + 1) / s + margin));
+  return { x: x0, y: y0, width: Math.max(1, x1 - x0), height: Math.max(1, y1 - y0) };
 }
 
 /**
@@ -411,10 +420,10 @@ export function createPngWriter(width: number, height: number): PngWriter {
 /**
  * Draw the area `x, y, width, height` of serialized XHTML, laid out at
  * `layoutWidth` x `layoutHeight`, at `scale` (raised for a small area, see
- * `minLongEdge`) into one lossless PNG. Each tile is its own
- * SVG whose intrinsic size is the tile's pixel size and whose viewBox is the
- * tile's slice of the area, so the browser renders the vector content at full
- * resolution for that slice only. Tiles are whole CSS pixels tall, so every
+ * `minLongEdge`) into one lossless PNG. The page is one SVG at its layout
+ * size (so vw/vh lay out as on screen); each tile draws its slice of the area
+ * from it, scaled, and the browser renders the vector content at the tile's
+ * resolution. Tiles are whole CSS pixels tall, so every
  * seam falls on an integer page offset.
  */
 export async function exportXhtmlPng(
@@ -442,19 +451,23 @@ export async function exportXhtmlPng(
   const tiles = Math.ceil(outH / tileH);
   const png = makeWriter(outW, outH);
 
+  // One SVG at the document's own layout size: vw/vh in the page resolve
+  // against the SVG's width/height, so any other size changes the layout.
+  // Each tile draws its slice from it at scale; the browser renders the
+  // vector content at the destination resolution.
+  const svg =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="' + layoutWidth + '" height="' + layoutHeight + '">' +
+    '<foreignObject x="0" y="0" width="' + layoutWidth + '" height="' + layoutHeight + '">' + xhtml + '</foreignObject></svg>';
+  const image = new Image();
+  await new Promise<void>((resolve, reject) => {
+    image.onload = () => resolve();
+    image.onerror = () => reject(new Error('the page could not be rasterized'));
+    image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  });
+
   for (let t = 0; t < tiles; t++) {
     const py = t * tileH;
     const ph = Math.min(tileH, outH - py);
-    const svg =
-      '<svg xmlns="http://www.w3.org/2000/svg" width="' + outW + '" height="' + ph +
-      '" viewBox="' + x + ' ' + (y + py / scale) + ' ' + width + ' ' + ph / scale + '" preserveAspectRatio="none">' +
-      '<foreignObject x="0" y="0" width="' + layoutWidth + '" height="' + layoutHeight + '">' + xhtml + '</foreignObject></svg>';
-    const image = new Image();
-    await new Promise<void>((resolve, reject) => {
-      image.onload = () => resolve();
-      image.onerror = () => reject(new Error('part ' + (t + 1) + ' of the page could not be rasterized'));
-      image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
-    });
     const canvas = document.createElement('canvas');
     canvas.width = outW;
     canvas.height = ph;
@@ -462,7 +475,7 @@ export async function exportXhtmlPng(
     if (!ctx) throw new Error('no 2d canvas available');
     ctx.fillStyle = opts.background || '#ffffff';
     ctx.fillRect(0, 0, outW, ph);
-    ctx.drawImage(image, 0, 0, outW, ph);
+    ctx.drawImage(image, x, y + py / scale, width, ph / scale, 0, 0, outW, ph);
     let pixels: Uint8ClampedArray;
     try {
       pixels = ctx.getImageData(0, 0, outW, ph).data;
