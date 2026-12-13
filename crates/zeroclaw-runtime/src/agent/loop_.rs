@@ -11661,6 +11661,106 @@ mod tests {
         );
     }
 
+    /// ZeroLite (conversation 6e3225e1): a text call to a tool that does not
+    /// exist is answered with the tool the model meant, and the next attempt
+    /// under the right name runs.
+    #[tokio::test]
+    async fn run_tool_call_loop_names_the_intended_tool_after_a_wrong_name() {
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let provider = ScriptedModelProvider::from_text_responses(vec![
+            "<tool_call>\n<function=count_toll>\n<parameter=value>\nX\n</parameter>\n</function>\n</tool_call>",
+            "<tool_call>\n<function=count_tool>\n<parameter=value>\nX\n</parameter>\n</function>\n</tool_call>",
+            "Done.",
+        ]);
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let tools_registry =
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+                CountingTool::new("count_tool", Arc::clone(&invocations)),
+            )]);
+        let mut history = vec![
+            ChatMessage::system("test-system"),
+            ChatMessage::user("run tool calls"),
+        ];
+        let observer = NoopObserver;
+
+        let result = run_tool_call_loop(ToolLoop {
+            context_anchor_seed: None,
+            context_anchor_sink: None,
+            history_was_trimmed: None,
+            parent_agent_alias: None,
+            served_route_sink: None,
+            sop_reassembly: None,
+            capability_binding: None,
+            exec: ResolvedAgentExecution {
+                model_access: ResolvedModelAccess {
+                    model_provider: &provider,
+                    provider_name: "mock-provider",
+                    model: "mock-model",
+                    dispatch_model: "mock-model",
+                    temperature: Some(0.0),
+                },
+                tools_registry: &tools_registry,
+                observer: &observer,
+                silent: true,
+                approval: None,
+                multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                config: None,
+                max_tool_iterations: 4,
+                hooks: None,
+                excluded_tools: &[],
+                dedup_exempt_tools: &[],
+                activated_tools: None,
+                model_switch_callback: None,
+                pacing: &zeroclaw_config::schema::PacingConfig::default(),
+                strict_tool_parsing: false,
+                parallel_tools: false,
+                max_tool_result_chars: 0,
+                context_limits: test_context_limits(0),
+                context_limits_resolver: None,
+                receipt_generator: None,
+                knobs: &LoopKnobs::default(),
+                security: None,
+            },
+            history: &mut history,
+            // Test transcripts start fresh: no prior trim, no crumb.
+            history_has_trim_breadcrumb: &mut false,
+            injected_memory_preamble: &mut None,
+            channel_name: "matrix",
+            channel_reply_target: None,
+            cancellation_token: None,
+            on_delta: None,
+            shared_budget: None,
+            channel: None,
+            collected_receipts: None,
+            event_tx: None,
+            steering: None,
+            new_messages_out: None,
+            image_cache: None,
+            // Phase 1: stamp Internal/Trusted until per-transport
+            // stamping lands.
+            memory: None,
+            ingress: IngressContext::sub_turn(),
+            agent_alias: None,
+            turn_id: &turn_id,
+        })
+        .await
+        .expect("a corrected tool name should recover the turn");
+
+        assert_eq!(result, "Done.");
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+        let feedback = history
+            .iter()
+            .find(|msg| msg.role == "user" && msg.content.contains("[Tool call parse error]"))
+            .expect("the wrong name is fed back to the model");
+        assert!(
+            feedback
+                .content
+                .contains("`count_toll` is not an available tool. Did you mean `count_tool`?"),
+            "feedback names the intended tool: {}",
+            feedback.content
+        );
+    }
+
     #[tokio::test]
     async fn run_tool_call_loop_preserves_malformed_unknown_tool_calls_json_with_tools() {
         let turn_id = uuid::Uuid::new_v4().to_string();

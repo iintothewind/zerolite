@@ -3045,6 +3045,7 @@ async fn run_tool_call_loop_impl<'a>(
             assistant_history_content,
             native_tool_calls,
             parse_issue_detected,
+            unknown_tool_feedback,
             protocol_suppressed,
             response_streamed_live,
             reported_input_tokens,
@@ -3070,6 +3071,7 @@ async fn run_tool_call_loop_impl<'a>(
                     interpreted.assistant_history_content,
                     interpreted.native_tool_calls,
                     interpreted.parse_issue_detected,
+                    interpreted.unknown_tool_feedback,
                     streamed_protocol_suppressed,
                     streamed_live_deltas,
                     interpreted.input_tokens,
@@ -3261,14 +3263,23 @@ async fn run_tool_call_loop_impl<'a>(
                 // ZeroLite (delegation-turn R6): it rides the `[Tool results]`
                 // prompt carrier so it stays runtime machinery, not an
                 // operator turn.
-                let msg =
-                    ChatMessage::user(zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
+                // ZeroLite: a call that parsed but named no callable tool says
+                // which tool was meant, so the retry can correct the name.
+                let feedback = match unknown_tool_feedback.as_deref() {
+                    Some(hints) => format!(
                         "[Tool call parse error]\n\
+                         Your previous response called a tool that does not exist, so nothing ran.\n\
+                         {hints}"
+                    ),
+                    None => "[Tool call parse error]\n\
                      Your previous response looked like an internal tool-call protocol payload, \
                      but ZeroClaw could not parse it into a valid tool call. Use the supported \
-                     tool-call schema, or answer in natural language if no tool is needed.",
-                        &[],
-                    ));
+                     tool-call schema, or answer in natural language if no tool is needed."
+                        .to_string(),
+                };
+                let msg = ChatMessage::user(
+                    zeroclaw_api::tool_carrier::render_prompt_tool_carrier(&feedback, &[]),
+                );
                 turn_state.push_dual(msg);
                 continue;
             }

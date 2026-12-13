@@ -830,6 +830,52 @@ static MINIMAX_PARAMETER_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("MINIMAX_PARAMETER_RE regex must compile")
 });
 
+/// Qwen3-Coder tool-call body:
+/// `<function=web_search><parameter=query>…</parameter></function>`.
+/// A serving engine converts this into native `tool_calls` only when the name
+/// is a declared tool; a call under an alias (`web_search` for
+/// `web_search_tool`) comes back as text in this form.
+static QWEN_FUNCTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)<function=([^>\s]+)\s*>(.*?)</function>")
+        .expect("QWEN_FUNCTION_RE regex must compile")
+});
+
+static QWEN_PARAMETER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)<parameter=([^>\s]+)\s*>(.*?)</parameter>")
+        .expect("QWEN_PARAMETER_RE regex must compile")
+});
+
+/// Parse Qwen3-Coder `<function=NAME><parameter=KEY>VALUE</parameter></function>`
+/// calls inside a `<tool_call>` body. Values stay strings unless the whole
+/// value is a JSON object or array: without the tool schema, a query such as
+/// `2025` must not turn into a number.
+fn parse_qwen_function_calls(body: &str) -> Option<Vec<ParsedToolCall>> {
+    let mut calls = Vec::new();
+    for cap in QWEN_FUNCTION_RE.captures_iter(body) {
+        let (Some(name), Some(inner)) = (cap.get(1), cap.get(2)) else {
+            continue;
+        };
+        let mut args = serde_json::Map::new();
+        for param in QWEN_PARAMETER_RE.captures_iter(inner.as_str()) {
+            let (Some(key), Some(value)) = (param.get(1), param.get(2)) else {
+                continue;
+            };
+            let value = value.as_str().trim();
+            let parsed = serde_json::from_str::<serde_json::Value>(value)
+                .ok()
+                .filter(|v| v.is_object() || v.is_array())
+                .unwrap_or_else(|| serde_json::Value::String(value.to_string()));
+            args.insert(key.as_str().to_string(), parsed);
+        }
+        calls.push(ParsedToolCall {
+            name: map_tool_name_alias(name.as_str()).to_string(),
+            arguments: serde_json::Value::Object(args),
+            tool_call_id: None,
+        });
+    }
+    if calls.is_empty() { None } else { Some(calls) }
+}
+
 /// Extracts all `<tag>…</tag>` pairs from `input`, returning `(tag_name, inner_content)`.
 /// Handles matching closing tags without regex backreferences.
 fn extract_xml_pairs(input: &str) -> Vec<(&str, &str)> {
@@ -1680,7 +1726,8 @@ fn parse_function_call_tool_calls(response: &str) -> Vec<ParsedToolCall> {
 /// Parse GLM-style tool calls from response text.
 /// Map tool name aliases from various LLM model_providers to ZeroClaw tool names.
 /// This handles variations like "fileread" -> "file_read", "bash" -> "shell", etc.
-fn map_tool_name_alias(tool_name: &str) -> &str {
+/// Public so the runtime can name the intended tool when a call misses.
+pub fn map_tool_name_alias(tool_name: &str) -> &str {
     let tool_name = tool_name
         .rsplit_once('.')
         .map(|(_, suffix)| suffix)
@@ -2416,7 +2463,18 @@ pub fn parse_tool_calls_from_text(response: &str) -> (String, Vec<ParsedToolCall
             let inner = &after_open[..close_idx];
             let mut parsed_any = false;
 
-            let json_values = extract_json_values(inner);
+            // Qwen3-Coder body first: an object-valued `<parameter=…>` would
+            // otherwise be picked up by the JSON scan below.
+            if let Some(qwen_calls) = parse_qwen_function_calls(inner) {
+                calls.extend(qwen_calls);
+                parsed_any = true;
+            }
+
+            let json_values = if parsed_any {
+                Vec::new()
+            } else {
+                extract_json_values(inner)
+            };
             for value in json_values {
                 let parsed_calls = parse_tool_calls_from_json_value(&value);
                 if !parsed_calls.is_empty() {
@@ -4651,6 +4709,59 @@ Use them when appropriate."#;
             calls[0].arguments.get("command").unwrap().as_str().unwrap(),
             r#"sqlite3 /tmp/test.db ".tables""#
         );
+    }
+
+    // Conversation 6e3225e1: strata returned a call to `web_search` (not a
+    // declared tool; the tool is `web_search_tool`) as text in this form.
+    #[test]
+    fn parse_tool_calls_handles_qwen_function_parameter_format() {
+        let response = "<tool_call>\n<function=web_search>\n<parameter=query>\nFirebase project creation credit card required free Spark plan FCM\n</parameter>\n</function>\n</tool_call>";
+
+        let (text, calls) = parse_tool_calls(response);
+        assert!(text.is_empty(), "no leftover text: {text:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "web_search_tool", "alias is applied");
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::json!({
+                "query": "Firebase project creation credit card required free Spark plan FCM"
+            })
+        );
+    }
+
+    #[test]
+    fn parse_tool_calls_handles_adjacent_qwen_tool_call_blocks() {
+        let response = "<tool_call>\n<function=web_search>\n<parameter=query>\nntfy self-hosted Firebase FCM credentials required Android push\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=web_search>\n<parameter=query>\nFirebase 免费层 Spark 是否需要绑定信用卡 FCM 免费\n</parameter>\n</function>\n</tool_call>";
+
+        let (text, calls) = parse_tool_calls(response);
+        assert!(text.is_empty());
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|c| c.name == "web_search_tool"));
+        assert_eq!(
+            calls[1].arguments["query"],
+            "Firebase 免费层 Spark 是否需要绑定信用卡 FCM 免费"
+        );
+    }
+
+    #[test]
+    fn qwen_parameter_values_keep_text_and_admit_json_containers() {
+        let response = "Checking.\n<tool_call>\n<function=shell>\n<parameter=command>\necho a\necho b\n</parameter>\n<parameter=year>\n2025\n</parameter>\n<parameter=env>\n{\"A\": \"1\"}\n</parameter>\n</function>\n</tool_call>";
+
+        let (text, calls) = parse_tool_calls(response);
+        assert_eq!(text, "Checking.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "shell");
+        assert_eq!(calls[0].arguments["command"], "echo a\necho b");
+        assert_eq!(calls[0].arguments["year"], "2025", "no number guessing");
+        assert_eq!(calls[0].arguments["env"], serde_json::json!({"A": "1"}));
+    }
+
+    #[test]
+    fn qwen_function_without_closing_tag_is_not_a_call() {
+        let response =
+            "<tool_call>\n<function=web_search>\n<parameter=query>\nx\n</parameter>\n</tool_call>";
+        let (_text, calls) = parse_tool_calls(response);
+        assert!(calls.is_empty());
     }
 
     #[test]
