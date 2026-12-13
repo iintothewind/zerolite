@@ -4,9 +4,9 @@
 // reuse it. Windows of the same dashboard talk over a BroadcastChannel:
 //   - the canvas window announces itself (`open` / `closed`) and answers
 //     `ping`, so the sidebar can show that it is open;
-//   - a region the user selects in the canvas window travels as `region` to the
-//     chat of the agent that owns the canvas, which acknowledges with
-//     `region-ack` once it has taken it.
+//   - the boxes the user selects in the canvas window travel as `selection`
+//     (their coordinates as text) to the chat of the agent that owns the
+//     canvas, which acknowledges with `selection-ack` once it has taken it.
 import { useEffect, useState } from 'react';
 import { basePath } from './basePath';
 
@@ -18,8 +18,8 @@ export type CanvasWindowMessage =
   | { type: 'open'; canvasId: string }
   | { type: 'closed' }
   | { type: 'ping' }
-  | { type: 'region'; id: string; canvasId: string; image: Blob; width: number; height: number }
-  | { type: 'region-ack'; id: string };
+  | { type: 'selection'; id: string; canvasId: string; text: string }
+  | { type: 'selection-ack'; id: string };
 
 function channel(): BroadcastChannel | null {
   return typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(CHANNEL_NAME);
@@ -121,39 +121,37 @@ export function useCanvasWindowOpen(): boolean {
   return open;
 }
 
-type RegionTaker = (image: File) => void;
-const regionTakers = new Map<string, RegionTaker[]>();
-let regionListenerOff: (() => void) | null = null;
+type SelectionTaker = (text: string) => void;
+const selectionTakers = new Map<string, SelectionTaker[]>();
+let selectionListenerOff: (() => void) | null = null;
 
 /**
- * Let a chat take regions sent for `agentAlias`'s canvas. When several chat
- * panes of the same agent are open in this tab, the most recently registered
- * one takes it. Returns the unregister function.
+ * Let a chat take selections sent for `agentAlias`'s canvas. When several
+ * chat panes of the same agent are open in this tab, the most recently
+ * registered one takes it. Returns the unregister function.
  */
-export function takeCanvasRegions(agentAlias: string, take: RegionTaker): () => void {
-  const list = regionTakers.get(agentAlias) ?? [];
+export function takeCanvasSelections(agentAlias: string, take: SelectionTaker): () => void {
+  const list = selectionTakers.get(agentAlias) ?? [];
   list.push(take);
-  regionTakers.set(agentAlias, list);
-  if (!regionListenerOff) {
-    regionListenerOff = onCanvasMessage((message) => {
-      if (message.type !== 'region') return;
-      const takers = regionTakers.get(message.canvasId);
+  selectionTakers.set(agentAlias, list);
+  if (!selectionListenerOff) {
+    selectionListenerOff = onCanvasMessage((message) => {
+      if (message.type !== 'selection') return;
+      const takers = selectionTakers.get(message.canvasId);
       const taker = takers?.[takers.length - 1];
       if (!taker) return;
-      const type = message.image.type || 'image/jpeg';
-      const ext = type === 'image/png' ? 'png' : 'jpg';
-      taker(new File([message.image], `canvas-region.${ext}`, { type }));
-      postCanvasMessage({ type: 'region-ack', id: message.id });
+      taker(message.text);
+      postCanvasMessage({ type: 'selection-ack', id: message.id });
     });
   }
   return () => {
-    const current = regionTakers.get(agentAlias) ?? [];
+    const current = selectionTakers.get(agentAlias) ?? [];
     const index = current.lastIndexOf(take);
     if (index >= 0) current.splice(index, 1);
-    if (current.length === 0) regionTakers.delete(agentAlias);
-    if (regionTakers.size === 0 && regionListenerOff) {
-      regionListenerOff();
-      regionListenerOff = null;
+    if (current.length === 0) selectionTakers.delete(agentAlias);
+    if (selectionTakers.size === 0 && selectionListenerOff) {
+      selectionListenerOff();
+      selectionListenerOff = null;
     }
   };
 }

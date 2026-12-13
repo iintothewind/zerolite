@@ -2438,6 +2438,10 @@ fn trim_old_images(messages: &[ChatMessage], max_images: usize) -> Vec<ChatMessa
         to_drop -= drop_here;
     }
 
+    // Images cut from the message the user just sent are named in it (fork,
+    // provider-compat row 26); older messages lose theirs silently, as the
+    // history policy expects.
+    let newest_user = messages.iter().rposition(|m| m.role == "user");
     messages
         .iter()
         .enumerate()
@@ -2446,7 +2450,7 @@ fn trim_old_images(messages: &[ChatMessage], max_images: usize) -> Vec<ChatMessa
                 return replay_message_without_stale_tool_images(i, m, &current_turn_tool_indices);
             };
 
-            trim_message_images(m, drop_here)
+            trim_message_images(m, drop_here, Some(i) == newest_user)
         })
         .collect()
 }
@@ -2480,17 +2484,24 @@ fn trimmed_span(before: &[ChatMessage], after: &[ChatMessage]) -> Option<(usize,
 /// holding many more images than the budget allows must not materialize the
 /// bodies being evicted — ownership is reserved for the surviving set, the
 /// same contract the counting passes keep.
-fn trim_image_markers(text: &str, drop_here: usize) -> String {
+fn trim_image_markers(text: &str, drop_here: usize, note_dropped: bool) -> String {
     let parsed = parse_image_markers_inner(text, ParseMode::RewriteOnly);
     // Newest images within the message survive, matching the oldest-first
     // eviction order across messages.
     let retained_spans = parsed.loadable_spans.get(drop_here..).unwrap_or(&[]);
+    let dropped = drop_here.min(parsed.loadable_spans.len());
+    if retained_spans.is_empty() && parsed.cleaned.trim().is_empty() {
+        return IMAGE_REMOVED_PLACEHOLDER.to_string();
+    }
+    // Say what went, so the model does not take the images left for all the
+    // user sent (it would otherwise report the others as never received).
+    let cleaned = if note_dropped {
+        with_images_omitted_note(&parsed.cleaned, dropped)
+    } else {
+        parsed.cleaned
+    };
     if retained_spans.is_empty() {
-        if parsed.cleaned.trim().is_empty() {
-            IMAGE_REMOVED_PLACEHOLDER.to_string()
-        } else {
-            parsed.cleaned
-        }
+        cleaned
     } else {
         let retained: Vec<String> = retained_spans
             .iter()
@@ -2501,7 +2512,29 @@ fn trim_image_markers(text: &str, drop_here: usize) -> String {
                 candidate.into_owned()
             })
             .collect();
-        compose_multimodal_message(&parsed.cleaned, &retained)
+        compose_multimodal_message(&cleaned, &retained)
+    }
+}
+
+/// `text` followed by a note that `dropped` of its images were left out by the
+/// per-request image cap; `text` unchanged when none were.
+fn with_images_omitted_note(text: &str, dropped: usize) -> String {
+    if dropped == 0 {
+        return text.to_string();
+    }
+    let note = if dropped == 1 {
+        "[1 image omitted here: over the image limit for one request (multimodal.max_images)]"
+            .to_string()
+    } else {
+        format!(
+            "[{dropped} images omitted here: over the image limit for one request (multimodal.max_images)]"
+        )
+    };
+    let body = text.trim_end();
+    if body.is_empty() {
+        note
+    } else {
+        format!("{body}\n{note}")
     }
 }
 
@@ -2516,7 +2549,7 @@ fn trim_image_markers(text: &str, drop_here: usize) -> String {
 /// inner `content`, and re-serialize with the rest of the envelope untouched,
 /// mirroring [`strip_tool_result_image_markers`] and
 /// [`normalize_carrier_attachments`].
-fn trim_message_images(message: &ChatMessage, drop_here: usize) -> ChatMessage {
+fn trim_message_images(message: &ChatMessage, drop_here: usize, note_dropped: bool) -> ChatMessage {
     // A declared carrier drops its oldest image attachments at the fixed
     // position; the body is never touched. Non-image attachments always
     // survive the image cap.
@@ -2548,7 +2581,7 @@ fn trim_message_images(message: &ChatMessage, drop_here: usize) -> ChatMessage {
             serde_json::from_str::<serde_json::Value>(&message.content)
         && let Some(serde_json::Value::String(inner)) = obj.get("content").cloned()
     {
-        let trimmed = trim_image_markers(&inner, drop_here);
+        let trimmed = trim_image_markers(&inner, drop_here, false);
         obj.insert("content".to_string(), serde_json::Value::String(trimmed));
         return ChatMessage {
             role: message.role.clone(),
@@ -2558,7 +2591,7 @@ fn trim_message_images(message: &ChatMessage, drop_here: usize) -> ChatMessage {
 
     ChatMessage {
         role: message.role.clone(),
-        content: trim_image_markers(&message.content, drop_here),
+        content: trim_image_markers(&message.content, drop_here, note_dropped),
     }
 }
 
@@ -12357,6 +12390,40 @@ mod tests {
         assert!(trimmed[0].content.contains("Three pics"));
         // Second message unchanged
         assert_eq!(trimmed[1].content, "Just text, no images");
+    }
+
+    #[test]
+    fn trim_old_images_says_how_many_images_of_a_message_were_left_out() {
+        // Two canvas regions sent in one message under a cap of 1: the model
+        // must learn that one went, not take the one left for all it got.
+        let messages = vec![ChatMessage::user(
+            "Add lotus flowers here\n[IMAGE:/tmp/r1.jpg] [IMAGE:/tmp/r2.jpg]".to_string(),
+        )];
+        let trimmed = trim_old_images(&messages, 1);
+        let (text, refs) = parse_image_markers(&trimmed[0].content);
+        assert_eq!(refs, vec!["/tmp/r2.jpg".to_string()]);
+        assert!(text.contains("Add lotus flowers here"), "{text}");
+        assert!(
+            text.contains("[1 image omitted here: over the image limit for one request (multimodal.max_images)]"),
+            "{text}"
+        );
+
+        // Several cut from the newest message: the note gives the count.
+        // An older message loses its images without a note (history policy).
+        let messages = vec![
+            ChatMessage::user("old [IMAGE:/tmp/a.png] and text".to_string()),
+            ChatMessage::assistant("seen".to_string()),
+            ChatMessage::user(
+                "new [IMAGE:/tmp/b.png] [IMAGE:/tmp/c.png] [IMAGE:/tmp/d.png]".to_string(),
+            ),
+        ];
+        let trimmed = trim_old_images(&messages, 1);
+        let (old_text, old_refs) = parse_image_markers(&trimmed[0].content);
+        assert!(old_refs.is_empty());
+        assert!(!old_text.contains("omitted"), "{old_text}");
+        let (text, refs) = parse_image_markers(&trimmed[2].content);
+        assert_eq!(refs, vec!["/tmp/d.png".to_string()]);
+        assert!(text.contains("[2 images omitted here:"), "{text}");
     }
 
     #[test]

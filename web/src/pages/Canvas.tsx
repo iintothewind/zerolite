@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { usePolling } from '@/hooks/usePolling';
-import { Monitor, Trash2, History, RefreshCw, Camera, ScanLine, X, Send, AlertTriangle, ImageDown } from 'lucide-react';
+import { Monitor, Trash2, History, RefreshCw, Camera, ScanLine, X, Send, AlertTriangle, ImageDown, RotateCcw } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { basePath } from '@/lib/basePath';
 import { AUTH_EVENTS, getToken } from '@/lib/auth';
@@ -22,8 +22,15 @@ import {
   measureDocument,
   rasterizeXhtml,
   serializeDocument,
-  type RasterCrop,
 } from './canvasRaster';
+import {
+  MAX_SELECTION_BOXES,
+  boxFromDrag,
+  describeSelection,
+  readFrameGeometry,
+  type FrameGeometry,
+  type SelectionBox,
+} from './canvasSelection.logic';
 
 interface CanvasFrame {
   frame_id: string;
@@ -60,7 +67,7 @@ const EVAL_BRIDGE_TIMEOUT_MAX_MS = 60000;
 const CAPTURE_BRIDGE_TIMEOUT_MS = 18000;
 // The capture indicator stays up at least this long so the user notices it.
 const CAPTURE_PILL_MIN_MS = 1500;
-const REGION_ACK_TIMEOUT_MS = 2000;
+const SELECTION_ACK_TIMEOUT_MS = 2000;
 // Full-page image export: output pixels per CSS px, and the tallest page drawn.
 const EXPORT_SCALE = 3;
 /** A small exported area is drawn larger, up to this scale... */
@@ -102,15 +109,6 @@ function downloadBlob(blob: Blob, name: string) {
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
-}
-
-function dataUrlToBlob(dataUrl: string): Blob {
-  const comma = dataUrl.indexOf(',');
-  const mime = /^data:([^;,]+)/.exec(dataUrl)?.[1] ?? 'image/jpeg';
-  const binary = atob(dataUrl.slice(comma + 1));
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return new Blob([bytes], { type: mime });
 }
 
 export default function Canvas() {
@@ -252,14 +250,14 @@ export default function Canvas() {
     [],
   );
 
-  /** Rasterize the shown frame (optionally a crop of its viewport) to a JPEG data URI. */
+  /** Rasterize the shown frame, as the user sees it, to a JPEG data URI. */
   const captureShown = useCallback(
-    async (frame: CanvasFrame, crop: RasterCrop | null): Promise<string> => {
+    async (frame: CanvasFrame): Promise<string> => {
       if (frame.content_type === 'html') {
         return bridgeCall(
           {
             op: 'capture',
-            crop,
+            crop: null,
             maxEdge: MAX_SCREENSHOT_EDGE,
             maxBytes: MAX_SCREENSHOT_BYTES,
             maxHeight: MAX_CAPTURE_HEIGHT,
@@ -278,7 +276,7 @@ export default function Canvas() {
       const result = await rasterizeXhtml(serializeDocument(doc), {
         width: iframe.clientWidth,
         height: iframe.clientHeight,
-        crop,
+        crop: null,
         background,
         maxEdge: MAX_SCREENSHOT_EDGE,
         maxBytes: MAX_SCREENSHOT_BYTES,
@@ -384,7 +382,7 @@ export default function Canvas() {
           );
           payload = await bridgeCall({ op: 'eval', expression: request.expression ?? '' }, timeoutMs);
         } else {
-          payload = await captureShown(live, null);
+          payload = await captureShown(live);
         }
       } catch (err) {
         error = errorText(err);
@@ -647,18 +645,32 @@ export default function Canvas() {
   };
 
   // ── Region selection ──────────────────────────────────────────────────────
+  // The user draws boxes over the frame; Send puts their coordinates (page
+  // CSS px, and SVG units for an SVG) into this agent's chat draft as text.
+  // The overlay takes the wheel, so the frame cannot scroll while boxes are
+  // drawn: viewport boxes and the scroll read at send time stay consistent.
   const [regionMode, setRegionMode] = useState(false);
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
-  const [selection, setSelection] = useState<RasterCrop | null>(null);
+  const [dragBox, setDragBox] = useState<SelectionBox | null>(null);
+  const [boxes, setBoxes] = useState<SelectionBox[]>([]);
   const [sending, setSending] = useState(false);
 
   const exitRegionMode = () => {
     setRegionMode(false);
     setDragStart(null);
-    setSelection(null);
+    setDragBox(null);
+    setBoxes([]);
   };
 
-  // Esc cancels region selection (but not a capture already being sent).
+  // Boxes belong to the layout they were drawn on: a new frame drops them.
+  const shownFrameId = currentFrame?.frame_id;
+  useEffect(() => {
+    setDragStart(null);
+    setDragBox(null);
+    setBoxes([]);
+  }, [shownFrameId]);
+
+  // Esc leaves region selection (but not while the selection is being sent).
   useEffect(() => {
     if (!regionMode || sending) return;
     const onKey = (event: KeyboardEvent) => {
@@ -666,7 +678,8 @@ export default function Canvas() {
       event.preventDefault();
       setRegionMode(false);
       setDragStart(null);
-      setSelection(null);
+      setDragBox(null);
+      setBoxes([]);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -681,56 +694,64 @@ export default function Canvas() {
   };
 
   const onRegionDown = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (sending) return;
+    if (sending || boxes.length >= MAX_SELECTION_BOXES) return;
     event.currentTarget.setPointerCapture?.(event.pointerId);
     const p = pointIn(event);
     setDragStart(p);
-    setSelection({ x: p.x, y: p.y, w: 0, h: 0 });
+    setDragBox({ x: p.x, y: p.y, w: 0, h: 0 });
   };
   const onRegionMove = (event: React.PointerEvent<HTMLDivElement>) => {
     if (!dragStart) return;
     const p = pointIn(event);
-    setSelection({
+    setDragBox({
       x: Math.min(dragStart.x, p.x),
       y: Math.min(dragStart.y, p.y),
       w: Math.abs(p.x - dragStart.x),
       h: Math.abs(p.y - dragStart.y),
     });
   };
-  const onRegionUp = () => {
+  const onRegionUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (dragStart) {
+      const box = boxFromDrag(dragStart, pointIn(event));
+      if (box) setBoxes((list) => (list.length < MAX_SELECTION_BOXES ? [...list, box] : list));
+    }
     setDragStart(null);
-    setSelection((s) => (s && s.w >= 8 && s.h >= 8 ? s : null));
+    setDragBox(null);
+  };
+  const removeBox = (index: number) => setBoxes((list) => list.filter((_, i) => i !== index));
+
+  /** Where the shown frame is scrolled, how big its page is, and its SVG's units. */
+  const frameGeometry = async (frame: CanvasFrame): Promise<FrameGeometry> => {
+    if (frame.content_type === 'html') {
+      return bridgeCall<FrameGeometry>({ op: 'geometry' }, CAPTURE_BRIDGE_TIMEOUT_MS);
+    }
+    // Script-free frames share this origin (sandbox allow-same-origin only).
+    const win = iframeRef.current?.contentWindow;
+    if (!win) throw new Error('the canvas frame is not available');
+    return readFrameGeometry(win);
   };
 
-  const sendRegion = async () => {
+  const sendSelection = async () => {
     const frame = displayedFrameRef.current;
-    if (!frame || !selection) return;
+    if (!frame || boxes.length === 0) return;
     setSending(true);
     try {
       await showLoaded(frame);
-      const dataUrl = await captureShown(frame, selection);
-      const image = dataUrlToBlob(dataUrl);
+      const text = describeSelection(canvasId, frame, boxes, await frameGeometry(frame));
       const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
       const acked = await new Promise<boolean>((resolve) => {
         const timer = setTimeout(() => {
           off();
           resolve(false);
-        }, REGION_ACK_TIMEOUT_MS);
+        }, SELECTION_ACK_TIMEOUT_MS);
         const off = onCanvasMessage((message) => {
-          if (message.type === 'region-ack' && message.id === id) {
+          if (message.type === 'selection-ack' && message.id === id) {
             clearTimeout(timer);
             off();
             resolve(true);
           }
         });
-        postCanvasMessage({
-          type: 'region',
-          id,
-          canvasId,
-          image,
-          width: Math.round(selection.w),
-          height: Math.round(selection.h),
-        });
+        postCanvasMessage({ type: 'selection', id, canvasId, text });
       });
       if (acked) {
         showNotice('ok', t('canvas.region_sent').replace('{agent}', canvasId));
@@ -910,7 +931,10 @@ export default function Canvas() {
           {currentFrame ? (
             <iframe
               ref={iframeRef}
-              sandbox={currentFrame.content_type === 'html' ? 'allow-scripts' : ''}
+              /* html runs its own scripts in an opaque origin. Every other type
+                 runs none (no allow-scripts, CSP script-src 'none'), so it may
+                 share this origin: the selection reads its scroll and SVG units. */
+              sandbox={currentFrame.content_type === 'html' ? 'allow-scripts' : 'allow-same-origin'}
               srcDoc={srcdoc}
               onLoad={markLoaded}
               className="w-full h-full border-0"
@@ -931,56 +955,64 @@ export default function Canvas() {
 
           {regionMode && currentFrame && (
             <div
-              className="absolute inset-0 cursor-crosshair select-none touch-none"
+              className="absolute inset-0 cursor-crosshair select-none touch-none bg-slate-900/25"
               onPointerDown={onRegionDown}
               onPointerMove={onRegionMove}
               onPointerUp={onRegionUp}
               aria-label={t('canvas.region_hint')}
             >
-              {!selection && (
-                <div className="absolute inset-0 bg-slate-900/35 flex items-start justify-center pt-6 pointer-events-none">
-                  <span className="px-3 py-1.5 rounded-[var(--radius-md)] text-xs bg-pc-elevated text-pc-text border border-pc-border">
-                    {t('canvas.region_hint')}
+              {boxes.map((box, i) => (
+                <div
+                  key={`${box.x},${box.y},${i}`}
+                  className="absolute border-2 border-pc-accent bg-pc-accent/10 pointer-events-none"
+                  style={{ left: box.x, top: box.y, width: box.w, height: box.h }}
+                >
+                  <span className="absolute -top-6 -left-0.5 flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-mono bg-pc-accent text-slate-900 pointer-events-auto">
+                    {i + 1} · {Math.round(box.w)} × {Math.round(box.h)}
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={() => removeBox(i)}
+                      disabled={sending}
+                      className="ml-0.5 rounded hover:bg-slate-900/20"
+                      aria-label={t('canvas.region_remove').replace('{n}', String(i + 1))}
+                      title={t('canvas.region_remove').replace('{n}', String(i + 1))}
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
                   </span>
                 </div>
+              ))}
+              {dragBox && (
+                <div
+                  className="absolute border-2 border-dashed border-pc-accent pointer-events-none"
+                  style={{ left: dragBox.x, top: dragBox.y, width: dragBox.w, height: dragBox.h }}
+                />
               )}
-              {selection && (
-                <>
-                  <div
-                    className="absolute border-2 border-pc-accent pointer-events-none"
-                    style={{
-                      left: selection.x,
-                      top: selection.y,
-                      width: selection.w,
-                      height: selection.h,
-                      boxShadow: '0 0 0 9999px rgba(15,23,42,0.45)',
-                    }}
-                  >
-                    <span className="absolute -top-6 -left-0.5 px-1.5 py-0.5 rounded text-[11px] font-mono bg-pc-accent text-slate-900">
-                      {Math.round(selection.w)} × {Math.round(selection.h)}
-                    </span>
-                  </div>
-                  {!dragStart && (
-                    <div
-                      className="absolute flex gap-1.5"
-                      style={{
-                        left: Math.max(0, selection.x + selection.w - 220),
-                        top: selection.y + selection.h + 8,
-                      }}
-                      onPointerDown={(e) => e.stopPropagation()}
-                    >
-                      <Button variant="ghost" size="sm" onClick={exitRegionMode} disabled={sending} className="bg-pc-elevated">
-                        <X className="h-4 w-4" />
-                        {t('canvas.region_cancel')}
-                      </Button>
-                      <Button variant="primary" size="sm" onClick={sendRegion} disabled={sending}>
-                        <Send className="h-4 w-4" />
-                        {sending ? t('canvas.region_sending') : t('canvas.region_send')}
-                      </Button>
-                    </div>
-                  )}
-                </>
-              )}
+              <div
+                className="absolute top-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-2 py-1.5 rounded-[var(--radius-md)] bg-pc-elevated border border-pc-border shadow"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <span className="px-1 text-xs text-pc-text">
+                  {boxes.length === 0
+                    ? t('canvas.region_hint')
+                    : boxes.length >= MAX_SELECTION_BOXES
+                      ? t('canvas.region_full').replace('{max}', String(MAX_SELECTION_BOXES))
+                      : t('canvas.region_count').replace('{n}', String(boxes.length))}
+                </span>
+                <Button variant="ghost" size="sm" onClick={() => setBoxes([])} disabled={sending || boxes.length === 0}>
+                  <RotateCcw className="h-4 w-4" />
+                  {t('canvas.region_reset')}
+                </Button>
+                <Button variant="ghost" size="sm" onClick={exitRegionMode} disabled={sending}>
+                  <X className="h-4 w-4" />
+                  {t('canvas.region_cancel')}
+                </Button>
+                <Button variant="primary" size="sm" onClick={sendSelection} disabled={sending || boxes.length === 0}>
+                  <Send className="h-4 w-4" />
+                  {sending ? t('canvas.region_sending') : t('canvas.region_send')}
+                </Button>
+              </div>
             </div>
           )}
         </div>
