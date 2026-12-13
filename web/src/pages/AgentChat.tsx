@@ -32,6 +32,7 @@ import ChatWorkspace from '@/pages/ChatWorkspace';
 
 import ToolCallCard from '@/components/ToolCallCard';
 import ToolCallGroup from '@/components/ToolCallGroup';
+import ToolCallPreviewCard from '@/components/ToolCallPreviewCard';
 import ChatImage from '@/components/ChatImage';
 import { hasChatImage, stepsHaveChatImage } from '@/components/chatImage.logic';
 import { formatMessageId, formatMsgTime, messageTooltip } from '@/lib/messageMeta.logic';
@@ -201,6 +202,7 @@ export function AgentChatInner({
     setEffort,
     liveStats,
     liveTurn,
+    toolPreviews,
     hasEarlierTurns,
     loadingEarlier,
     loadEarlierTurns,
@@ -1297,11 +1299,24 @@ export function AgentChatInner({
                   )}
                   {live.answer.text && <p className={`${compact ? 'text-xs' : 'text-sm'} whitespace-pre-wrap break-words leading-snug`}>{live.answer.text}</p>}
                 </div>
-              ) : (
+              ) : showToolActivity && toolPreviews.length > 0 ? null : (
                 <div className="rounded-[var(--radius-md)] px-2.5 py-1.5 border border-pc-border bg-pc-elevated flex items-center gap-1.5">
                   <span className="bounce-dot w-1.5 h-1.5 rounded-full bg-pc-accent" />
                   <span className="bounce-dot w-1.5 h-1.5 rounded-full bg-pc-accent" />
                   <span className="bounce-dot w-1.5 h-1.5 rounded-full bg-pc-accent" />
+                </div>
+              )}
+              {/* Tool calls the model is still writing, where their cards
+                  will land. The `tool_call` frame replaces each one. */}
+              {showToolActivity && toolPreviews.length > 0 && (
+                <div className={`${live.answer ? 'mt-1.5 ' : ''}flex flex-col gap-1.5`}>
+                  {toolPreviews.map((preview) => (
+                    <ToolCallPreviewCard
+                      key={`${preview.index}:${preview.name}`}
+                      preview={preview}
+                      compact={compact}
+                    />
+                  ))}
                 </div>
               )}
             </div>

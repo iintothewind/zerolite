@@ -2778,6 +2778,10 @@ impl AnthropicModelProvider {
         let mut tool_id: Option<String> = None;
         let mut tool_name: Option<String> = None;
         let mut tool_input_json = String::new();
+        // Position of the open tool_use block among this response's tool
+        // calls, for display-only argument previews.
+        let mut tool_call_index: Option<usize> = None;
+        let mut tool_calls_started: usize = 0;
 
         // Extended-thinking block accumulation. Thinking deltas and their
         // signatures arrive separately (`thinking_delta` / `signature_delta`)
@@ -2925,6 +2929,8 @@ impl AnthropicModelProvider {
                                 .and_then(|v| v.as_str())
                                 .map(ToString::to_string);
                             tool_input_json.clear();
+                            tool_call_index = Some(tool_calls_started);
+                            tool_calls_started += 1;
                         }
                     }
                 }
@@ -2953,6 +2959,20 @@ impl AnthropicModelProvider {
                                     delta.get("partial_json").and_then(|j| j.as_str())
                                 {
                                     tool_input_json.push_str(json);
+                                    if !json.is_empty()
+                                        && let (Some(index), Some(name)) =
+                                            (tool_call_index, tool_name.as_ref())
+                                        && tx
+                                            .send(Ok(StreamEvent::ToolCallDelta {
+                                                index,
+                                                name: name.clone(),
+                                                arguments_delta: json.to_string(),
+                                            }))
+                                            .await
+                                            .is_err()
+                                    {
+                                        return;
+                                    }
                                 }
                             }
                             "thinking_delta" => {
@@ -4248,6 +4268,7 @@ data: {\"type\":\"message_stop\"}\n\n"
                 Ok(StreamEvent::ThinkingDelta(_)) => "thinking",
                 Ok(StreamEvent::ReasoningFinalized(_)) => "reasoning_final",
                 Ok(StreamEvent::ToolCall(_)) => "tool_call",
+                Ok(StreamEvent::ToolCallDelta { .. }) => "tool_call_delta",
                 Ok(StreamEvent::PreExecutedToolCall { .. }) => "pre_tool_call",
                 Ok(StreamEvent::PreExecutedToolResult { .. }) => "pre_tool_result",
                 Ok(StreamEvent::Usage(_)) => "usage",
@@ -4543,6 +4564,65 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
         assert!(
             matches!(err, StreamError::Http(ref m) if m.contains("truncated")),
             "expected truncation error, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_input_streams_as_deltas_before_the_complete_call() {
+        use std::io::Cursor;
+
+        let bytes = b"event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude\"}}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"file_write\",\"input\":{}}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"a.txt\\\"}\"}}\n\n\
+event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\",\"index\":1}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_2\",\"name\":\"shell\",\"input\":{}}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n\
+event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\",\"index\":2}\n\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n\n";
+        let reader = tokio::io::BufReader::new(Cursor::new(bytes.as_slice()));
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(64);
+        AnthropicModelProvider::parse_anthropic_sse_from_reader(reader, &tx, "claude-sonnet-4-6")
+            .await;
+
+        let mut seen = Vec::new();
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await
+        {
+            match ev.expect("stream event") {
+                StreamEvent::ToolCallDelta {
+                    index,
+                    name,
+                    arguments_delta,
+                } => seen.push(format!("delta {index} {name} {arguments_delta}")),
+                StreamEvent::ToolCall(call) => {
+                    seen.push(format!("call {} {}", call.name, call.arguments));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                r#"delta 0 file_write {"path":"#.to_string(),
+                r#"delta 0 file_write "a.txt"}"#.to_string(),
+                r#"call file_write {"path":"a.txt"}"#.to_string(),
+                "delta 1 shell {}".to_string(),
+                "call shell {}".to_string(),
+            ]
         );
     }
 

@@ -72,6 +72,20 @@ fn cancel_stream_error(
     }
 }
 
+/// A preview slice larger than this is forwarded at once.
+const TOOL_PREVIEW_FLUSH_BYTES: usize = 1024;
+/// Buffered preview text is forwarded at least this often while arguments
+/// keep streaming, so slow local models still update the preview.
+const TOOL_PREVIEW_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Argument text of one streaming tool call, held back so a long argument
+/// reaches the event sink as a few hundred events rather than thousands.
+struct PendingToolPreview {
+    index: usize,
+    name: String,
+    delta: String,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct StreamedChatOutcome {
     pub(crate) response_text: String,
@@ -190,6 +204,36 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
     let mut visible_event_output = false;
     let mut replay_blocking_activity = false;
     let mut forwarded_text = String::new();
+    // Display-only tool argument previews (`TurnEvent::ToolCallDelta`). They
+    // do not count as visible output: a preview never enters the transcript,
+    // so a stream failure after one still falls back to non-streaming chat.
+    let mut tool_preview: Option<PendingToolPreview> = None;
+    let mut last_tool_preview_flush: Option<tokio::time::Instant> = None;
+
+    macro_rules! flush_tool_preview {
+        () => {{
+            if let (Some(preview), Some(tx)) = (tool_preview.take(), event_tx) {
+                last_tool_preview_flush = Some(tokio::time::Instant::now());
+                if send_turn_event(
+                    tx,
+                    TurnEvent::ToolCallDelta {
+                        index: preview.index,
+                        name: preview.name,
+                        delta: preview.delta,
+                    },
+                    cancellation_token,
+                )
+                .await
+                .is_err()
+                {
+                    return Err(cancel_stream_error(
+                        forwarded_text.clone(),
+                        outcome.usage.clone(),
+                    ));
+                }
+            }
+        }};
+    }
 
     macro_rules! forward_visible {
         ($text:expr, $count_visible:tt) => {{
@@ -325,8 +369,38 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
                 .into());
             }
         };
+        if !matches!(event, StreamEvent::ToolCallDelta { .. }) {
+            flush_tool_preview!();
+        }
         match event {
             StreamEvent::Final => break,
+            StreamEvent::ToolCallDelta {
+                index,
+                name,
+                arguments_delta,
+            } => {
+                if event_tx.is_none() || arguments_delta.is_empty() {
+                    continue;
+                }
+                if tool_preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.index != index)
+                {
+                    flush_tool_preview!();
+                }
+                let preview = tool_preview.get_or_insert_with(|| PendingToolPreview {
+                    index,
+                    name,
+                    delta: String::new(),
+                });
+                preview.delta.push_str(&arguments_delta);
+                if preview.delta.len() >= TOOL_PREVIEW_FLUSH_BYTES
+                    || last_tool_preview_flush
+                        .is_none_or(|at| at.elapsed() >= TOOL_PREVIEW_FLUSH_INTERVAL)
+                {
+                    flush_tool_preview!();
+                }
+            }
             StreamEvent::Usage(usage) => {
                 outcome.usage = Some(usage);
             }
@@ -499,6 +573,10 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
             }
         }
     }
+
+    flush_tool_preview!();
+    // The final flush's timestamp has no later reader; mark it read.
+    let _ = last_tool_preview_flush;
 
     // Process trailing delta from think stripper through marker stripper
     let trailing_delta = think_stripper.finish();
@@ -2111,6 +2189,91 @@ mod tests {
             turn_events.push(event);
         }
         (outcome, turn_events)
+    }
+
+    fn preview(index: usize, name: &str, arguments_delta: &str) -> StreamEvent {
+        StreamEvent::ToolCallDelta {
+            index,
+            name: name.into(),
+            arguments_delta: arguments_delta.into(),
+        }
+    }
+
+    fn call(id: &str, name: &str, arguments: &str) -> StreamEvent {
+        StreamEvent::ToolCall(ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+            extra_content: None,
+        })
+    }
+
+    // Paused clock: the 100 ms flush interval never elapses, so only the
+    // size and boundary rules decide when a preview is forwarded.
+    #[tokio::test(start_paused = true)]
+    async fn tool_argument_previews_are_batched_and_flushed_before_the_call() {
+        let body = "x".repeat(100);
+        let mut script = vec![preview(0, "file_write", "{")];
+        script.extend((0..20).map(|_| preview(0, "file_write", &body)));
+        script.push(preview(1, "shell", "{}"));
+        script.push(call("call_1", "file_write", "{}"));
+        script.push(call("call_2", "shell", "{}"));
+        script.push(StreamEvent::Final);
+        let (outcome, events) = consume_scripted(script).await;
+
+        assert_eq!(outcome.tool_calls.len(), 2, "previews never become calls");
+        let previews: Vec<(usize, &str, usize)> = events
+            .iter()
+            .filter_map(|event| match event {
+                TurnEvent::ToolCallDelta { index, name, delta } => {
+                    Some((*index, name.as_str(), delta.len()))
+                }
+                _ => None,
+            })
+            .collect();
+        // The first slice goes at once; then the call is batched by size; the
+        // second call's first piece flushes the first call's tail; the stream
+        // moving on to the complete call flushes the second call.
+        assert_eq!(
+            previews,
+            vec![
+                (0, "file_write", 1),
+                (0, "file_write", 1100),
+                (0, "file_write", 900),
+                (1, "shell", 2),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_argument_previews_are_not_sent_without_an_event_sink() {
+        let provider = ScriptedStreamProvider {
+            events: vec![
+                preview(0, "shell", "{}"),
+                call("call_1", "shell", "{}"),
+                StreamEvent::Final,
+            ],
+        };
+        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel::<DraftEvent>(8);
+        let outcome = consume_provider_streaming_response(
+            &provider,
+            &[ChatMessage::user("go")],
+            None,
+            "mock-model",
+            Some(0.0),
+            None,
+            Some(&delta_tx),
+            None,
+            false,
+            StreamReasoningMode::Status,
+            None,
+        )
+        .await
+        .expect("stream consume should succeed");
+        drop(delta_tx);
+        assert_eq!(outcome.tool_calls.len(), 1);
+        assert!(!outcome.forwarded_live_deltas);
+        assert!(delta_rx.recv().await.is_none(), "drafts get no preview");
     }
 
     #[tokio::test]

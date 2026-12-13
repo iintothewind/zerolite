@@ -2805,6 +2805,8 @@ struct StreamToolCallAccumulator {
     name: Option<String>,
     arguments: String,
     extra_content: Option<serde_json::Value>,
+    /// Bytes of `arguments` already sent as display-only previews.
+    previewed_len: usize,
 }
 
 /// Resolve the tool-call slot for a streaming delta.
@@ -2888,6 +2890,20 @@ impl StreamToolCallAccumulator {
         if let Some(extra) = delta.extra_content.as_ref() {
             self.extra_content = Some(extra.clone());
         }
+    }
+
+    /// The argument text not yet previewed, once the call has a name: the
+    /// payload of the next `StreamEvent::ToolCallDelta`. Arguments that
+    /// arrive before the name are carried into the first preview.
+    fn take_preview(&mut self) -> Option<(String, String)> {
+        let name = self.name.as_ref()?;
+        let pending = self.arguments.get(self.previewed_len..)?;
+        if pending.is_empty() {
+            return None;
+        }
+        let pending = pending.to_string();
+        self.previewed_len = self.arguments.len();
+        Some((name.clone(), pending))
     }
 
     fn into_provider_tool_call(
@@ -3328,6 +3344,18 @@ fn sse_bytes_to_events_for_contract(
                                     }
                                     if let Some(acc) = tool_calls.get_mut(index) {
                                         acc.apply_delta(delta);
+                                        if let Some((name, arguments_delta)) = acc.take_preview()
+                                            && tx
+                                                .send(Ok(StreamEvent::ToolCallDelta {
+                                                    index,
+                                                    name,
+                                                    arguments_delta,
+                                                }))
+                                                .await
+                                                .is_err()
+                                        {
+                                            return;
+                                        }
                                     }
                                 }
                             }
@@ -11134,6 +11162,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_arguments_stream_as_previews_before_the_complete_call() {
+        // The name arrives after the first argument piece: that piece is
+        // carried into the first preview, so nothing written is skipped.
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"arguments\":\"{\\\"pa\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"file_write\",\"arguments\":\"th\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let events = collect_stream_events(body).await;
+        let seen: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                Ok(StreamEvent::ToolCallDelta {
+                    index,
+                    name,
+                    arguments_delta,
+                }) => Some(format!("delta {index} {name} {arguments_delta}")),
+                Ok(StreamEvent::ToolCall(call)) => {
+                    Some(format!("call {} {}", call.name, call.arguments))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                r#"delta 0 file_write {"path":"#.to_string(),
+                r#"delta 0 file_write "a"}"#.to_string(),
+                "delta 1 shell {}".to_string(),
+                r#"call file_write {"path":"a"}"#.to_string(),
+                "call shell {}".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn interrupted_finish_reasons_end_the_stream_with_an_error() {
         for (reason, body) in [
             (
@@ -15859,6 +15926,7 @@ mod tests {
             name: Some("memory_store".to_string()),
             arguments: "{".to_string(),
             extra_content: None,
+            previewed_len: 0,
         }];
         let arg_only = StreamToolCallDelta {
             index: None,

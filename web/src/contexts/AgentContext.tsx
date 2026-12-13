@@ -59,6 +59,11 @@ import {
   questionFromFrame,
 } from '@/lib/pendingQuestions.logic';
 import { emptyLiveTurn, type LiveTurn, type TurnSegments } from '@/lib/turnSegments';
+import {
+  reducePreviews,
+  type PreviewFrame,
+  type ToolCallPreview,
+} from '@/lib/toolCallPreview.logic';
 import { firstRowIdOfKind, lastRowIdOfKind, stampToolRowIds } from '@/lib/messageMeta.logic';
 import { resolveToolResultIndex } from '@/lib/toolCardMatch';
 import {
@@ -258,6 +263,10 @@ export interface AgentContextValue {
    *  Empty between turns, and the transcript renders it as the live trajectory
    *  group plus the answer still arriving. */
   liveTurn: LiveTurn;
+  /** Tool calls whose arguments the model is still writing (or has just
+   *  finished writing), shown until their `tool_call` card takes over.
+   *  Display-only; see `lib/toolCallPreview.logic`. */
+  toolPreviews: ToolCallPreview[];
   /** The server holds turns older than the oldest one on screen. */
   hasEarlierTurns: boolean;
   /** A `loadEarlierTurns` request is in flight. */
@@ -558,6 +567,10 @@ export function AgentProvider({
   const tokenRateRef = useRef<TokenRateMeter>(new TokenRateMeter(estimateTokens));
   // Mirrored from the turn-stream ref for the live trajectory view.
   const [liveTurn, setLiveTurn] = useState<LiveTurn>(emptyLiveTurn);
+  const [toolPreviews, setToolPreviews] = useState<ToolCallPreview[]>([]);
+  const foldPreviews = useCallback((frame: PreviewFrame) => {
+    setToolPreviews((previews) => reducePreviews(previews, frame));
+  }, []);
   const liveStats = useMemo(
     () => displayStats(messages, tokenStats, liveTurn, tokenRateState),
     [messages, tokenStats, liveTurn, tokenRateState],
@@ -948,8 +961,29 @@ export function AgentProvider({
     // back fresh state, so this empties the live view exactly when the
     // committed message takes over.
     setLiveTurn({ steps: result.state.segments.steps, open: result.state.openStep });
+    // The same boundaries end argument previews: `usage` completes the step's
+    // arguments, a named `tool_call` hands its preview to the real card, and
+    // every terminal or reset frame ends the turn.
+    switch (frame.type) {
+      case 'usage':
+        foldPreviews({ type: 'settle' });
+        break;
+      case 'tool_call':
+        if (frame.call) foldPreviews({ type: 'call', name: frame.call.name });
+        break;
+      case 'done':
+      case 'message':
+      case 'aborted':
+      case 'error':
+      case 'turn_start':
+      case 'reset':
+        foldPreviews({ type: 'clear' });
+        break;
+      default:
+        break;
+    }
     return result;
-  }, []);
+  }, [foldPreviews]);
 
   /** Append a finished turn in its committed layout: the answer bubble carrying
    *  the trajectory, or a trajectory carrier (empty content + segments) when the
@@ -1123,6 +1157,16 @@ export function AgentProvider({
         setTyping(true);
         foldTurnStream({ type: 'chunk', content: msg.content });
         tokenRateRef.current.push(msg.content ?? '', Date.now());
+        break;
+
+      case 'tool_call_delta':
+        // The model is writing a tool call's arguments. A preview card shows
+        // them until the call's own `tool_call` frame arrives; the text also
+        // feeds the token-rate meter, since it is output like any other.
+        if (!msg.name || typeof msg.index !== 'number' || !msg.delta) break;
+        setTyping(true);
+        foldPreviews({ type: 'delta', index: msg.index, name: msg.name, delta: msg.delta });
+        tokenRateRef.current.push(msg.delta, Date.now());
         break;
 
       case 'chunk_reset':
@@ -1482,7 +1526,7 @@ export function AgentProvider({
         break;
       }
     }
-  }, [foldTurnStream, commitTurn, perSocket, showStartedOver]);
+  }, [foldTurnStream, foldPreviews, commitTurn, perSocket, showStartedOver]);
 
   // Wire up a WebSocketClient instance with version-guarded callbacks.
   const attachSocketCallbacks = useCallback((ws: SessionSocket) => {
@@ -2397,6 +2441,7 @@ export function AgentProvider({
     setEffort,
     liveStats,
     liveTurn,
+    toolPreviews,
     hasEarlierTurns,
     loadingEarlier,
     loadEarlierTurns,

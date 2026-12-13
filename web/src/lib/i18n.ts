@@ -10,6 +10,9 @@ export type Locale = 'ar' | 'bn' | 'cs' | 'da' | 'de' | 'el' | 'en' | 'es' | 'fi
 const translations: Record<Locale, Record<string, string>> = {
   zh: {
     'sidebar.update_available': "有可用更新",
+    'tool_preview.writing': "写入中",
+    'tool_preview.waiting': "排队中",
+    'tool_preview.received': "{size} · {lines} 行",
     'upgrade.title': "升级",
     'upgrade.current': "当前",
     'upgrade.latest': "最新",
@@ -1015,6 +1018,9 @@ const translations: Record<Locale, Record<string, string>> = {
     'todo.cleared': 'Plan cleared',
     'tool_call.done': "done",
     'tool_call.running': "running",
+    'tool_preview.writing': "writing",
+    'tool_preview.waiting': "queued",
+    'tool_preview.received': "{size} · {lines} lines",
     'tool_permission_grid.appr_ask_title': "Ask every time before running",
     'tool_permission_grid.add_allow_title': "Add custom tool as Allow",
     'tool_permission_grid.add_ask_title': "Add custom tool as Ask",
