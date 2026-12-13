@@ -31,6 +31,7 @@ test('describeSelection lists every box in page px and svg units', () => {
       "Each box is x,y,width,height: page = CSS px from the top-left of the page; svg = the SVG's own user units (the coordinates in its source).",
       '1: page 175,628,150,109 · svg 97.5,84,75,54.5',
       '2: page 874,640,137,100 · svg 447,90,68.5,50',
+      "The boxes' content is not attached. To see a box, call canvas screenshot with region [x,y,width,height] set to its page numbers.",
     ].join('\n'),
   );
 });
@@ -48,6 +49,7 @@ test('describeSelection without an SVG gives page px only', () => {
       '[Canvas selection] canvas "zero", frame 1d78f3ed (html), page 1300x900 CSS px',
       'Each box is x,y,width,height: page = CSS px from the top-left of the page.',
       '1: page 21.4,2.6,300,40',
+      "The boxes' content is not attached. To see a box, call canvas screenshot with region [x,y,width,height] set to its page numbers.",
     ].join('\n'),
   );
 });

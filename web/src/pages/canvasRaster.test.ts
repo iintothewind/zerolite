@@ -175,6 +175,7 @@ async function withFakeRaster<T>(
       const canvas = {
         width: 0,
         height: 0,
+        toDataURL: () => 'data:image/jpeg;base64,AAAA',
         getContext: () => {
           const ctx = {
             fillStyle: '',
@@ -292,4 +293,29 @@ test('exportXhtmlPng raises the scale for a small area, up to the cap', async ()
   assert.deepEqual(await size(100, 50), [600, 300], 'capped at 6x');
   assert.deepEqual(await size(1200, 900), [3600, 2700], 'already large: stays 3x');
   assert.deepEqual(await size(500, 200), [2500, 1000], 'whole-number scale: 5x');
+});
+
+test('rasterizeXhtml draws a small region larger, within the scale and edge caps', async () => {
+  const shot = async (crop: { x: number; y: number; w: number; h: number }, maxEdge = 1600) => {
+    const run = await withFakeRaster(() =>
+      rasterizeXhtml('<html/>', {
+        width: 1500,
+        height: 3000,
+        crop,
+        maxEdge,
+        maxBytes: 512 * 1024,
+        pixelRatio: 1,
+        minLongEdge: 1200,
+        maxScale: 4,
+      }),
+    );
+    return { size: [run.value.width, run.value.height], source: run.draws[0]!.args.slice(0, 4) };
+  };
+  // 600 wide -> 2x to reach 1200; the source rect is the region in page px.
+  assert.deepEqual(await shot({ x: 236, y: 1259, w: 600, h: 249 }), { size: [1200, 498], source: [236, 1259, 600, 249] });
+  // 100 wide would need 12x: capped at 4x.
+  assert.deepEqual((await shot({ x: 0, y: 0, w: 100, h: 50 })).size, [400, 200]);
+  // Already large: stays 1x; the edge cap still holds.
+  assert.deepEqual((await shot({ x: 0, y: 0, w: 1400, h: 300 })).size, [1400, 300]);
+  assert.deepEqual((await shot({ x: 0, y: 0, w: 600, h: 300 }, 1000)).size, [1000, 500]);
 });

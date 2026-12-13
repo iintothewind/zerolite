@@ -4,7 +4,7 @@
 // document into XHTML, and that XHTML is drawn through an SVG <foreignObject>
 // onto a <canvas>:
 //   - `rasterizeXhtml` makes the size-bounded JPEG the agent's `screenshot`
-//     and the region tool use;
+//     takes, of the page or of one region of it;
 //   - `exportXhtmlPng` makes the user's full-page export: every tile drawn at
 //     `scale`, streamed through `createPngWriter` into one PNG, so the result
 //     is not bound by the browser's canvas size limit.
@@ -42,6 +42,10 @@ export interface RasterOptions {
   maxBytes: number;
   /** Upper bound for the output pixel ratio. */
   pixelRatio?: number;
+  /** Draw a small crop larger until its long edge reaches this many px… */
+  minLongEdge?: number;
+  /** …but at most this many times its CSS size (default 4). */
+  maxScale?: number;
 }
 
 export interface RasterResult {
@@ -311,7 +315,10 @@ export async function rasterizeXhtml(xhtml: string, opts: RasterOptions): Promis
   const cw = Math.max(1, Math.min(width - cx, Math.round(raw.w)));
   const ch = Math.max(1, Math.min(height - cy, Math.round(raw.h)));
 
-  const ratio = Math.max(1, Math.min(opts.pixelRatio || 1, 2));
+  let ratio = Math.max(1, Math.min(opts.pixelRatio || 1, 2));
+  // A small region is drawn larger so its text stays legible; the browser
+  // re-renders the vector content at the destination size.
+  if (opts.minLongEdge) ratio = Math.max(ratio, Math.min(opts.maxScale || 4, opts.minLongEdge / Math.max(cw, ch)));
   let scale = Math.min(ratio, opts.maxEdge / Math.max(cw, ch));
   const bytesOf = (url: string) => {
     const b64 = url.slice(url.indexOf(',') + 1);

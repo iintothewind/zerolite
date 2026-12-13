@@ -27,10 +27,13 @@ export type CanvasBridgeOp =
   | { op: 'eval'; expression: string }
   | {
       op: 'capture';
+      /** Area to capture in page CSS px (scroll ignored); the page when null. */
       crop: { x: number; y: number; w: number; h: number } | null;
       maxEdge: number;
       maxBytes: number;
       maxHeight: number;
+      minLongEdge?: number;
+      maxScale?: number;
     }
   | { op: 'export'; scale: number; maxScale: number; minLongEdge: number; margin: number; maxHeight: number }
   | { op: 'geometry' };
@@ -125,10 +128,11 @@ const bridgeSource = `(function () {
     var de = document.documentElement;
     var width = Math.max(de.clientWidth, window.innerWidth || 0);
     var height = Math.min(Math.max(de.scrollHeight, window.innerHeight || 0), m.maxHeight);
-    var crop = m.crop ? { x: m.crop.x + window.scrollX, y: m.crop.y + window.scrollY, w: m.crop.w, h: m.crop.h } : null;
+    if (m.crop && m.crop.y >= height) throw new Error('the region starts below the page (' + Math.round(height) + ' CSS px tall)');
     var out = await rasterize(serializeDocument(document), {
-      width: width, height: height, crop: crop, background: background(),
-      maxEdge: m.maxEdge, maxBytes: m.maxBytes, pixelRatio: window.devicePixelRatio || 1
+      width: width, height: height, crop: m.crop, background: background(),
+      maxEdge: m.maxEdge, maxBytes: m.maxBytes, pixelRatio: window.devicePixelRatio || 1,
+      minLongEdge: m.minLongEdge, maxScale: m.maxScale
     });
     return out.dataUrl;
   }

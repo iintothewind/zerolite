@@ -110,7 +110,10 @@ export function describeSelection(
     const onPage = { x: box.x + geometry.scrollX, y: box.y + geometry.scrollY, w: box.w, h: box.h };
     return `${i + 1}: page ${xywh(onPage)}` + (svg ? ` · svg ${xywh(mapBox(box, svg.matrix))}` : '');
   });
-  return [header, legend, ...lines].join('\n');
+  const hint =
+    "The boxes' content is not attached. To see a box, call canvas screenshot with region " +
+    '[x,y,width,height] set to its page numbers.';
+  return [header, legend, ...lines, hint].join('\n');
 }
 
 /** A finished drag as a box, or `null` when it is too small to be one. */
