@@ -601,6 +601,16 @@ pub enum StreamEvent {
     ReasoningFinalized(String),
     /// Structured tool call emitted during streaming.
     ToolCall(ToolCall),
+    /// Display-only progress of a native tool call while its arguments are
+    /// still streaming: the next slice of the raw argument JSON for the call
+    /// at `index` in this response. Consumers may show it, never dispatch it;
+    /// the provider still emits the complete [`StreamEvent::ToolCall`].
+    /// Providers that cannot stream arguments simply never emit it.
+    ToolCallDelta {
+        index: usize,
+        name: String,
+        arguments_delta: String,
+    },
     /// A tool call that was already executed by the model_provider (e.g. Claude Code proxy).
     /// Emitted for observability only — not re-executed by the agent's dispatcher.
     PreExecutedToolCall { name: String, args: String },

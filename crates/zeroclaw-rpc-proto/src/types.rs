@@ -1737,6 +1737,16 @@ pub enum SessionUpdateEvent {
         name: String,
         raw_input: Value,
     },
+    /// Display-only slice of a tool call's raw argument JSON while the model
+    /// is still writing it; `index` orders calls within the step. The
+    /// authoritative call follows as `ToolCall`, or never if the response
+    /// fails. Clients that do not preview arguments ignore it.
+    ToolCallDelta {
+        session_id: String,
+        index: usize,
+        name: String,
+        delta: String,
+    },
     ToolResult {
         session_id: String,
         tool_call_id: String,

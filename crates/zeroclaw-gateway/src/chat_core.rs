@@ -41,7 +41,7 @@ use crate::dashboard_session::{
 };
 use crate::ws::{
     ConnectParams, WS_PROTOCOL, WsQuery, close_for_reconnect, close_with, gateway_stop_signal,
-    history_trimmed_ws_frame, tick_websocket_ping, websocket_ping_interval,
+    history_trimmed_ws_frame, tick_websocket_ping, tool_call_delta_frame, websocket_ping_interval,
 };
 use crate::ws_question::{
     Elicited, elicitation_answer, parse_elicitation, question_request_frame, question_response,
@@ -1078,6 +1078,9 @@ impl TurnRelay {
             } => {
                 json!({ "type": "tool_call", "id": tool_call_id, "name": name, "args": raw_input })
             }
+            SessionUpdateEvent::ToolCallDelta {
+                index, name, delta, ..
+            } => tool_call_delta_frame(index, &name, &delta),
             SessionUpdateEvent::ToolResult {
                 tool_call_id,
                 name,
@@ -1136,6 +1139,7 @@ fn event_session(event: &SessionUpdateEvent) -> &str {
         SessionUpdateEvent::AgentMessageChunk { session_id, .. }
         | SessionUpdateEvent::AgentThoughtChunk { session_id, .. }
         | SessionUpdateEvent::ToolCall { session_id, .. }
+        | SessionUpdateEvent::ToolCallDelta { session_id, .. }
         | SessionUpdateEvent::ToolResult { session_id, .. }
         | SessionUpdateEvent::ApprovalRequest { session_id, .. }
         | SessionUpdateEvent::ContextUsage { session_id, .. }

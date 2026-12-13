@@ -14731,6 +14731,12 @@ fn notification_for_turn_event(session_id: &str, event: &TurnEvent) -> Option<St
             name: name.clone(),
             raw_input: args.clone(),
         },
+        TurnEvent::ToolCallDelta { index, name, delta } => SessionUpdateEvent::ToolCallDelta {
+            session_id: session_id.to_string(),
+            index: *index,
+            name: name.clone(),
+            delta: delta.clone(),
+        },
         // The RPC/SessionUpdateEvent surface forwards the text output only; file
         // attachment happens on the direct ACP path, so `artifact` is not needed here.
         TurnEvent::ToolResult {

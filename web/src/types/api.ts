@@ -246,6 +246,7 @@ export interface WsMessage {
     | "chunk_reset"
     | "thinking"
     | "tool_call"
+    | "tool_call_delta"
     | "tool_result"
     | "usage"
     | "done"
@@ -267,6 +268,10 @@ export interface WsMessage {
   args?: any;
   output?: string;
   id?: string;
+  // `tool_call_delta` (server → client): the next slice of the raw argument
+  // JSON of the call at `index` in the step being written. Display-only.
+  index?: number;
+  delta?: string;
   message?: string;
   code?: string;
   session_id?: string;

@@ -111,6 +111,18 @@ pub enum TurnEvent {
         name: String,
         args: serde_json::Value,
     },
+    /// Display-only progress of a tool call's arguments while the model is
+    /// still writing them (may arrive many times). `delta` is the next slice of
+    /// the raw argument JSON for the call at `index` within the current model
+    /// response; it is never parsed or dispatched. The authoritative call
+    /// arrives later as [`Self::ToolCall`], or never if the response fails or
+    /// is cut, so a surface drops its preview at the step's `Usage`, at turn
+    /// end, or when the real call arrives.
+    ToolCallDelta {
+        index: usize,
+        name: String,
+        delta: String,
+    },
     /// A tool has returned a result.
     ToolResult {
         /// Stable correlation ID shared with the originating [`TurnEvent::ToolCall`].

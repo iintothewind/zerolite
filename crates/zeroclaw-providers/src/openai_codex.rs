@@ -114,6 +114,8 @@ pub(crate) struct ResponsesStreamState {
     pub(crate) output_items: Vec<Value>,
     pub(crate) usage: Option<TokenUsage>,
     pub(crate) incomplete_reason: Option<String>,
+    /// Function calls given a display-only preview index so far.
+    pub(crate) previewed_tool_calls: usize,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -122,6 +124,35 @@ pub(crate) struct PendingToolCall {
     pub(crate) call_id: Option<String>,
     pub(crate) name: Option<String>,
     pub(crate) arguments: String,
+    /// Position among this response's previewed calls, once assigned.
+    pub(crate) preview_index: Option<usize>,
+    /// Bytes of `arguments` already sent as previews.
+    pub(crate) previewed_len: usize,
+}
+
+impl PendingToolCall {
+    /// The display-only `ToolCallDelta` for argument text not yet previewed,
+    /// once the call has a name. Arguments that arrived before the name are
+    /// carried into the first preview.
+    fn take_preview(&mut self, previewed_tool_calls: &mut usize) -> Option<StreamEvent> {
+        let name = self.name.clone()?;
+        let pending = self.arguments.get(self.previewed_len..)?;
+        if pending.is_empty() {
+            return None;
+        }
+        let arguments_delta = pending.to_string();
+        self.previewed_len = self.arguments.len();
+        let index = *self.preview_index.get_or_insert_with(|| {
+            let next = *previewed_tool_calls;
+            *previewed_tool_calls += 1;
+            next
+        });
+        Some(StreamEvent::ToolCallDelta {
+            index,
+            name,
+            arguments_delta,
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -957,6 +988,7 @@ pub(crate) fn process_responses_stream_event(
                     {
                         entry.arguments = arguments.to_string();
                     }
+                    emitted.extend(entry.take_preview(&mut state.previewed_tool_calls));
                 }
             }
         }
@@ -976,6 +1008,7 @@ pub(crate) fn process_responses_stream_event(
                         .and_then(Value::as_str)
                         .unwrap_or_default(),
                 );
+                emitted.extend(entry.take_preview(&mut state.previewed_tool_calls));
             }
         }
         Some("response.function_call_arguments.done") => {
@@ -3928,6 +3961,40 @@ data: [DONE]
         assert_eq!(result.tool_calls[0].id, "call_1");
         assert_eq!(result.tool_calls[0].name, "shell");
         assert_eq!(result.tool_calls[0].arguments, "{\"command\":\"pwd\"}");
+    }
+
+    #[test]
+    fn function_call_arguments_stream_as_previews() {
+        let mut state = ResponsesStreamState::default();
+        let mut seen = Vec::new();
+        for chunk in [
+            r#"data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"file_write","arguments":""}}"#,
+            r#"data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"{\"path\":"}"#,
+            r#"data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"\"a\"}"}"#,
+            r#"data: {"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":1,"name":"file_write","arguments":"{\"path\":\"a\"}"}"#,
+        ] {
+            for event in process_sse_chunk(chunk, &mut state).unwrap() {
+                match event {
+                    StreamEvent::ToolCallDelta {
+                        index,
+                        name,
+                        arguments_delta,
+                    } => seen.push(format!("delta {index} {name} {arguments_delta}")),
+                    StreamEvent::ToolCall(call) => {
+                        seen.push(format!("call {} {}", call.name, call.arguments));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                r#"delta 0 file_write {"path":"#.to_string(),
+                r#"delta 0 file_write "a"}"#.to_string(),
+                r#"call file_write {"path":"a"}"#.to_string(),
+            ]
+        );
     }
 
     #[test]

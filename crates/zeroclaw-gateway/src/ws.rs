@@ -76,6 +76,19 @@ fn approval_request_frame(
     frame
 }
 
+/// The `tool_call_delta` frame: the next slice of the raw argument JSON of
+/// the call at `index` in the step being written. Display-only; the matching
+/// `tool_call` frame carries the authoritative arguments. Clients render the
+/// text as text, never as markup.
+pub(crate) fn tool_call_delta_frame(index: usize, name: &str, delta: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "tool_call_delta",
+        "index": index,
+        "name": name,
+        "delta": delta,
+    })
+}
+
 fn gateway_steering_input(content: String) -> SteeringInput {
     SteeringInput::new(content).with_ingress(IngressContext {
         message_id: None,
@@ -2885,6 +2898,9 @@ async fn process_chat_message(
                         }
                         TurnEvent::ToolCall { id, name, args } => {
                             serde_json::json!({ "type": "tool_call", "id": id, "name": name, "args": args })
+                        }
+                        TurnEvent::ToolCallDelta { index, name, delta } => {
+                            tool_call_delta_frame(index, &name, &delta)
                         }
                         TurnEvent::ToolResult {
                             id, name, output, ..
