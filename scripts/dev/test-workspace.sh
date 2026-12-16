@@ -96,6 +96,25 @@ for arg in "${CARGO_ARGS[@]}"; do
   CARGO_CMD+=" $(printf '%q' "$arg")"
 done
 
+# Docker Desktop's NAT stalls or resets a share of registry connections
+# (measured: a gate run compiled 633 crates, then spent 30 min on "transfer too
+# slow ... 0 bytes" and failed without running a test). Fetch first, with
+# whole-fetch retries that resume from the cargo home, so the command itself
+# runs offline-complete; HTTP/2 multiplexing off keeps one stalled stream from
+# holding the rest.
+CARGO_NET_ENV=(
+  -e CARGO_NET_RETRY=10
+  -e CARGO_HTTP_MULTIPLEXING=false
+  -e CARGO_HTTP_TIMEOUT=60
+)
+FETCH='attempt=1
+until cargo fetch --locked; do
+  [ "$attempt" -lt 5 ] || { echo "cargo fetch failed $attempt times" >&2; exit 1; }
+  attempt=$((attempt + 1))
+  echo "==> cargo fetch retry $attempt/5 in 10s" >&2
+  sleep 10
+done'
+
 if [ "$GATE" -eq 1 ]; then
   if [ -n "$(git status --porcelain)" ]; then
     echo "warning: uncommitted changes are NOT in this run (--gate tests HEAD $(git rev-parse --short HEAD)):" >&2
@@ -107,8 +126,9 @@ if [ "$GATE" -eq 1 ]; then
     -v "$ZC_VOLUME_CARGO_HOME:/cargo-home" \
     -e CARGO_HOME=/cargo-home \
     -e CARGO_TARGET_DIR=/target \
+    "${CARGO_NET_ENV[@]}" \
     "$IMAGE" \
-    bash -c "set -e; mkdir -p /src; tar -x -C /src; cd /src; $CARGO_CMD"
+    bash -c "set -e; mkdir -p /src; tar -x -C /src; cd /src; $FETCH; $CARGO_CMD"
   exit $?
 fi
 
@@ -141,4 +161,4 @@ case "$STORE" in
 esac
 
 echo "==> $CARGO_CMD (host $ZC_HOST_KIND, cargo store: $STORE)"
-docker run --rm "${DOCKER_ARGS[@]}" "$IMAGE" bash -c "$CARGO_CMD"
+docker run --rm "${DOCKER_ARGS[@]}" "${CARGO_NET_ENV[@]}" "$IMAGE" bash -c "set -e; $FETCH; $CARGO_CMD"
