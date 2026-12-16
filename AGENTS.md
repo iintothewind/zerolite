@@ -30,9 +30,17 @@
   "'rustfmt' is not installed for the toolchain". Rebuild the image after a
   toolchain bump:
   `docker build -f scripts/dev/test-image.Dockerfile -t zeroclaw-test .`
-- One cargo test command at a time. Test runs share `CARGO_TARGET_DIR`
-  (`target-docker`) and the cargo lock; parallel runs block each other
-  for hours while producing no output.
+  Run them through `scripts/dev/test-workspace.sh <cargo args>` (for the
+  release gate, `--gate`: it tests the committed tree). Cargo's target dir
+  and cargo home depend on the host: native Linux and a WSL repo on ext4
+  keep `target-docker/` and `$TMPDIR/zc-cargo-home`; Windows, a WSL repo
+  under `/mnt/<drive>` and macOS use the Docker volumes
+  `zeroclaw-test-target` / `zeroclaw-cargo-home`, because a bind mount into
+  the Docker VM is ~200x slower on small files (`zc_cargo_store`,
+  `scripts/dev/lib/host-env.sh`).
+- One cargo test command at a time. Test runs share the target dir and
+  the cargo lock; parallel runs block each other for hours while producing
+  no output. The script refuses a second run.
 - Run cargo tests with `-- --test-threads=1`. Known shared-state set —
   failures here under parallelism that pass alone are harness artefacts,
   re-run alone to confirm: `zeroclaw-providers` —
@@ -57,9 +65,10 @@
 - Disk reclaim after any cargo/Docker compile or test (mandatory,
   residue only): run `scripts/dev/reclaim-cargo-disk.sh` (Windows:
   `scripts\dev\reclaim-cargo-disk.cmd`) before ending the turn. Clear
-  repo `target/`, repo `target-docker/`, `%TEMP%\zc-cargo-home`,
-  `%TEMP%\zeroclaw\`, and
-  `%TEMP%\zc-*`. Deploy only from `dist/bin/<triple>/zeroclaw`. Do not
+  repo `target/`, repo `target-docker/`, repo `target-out/`,
+  `%TEMP%\zc-cargo-home`, `%TEMP%\zeroclaw\`, `%TEMP%\zc-*`, and the
+  Docker volumes `zeroclaw-test-target`, `zeroclaw-cargo-home`,
+  `zeroclaw-build-target`. Deploy only from `dist/bin/<triple>/zeroclaw`. Do not
   blind-`docker system prune -a`; if Docker disk is still tight, prune
   unused `rust:1-bookworm` cross-compile dangling layers only.
 - Release gate: a release is cut only after the whole workspace passes on
