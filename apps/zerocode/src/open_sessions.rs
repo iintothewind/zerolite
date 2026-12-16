@@ -1154,6 +1154,15 @@ mod tests {
         let mut window = owned(dir.path(), t);
         let slots = dir.path().join(DIR_NAME);
         std::fs::set_permissions(&slots, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Root (e.g. the release-gate container) ignores the mode: the write
+        // this test needs refused would succeed, so there is nothing to test.
+        let probe = slots.join(".write-probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(&slots, std::fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("skipped: a 0o500 directory is writable here (running as root)");
+            return;
+        }
         let (out, client, mut rx) = rpc_on(Transport::Local);
         let answer = tokio::spawn(async move {
             let line = rx.recv().await.unwrap();
