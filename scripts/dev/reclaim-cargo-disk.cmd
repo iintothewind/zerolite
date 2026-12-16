@@ -15,12 +15,18 @@ if exist "%GIT_BASH%" goto run_bash
 echo Git Bash not found; using cmd fallback.
 if exist "target\" rmdir /s /q "target"
 if exist "target-docker\" rmdir /s /q "target-docker"
+if exist "target-out\" rmdir /s /q "target-out"
 if exist ".cache\npm\" rmdir /s /q ".cache\npm"
 if exist "%TEMP%\zc-cargo-home\" rmdir /s /q "%TEMP%\zc-cargo-home"
 if exist "%TEMP%\zeroclaw\" rmdir /s /q "%TEMP%\zeroclaw"
 del /q "%TEMP%\zc-*" 2>nul
 for /d %%D in ("%TEMP%\zc-*") do if exist "%%~fD\" rmdir /s /q "%%~fD"
 if defined CARGO_TARGET_DIR if exist "%CARGO_TARGET_DIR%\" rmdir /s /q "%CARGO_TARGET_DIR%"
+REM Named volumes that hold cargo's target dir and cargo home on Windows
+REM (scripts/dev/lib/host-env.sh, zc_cargo_store). Absent volumes are skipped.
+for %%V in (zeroclaw-test-target zeroclaw-cargo-home zeroclaw-build-target) do (
+  docker volume inspect %%V >nul 2>nul && docker volume rm %%V >nul
+)
 echo disk reclaim complete
 exit /b 0
 

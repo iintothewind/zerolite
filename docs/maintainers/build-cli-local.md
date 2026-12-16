@@ -29,13 +29,15 @@ All build steps run in one `docker run` of the image, with the repo mounted at `
 3. Compiles: `cargo build --release --locked --target <triple> --features embedded-web,plugins-wasm-cranelift,tools-external --bin zeroclaw`.
 4. Asserts the binary contains the `assets/index-*.js` fingerprint named in `web/dist/index.html`, and refuses to collect otherwise. On failure it prints the fingerprints found in the binary and on disk, and writes `dist/bin/<triple>/fingerprint-report.txt`.
 5. Copies the binary to `dist/bin/<triple>/` (`scripts/dev/collect-dist.sh`) and prints its sha256.
-6. Reclaims compile residue on EXIT (success, failure or interrupt) through `scripts/dev/reclaim-cargo-disk.sh`: repo `target/`, `%TEMP%\zc-cargo-home`, `%TEMP%\zeroclaw\`, `%TEMP%\zc-*`, a sandbox `CARGO_TARGET_DIR`, repo `.cache/npm`. Every run is therefore a cold build (10+ minutes). It never runs `docker system prune`, and keeps the two cache volumes (`docker volume rm zeroclaw-web-node-modules zeroclaw-npm-cache` drops them).
+6. Reclaims compile residue on EXIT (success, failure or interrupt) through `scripts/dev/reclaim-cargo-disk.sh`: repo `target/` and `target-out/`, the `zeroclaw-build-target` volume, `%TEMP%\zc-cargo-home`, `%TEMP%\zeroclaw\`, `%TEMP%\zc-*`, a sandbox `CARGO_TARGET_DIR`, repo `.cache/npm`. Every run is therefore a cold build (10+ minutes). It never runs `docker system prune`, and keeps the two cache volumes (`docker volume rm zeroclaw-web-node-modules zeroclaw-npm-cache` drops them).
+
+Where cargo writes depends on the host (`zc_cargo_store` in `scripts/dev/lib/host-env.sh`; `ZC_CARGO_STORE=volume|bind` overrides). Native Linux and a WSL repo on its ext4 build into repo `target/`. Windows (Git Bash), a WSL repo under `/mnt/<drive>` and macOS build into the Docker volume `zeroclaw-build-target`, mounted over `/build/target`, because a bind mount into the Docker VM is ~200x slower on small files and `target/` is tens of thousands of them; the container then copies the one binary to `target-out/<triple>/release/zeroclaw`, where steps 4 and 5 read it. The build prints which store it uses.
 
 The container builds as root, so `target/` is root-owned. The reclaim step removes it from inside an already-local image (`$ZEROCLAW_RUST_IMAGE`, else the default ghcr image, else `zeroclaw-test`, else `rust:1-bookworm`) and fails loudly when none exists. On a Linux host the container hands the web files it wrote (`web/dist`, the generated `web/src/lib/api-*.ts`, `web/package-lock.json`) back to the calling user. Two runs cannot overlap: the script takes a lock, because each run's reclaim deletes `target/`.
 
 To change Node or Rust in the image: edit `dev/cross/Dockerfile` (`NODE_VERSION` + `NODE_SHA256` together, or the `FROM` tag) and the pinned tag in `.github/workflows/cross-image.yml`, then push to `zerolite`; the workflow republishes `:bookworm`.
 
-After an ad-hoc `cargo test` / `cargo check` outside this script, run the same reclaim helper (`AGENTS.md`, disk reclaim).
+Tests, fmt and clippy run through `scripts/dev/test-workspace.sh` (same host rule, volumes `zeroclaw-test-target` and `zeroclaw-cargo-home`). After any of them, run the same reclaim helper (`AGENTS.md`, disk reclaim).
 
 ## Why the WebUI goes stale
 

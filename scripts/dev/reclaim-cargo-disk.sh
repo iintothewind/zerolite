@@ -5,10 +5,16 @@
 #   - $REPO_ROOT/target/                 (cargo intermediates; can be 100s of GB)
 #   - $REPO_ROOT/target-docker/          (zeroclaw-test CARGO_TARGET_DIR; grows
 #                                        by one set of test binaries per run)
+#   - $REPO_ROOT/target-out/             (build-cli-local.sh binary hand-off in
+#                                        volume mode)
 #   - $TEMP/zc-cargo-home                (agent/sandbox CARGO_HOME; ~1 GB)
 #   - $TEMP/zeroclaw/                    (agent temp workspace)
 #   - $TEMP/zc-*                         (zc-check.ps1, zc-baseline-check.log,
 #                                        zc-docker-*.sh, …)
+#   - Docker volumes zeroclaw-test-target, zeroclaw-cargo-home,
+#     zeroclaw-build-target              (the same residue on hosts where
+#                                        zc_cargo_store picks `volume`; see
+#                                        scripts/dev/lib/host-env.sh)
 # Also removes repo .cache/npm (Windows web-build workaround) and a sandbox
 # CARGO_TARGET_DIR / …/cargo-target when present (Cursor redirect; can be
 # tens of GB). Does NOT run docker system prune, and keeps the build cache
@@ -118,6 +124,9 @@ wipe_path "$REPO_ROOT/target" "repo cargo target/"
 # CARGO_TARGET_DIR is set inside the container, never in this shell.
 wipe_path "$REPO_ROOT/target-docker" "zeroclaw-test target-docker/"
 
+# 1c) The binary build-cli-local.sh copies out of its target volume.
+wipe_path "$REPO_ROOT/target-out" "build-cli-local target-out/"
+
 # 2–4) Agent/build temps under %TEMP%.
 for tmp in "${_temp_roots[@]+"${_temp_roots[@]}"}"; do
   wipe_path "$tmp/zc-cargo-home" "temp zc-cargo-home"
@@ -133,6 +142,21 @@ for tmp in "${_temp_roots[@]+"${_temp_roots[@]}"}"; do
   done
   shopt -u nullglob
 done
+
+# 5) Named volumes holding cargo's target dir and cargo home (`volume` mode
+# of scripts/dev/test-workspace.sh and build-cli-local.sh). Checked on every
+# host: --gate and ZC_CARGO_STORE=volume use them anywhere.
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  for volume in "$ZC_VOLUME_TEST_TARGET" "$ZC_VOLUME_CARGO_HOME" "$ZC_VOLUME_BUILD_TARGET"; do
+    docker volume inspect "$volume" >/dev/null 2>&1 || continue
+    echo "==> remove docker volume: $volume"
+    if ! docker volume rm "$volume" >/dev/null; then
+      echo "error: failed to remove docker volume $volume (a running container still uses it?)" >&2
+      exit 1
+    fi
+    removed_any=1
+  done
+fi
 
 # Host npm cache used only as a Windows sandbox workaround during web build.
 wipe_path "$REPO_ROOT/.cache/npm" "repo .cache/npm"

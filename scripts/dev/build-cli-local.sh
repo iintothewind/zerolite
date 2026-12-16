@@ -37,8 +37,17 @@
 #   5. assert the binary contains the current index-*.js fingerprint
 #   6. collect into dist/bin/<target>/zeroclaw
 #   7. reclaim compile/test residue (EXIT trap + success path)
-#      → wipe repo target/, %TEMP%/zc-cargo-home, %TEMP%/zeroclaw/,
-#        %TEMP%/zc-*, sandbox CARGO_TARGET_DIR, .cache/npm
+#      → wipe repo target/, target-out/, %TEMP%/zc-cargo-home, %TEMP%/zeroclaw/,
+#        %TEMP%/zc-*, sandbox CARGO_TARGET_DIR, .cache/npm, the
+#        zeroclaw-build-target volume
+#
+# Where cargo writes (zc_cargo_store, scripts/dev/lib/host-env.sh):
+#   bind    native Linux, WSL repo on ext4: $REPO_ROOT/target.
+#   volume  Windows Git Bash, WSL repo under /mnt/<drive>, macOS: the Docker
+#           volume zeroclaw-build-target, because a bind mount into the Docker
+#           VM is ~200x slower on small files. The container copies the one
+#           binary to $REPO_ROOT/target-out/<target>/release/ before it exits.
+#   ZC_CARGO_STORE=volume|bind overrides the choice.
 #
 # Output (durable):
 #   dist/bin/<target>/zeroclaw          (via collect-dist.sh)
@@ -234,6 +243,17 @@ if [ "$PLUGINS_WASM" -eq 1 ]; then
   FEATURES="$FEATURES,plugins-wasm-cranelift"
 fi
 
+CARGO_STORE="$(zc_cargo_store "$REPO_ROOT")"
+# Volume mode: cargo writes into the volume, mounted over /build/target; the
+# binary comes back through the bind mount as target-out/.
+CARGO_STORE_MOUNT=()
+OUT_DIR="target"
+if [ "$CARGO_STORE" = volume ]; then
+  CARGO_STORE_MOUNT=(-v "$ZC_VOLUME_BUILD_TARGET:/build/target")
+  OUT_DIR="target-out"
+fi
+echo "    cargo store: $CARGO_STORE (host $ZC_HOST_KIND)"
+
 DOCKER_ENV=(-e "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc")
 APT_PKGS="gcc-aarch64-linux-gnu g++-aarch64-linux-gnu"
 case "$TARGET" in
@@ -305,8 +325,10 @@ docker run --rm \
   -v "$DOCKER_REPO_ROOT:/build" \
   -v zeroclaw-web-node-modules:/build/web/node_modules \
   -v zeroclaw-npm-cache:/root/.npm \
+  "${CARGO_STORE_MOUNT[@]+"${CARGO_STORE_MOUNT[@]}"}" \
   -w /build \
-  "${DOCKER_ENV[@]}" \
+  "${DOCKER_ENV[@]+"${DOCKER_ENV[@]}"}" \
+  -e ZC_OUT_DIR="$OUT_DIR" \
   -e ZC_TARGET="$TARGET" \
   -e ZC_FEATURES="$FEATURES" \
   -e ZC_APT_PKGS="$APT_PKGS" \
@@ -360,13 +382,17 @@ docker run --rm \
       --target "$ZC_TARGET" \
       --features "$ZC_FEATURES" \
       --bin zeroclaw
+    if [ "$ZC_OUT_DIR" != target ]; then
+      mkdir -p "$ZC_OUT_DIR/$ZC_TARGET/release"
+      cp "target/$ZC_TARGET/release/zeroclaw" "$ZC_OUT_DIR/$ZC_TARGET/release/zeroclaw"
+    fi
   '
 
 FINGERPRINT="$(grep -oE 'assets/index-[A-Za-z0-9_-]+\.js' web/dist/index.html | head -1 || true)"
 [ -n "$FINGERPRINT" ] || die "could not read index-*.js fingerprint from web/dist/index.html"
 echo "    web fingerprint: $FINGERPRINT"
 
-BIN="target/$TARGET/release/zeroclaw"
+BIN="$OUT_DIR/$TARGET/release/zeroclaw"
 [ -f "$BIN" ] || die "expected binary missing: $BIN"
 
 # ── 5. Prove the CURRENT dashboard is inside the ELF ──────────────────────
@@ -430,7 +456,8 @@ fi
 
 # ── 6. Collect into dist/bin/<target>/ ────────────────────────────────────
 step "collect into dist/bin/$TARGET/"
-bash "$REPO_ROOT/scripts/dev/collect-dist.sh" --target "$TARGET" --bin zeroclaw
+CARGO_TARGET_DIR="$REPO_ROOT/$OUT_DIR" \
+  bash "$REPO_ROOT/scripts/dev/collect-dist.sh" --target "$TARGET" --bin zeroclaw
 
 DIST_BIN="dist/bin/$TARGET/zeroclaw"
 [ -f "$DIST_BIN" ] || die "collect-dist did not produce $DIST_BIN"
@@ -455,6 +482,7 @@ else
 fi
 _ZC_RECLAIMED=1
 [ ! -e "$REPO_ROOT/target" ] || die "failed to remove $REPO_ROOT/target"
+[ ! -e "$REPO_ROOT/target-out" ] || die "failed to remove $REPO_ROOT/target-out"
 
 echo
 echo "DONE"
