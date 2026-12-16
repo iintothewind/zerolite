@@ -18,7 +18,9 @@ const exactRouteTitles: Record<string, string> = {
 // section (not the literal pathname) means nested routes like /config/agents,
 // /agent/:alias, or /agents all surface a correct <h1> instead of an empty one.
 const sectionTitles: Record<string, string> = {
-  agent: 'nav.agent',
+  // Chat pages show the product name; the agent name is already in the
+  // chat chrome below.
+  agent: 'sidebar.brand',
   agents: 'nav.agents',
   tools: 'nav.tools',
   skills: 'nav.skills',

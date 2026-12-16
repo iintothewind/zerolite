@@ -478,10 +478,6 @@ function RailLogo() {
       style={{ borderColor: 'var(--pc-border)', height: '56px' }}
     >
       <div className="relative shrink-0">
-        <div
-          className="absolute -inset-1.5 rounded-xl"
-          style={{ background: 'linear-gradient(135deg, rgba(var(--pc-accent-rgb), 0.15), rgba(var(--pc-accent-rgb), 0.05))' }}
-        />
         <img
           src={`${basePath}/_app/logo.png`}
           alt={t('sidebar.logo_alt')}
@@ -503,10 +499,6 @@ function DrawerLogo() {
       style={{ borderColor: 'var(--pc-border)', height: '56px', padding: '0 16px', gap: '12px' }}
     >
       <div className="relative shrink-0">
-        <div
-          className="absolute -inset-1.5 rounded-xl"
-          style={{ background: 'linear-gradient(135deg, rgba(var(--pc-accent-rgb), 0.15), rgba(var(--pc-accent-rgb), 0.05))' }}
-        />
         <img
           src={`${basePath}/_app/logo.png`}
           alt={t('sidebar.logo_alt')}
