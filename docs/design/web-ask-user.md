@@ -93,6 +93,13 @@ Tests that must survive: `ask_user::tests::{free_form_question_uses_the_native_t
 - **Merge 2026-12 (upstream `8a44ee787`):** `ws_approval.rs` stays the
   fork's (R1/R3). #11815 taken: a dismissed structured `ask_user` choice is a
   successful "no answer" result, not an error — consistent with R2.
+- **Merge 2026-12-16 (upstream `671b530dc`):** #12886 (`ask_user` and `escalate_to_human`
+  answered on `/ws/chat` through `Channel::request_answer` and
+  `ask_request` frames) left out in full, its cleanly merging parts
+  (`Channel::request_answer`, `PacedChannel` forwarding, `escalate.rs`)
+  included: it is a second question path beside R1's `question_request`
+  with a different wire contract. `escalate_to_human` on the web chat keeps
+  its earlier behavior. Owner decision 2026-12-16 (Q2).
 - **Verify post-merge by behavior:** on a web chat, `ask_user` with choices
   shows the card and the tool result carries the click; `poll` does not
   return `did not complete the single-select poll`; `reaction` fails with the

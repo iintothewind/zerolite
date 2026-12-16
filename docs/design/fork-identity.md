@@ -83,6 +83,14 @@
   merged root `wit/` over it (`cp -r wit/. crates/zeroclaw-plugins/wit/`);
   `diff -r wit crates/zeroclaw-plugins/wit` must print nothing. Merge 2026-12
   brought #12440 (`dispatch.wit`) and #12823 (`observer.wit`) this way.
+- **Merge 2026-12-16 (upstream `671b530dc`):** new upstream tooling of stripped kinds deleted
+  in the merge: `.github/workflows/ci-mutants.yml`,
+  `macos-sidecar-trial.yml`, `.cargo/mutants.toml` (read only by the
+  mutation-report workflow), `scripts/ci/{advisory_diff_gate,mutants_report}*`,
+  `scripts/github/macos_sidecar*`, and the upstream design note
+  `docs/security/oidc-refresh-rpc-design-12707.md` (`docs/` holds only fork
+  documents, R3). A new crate's manifest drops `homepage.workspace = true`:
+  the fork's `[workspace.package]` carries no `homepage` (`zeroclaw-tunnel`).
 - **Release procedure is not in this doc:** see `docs/maintainers/build-cli-binaries.md` § Release checklist.
 - **Code anchors:** `Cargo.toml`, `README.md`, `.github/workflows/`,
   `docs/releases/`, `docs/maintainers/`, `dev/cross/`, `scripts/dev/`.

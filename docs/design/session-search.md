@@ -157,6 +157,12 @@
   `scanned_rows`); `crates/zeroclaw-runtime/src/tools/mod.rs`
   (session tool registration).
 
+- **Merge 2026-12-16 (upstream `671b530dc`):** #13174 (generated conversation titles) left out in
+  full, owner decision 2026-12-16 (Q1): it adds a `title` column to
+  `session_metadata` (R3: the fork owns the transcript schema), has
+  `clear_messages` reset `trim_breadcrumb` to `NULL`, and by default sends a
+  redacted excerpt of every dashboard conversation to a model.
+
 ## Sources
 
 - Fork commits `775c0aab3` (message-level FTS search + anchored history

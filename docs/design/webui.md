@@ -125,6 +125,11 @@ from a single published `LiveStats` snapshot
   the fork row mapping already reads `created_at`), browser voice
   #12269/#12635 (owner decision O3: composer voice, voice settings, their
   modules and i18n keys removed; gateway endpoints that merged cleanly stay).
+- **Merge 2026-12-16 (upstream `671b530dc`):** #13221 (`/agent/<alias>/new` fresh-chat links)
+  left out: it extends the `?q=` prefill module (`chatUrlPrompt.*`) the fork
+  left out with #12898/#12908. #13174 (generated conversation titles,
+  `session_title` frame, `SessionPicker` title) left out, owner decision
+  2026-12-16 (Q1); see `session-search.md`.
 - **Upstream web refactors that touch the transcript store, the context
   bar, or branding assets are semantic changes here.** The web test
   files (`*.test.ts` beside each logic file) are fork tests; they must

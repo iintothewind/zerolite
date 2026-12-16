@@ -613,7 +613,7 @@ tokio::task_local! {
     static TOOL_PROTOCOL_PROMPTS: Option<Arc<ToolProtocolPrompts>>;
 }
 
-fn current_tool_protocol_prompts() -> Option<Arc<ToolProtocolPrompts>> {
+pub(crate) fn current_tool_protocol_prompts() -> Option<Arc<ToolProtocolPrompts>> {
     TOOL_PROTOCOL_PROMPTS.try_with(Clone::clone).ok().flatten()
 }
 

@@ -88,14 +88,14 @@ pub async fn handle_spa_fallback(State(state): State<AppState>, uri: Uri) -> Res
     // is on: canvas frames inherit this page's policy (see
     // `canvas_page_network_csp`). The security-header layer keeps a CSP a
     // handler has set.
-    if is_canvas_page(uri.path(), &state.path_prefix) && state.config.read().canvas.allow_network {
-        if let Ok(value) =
+    if is_canvas_page(uri.path(), &state.path_prefix)
+        && state.config.read().canvas.allow_network
+        && let Ok(value) =
             header::HeaderValue::from_str(&crate::security_headers::canvas_page_network_csp())
-        {
-            response
-                .headers_mut()
-                .insert(header::CONTENT_SECURITY_POLICY, value);
-        }
+    {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, value);
     }
     response
 }

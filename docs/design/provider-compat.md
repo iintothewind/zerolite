@@ -105,6 +105,12 @@
   rate-limited `web_search` tells the model not to retry the same provider;
   the DeepSeek route is unchanged), #12061 (poisoned MCP connections are
   evicted; redirects are not followed).
+- **Merge 2026-12-16 (upstream `671b530dc`):** #13117 (Autom) and #13256 (Sofya) web search
+  providers taken beside row 25's DeepSeek (`WebSearchProvider::ALL` holds
+  14). #13189 (MiniMax-M4 reasoning effort) taken as a branch ahead of the
+  fork's shared `reasoning::is_openai_reasoning_model` check in
+  `compatible.rs`. #13236 (bounded `web_search` bodies) taken; DeepSeek
+  already reads through `read_bounded`.
 - **Code anchors:** `crates/zeroclaw-providers/src/`,
   `crates/zeroclaw-runtime/src/agent/turn/` (seam sanitizers, media).
 

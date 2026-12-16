@@ -82,6 +82,16 @@ decided feature.
   groundwork (#12707 slices 1–3 and 2b, #12986).
 - Plugin host-mediated agent wake (`dispatch.wake`, #12440) and the
   observe-only turn-completion WIT world (#12823).
+- A foreground delegate's tool calls shown in the parent turn (#11730),
+  taken in merge 2026-12-16 (owner decision Q3); its composition with the
+  fork's prompt isolation is decided in `delegation-turn.md`, the feature
+  itself is not.
+- Device OIDC refresh: grant hand-off at enrollment, grants bound to provider
+  incarnations, RPC refresh / sign-out / pre-save fencing (#13265, #13286,
+  #13378), part of the OIDC cluster.
+- The crate extractions of #12697 slices 1d3–1d5 (`zeroclaw-tunnel`;
+  `rag` into `zeroclaw-memory`; `cli_input` into `zeroclaw-infra`;
+  `verifiable_intent` into `zeroclaw-tools`): structure only.
 - Personality files snapshotted per session (#11698). Taken because it is
   consistent with `prompt-cache-prefix.md` R1, but not fork-designed.
 
@@ -196,3 +206,13 @@ pick is taken, dropped or left out; a row is precedent for the next merge.
 | 2026-12 | Open PR #13002 (tool trace payloads follow the tool I/O policy) | ported | O5 |
 | 2026-12 | Open PR #12220 (reap a returned command's background process group) | ported | O5; new `[shell_tool] reap_background_on_return = true`, `reap_grace_secs = 2`; shell tool only, skill commands not swept |
 | 2026-12 | Open PR #12322 (rusqlite 0.41.1, libsqlite3-sys 0.39.1, matrix-sdk 0.20.0) | ported | O5; RUSTSEC-2026-0459 waiver removed; the matrix-sdk waivers (proc-macro-error2, bitmaps, anymap2) dropped because 0.20 no longer resolves them; `zeroclaw-security` bumped with the rest |
+| 2026-12-16 | `8a44ee787..671b530dc` (74 commits, upstream master 2026-12-16) | merged in full except the rows below | Plan reviewed 2026-12-16; left-out PRs were reverted on a side branch before the merge, so the merge commit's second parent is upstream `671b530dc` |
+| 2026-12-16 | #13174 (generated conversation titles) | left out | Owner decision Q1; `session-search.md` R3, `webui.md` |
+| 2026-12-16 | #12886 (`ask_user` / `escalate_to_human` over `request_answer` on `/ws/chat`) | left out | Owner decision Q2; `web-ask-user.md` R1/R4 |
+| 2026-12-16 | #11730 (delegate tool calls in the parent turn) | taken, composed | Owner decision Q3; `delegation-turn.md` |
+| 2026-12-16 | #13151, #13203 (built-in skills switch) | left out | No built-in skills in the fork (#9579, D3); `read-skill-bundle-fallback.md` |
+| 2026-12-16 | #13221 (`/agent/<alias>/new`) | left out | Builds on the left-out `?q=` prefill; `webui.md` |
+| 2026-12-16 | #13120, #13135, #13140 | fork ports kept | Already ported (O5); upstream sides of `glob_search.rs` and `web_fetch.rs` dropped as duplicates |
+| 2026-12-16 | #13117, #13256, #13189, #13236 | adapted | Beside DeepSeek / ahead of the shared reasoning check, `provider-compat.md` |
+| 2026-12-16 | #13146 (summary-compaction exception row) | left out | `context-management.md` R7, row 13 |
+| 2026-12-16 | #13302 (v0.9.1), `CHANGELOG-next.md`, docs-site, workflow, installer, packaging sides (#13343, #13409, #13341, #13306, #13245, #13202, #13195, #13194, #12953, #13257, #12870) | dropped | `fork-identity.md` R1–R4 |

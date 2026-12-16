@@ -20,11 +20,13 @@ pub enum WebSearchProvider {
     Parallel,
     Firecrawl,
     DeepSeek,
+    Autom,
+    Sofya,
 }
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::DuckDuckGo,
         Self::Brave,
         Self::Tavily,
@@ -37,6 +39,8 @@ impl WebSearchProvider {
         Self::Keenable,
         Self::Firecrawl,
         Self::DeepSeek,
+        Self::Autom,
+        Self::Sofya,
     ];
 
     /// The provider an empty or `default` setting selects.
@@ -57,6 +61,8 @@ impl WebSearchProvider {
             Self::Parallel => "parallel",
             Self::Firecrawl => "firecrawl",
             Self::DeepSeek => "deepseek",
+            Self::Autom => "autom",
+            Self::Sofya => "sofya",
         }
     }
 
@@ -84,6 +90,8 @@ impl WebSearchProvider {
             "parallel" => Self::Parallel,
             "firecrawl" | "firecrawl-search" | "firecrawl_search" => Self::Firecrawl,
             "deepseek" | "deepseek-search" | "deepseek_search" => Self::DeepSeek,
+            "autom" | "autom-dev" | "autom_dev" => Self::Autom,
+            "sofya" | "sofya-search" | "sofya_search" => Self::Sofya,
             _ => return None,
         };
         Some(provider)
@@ -120,6 +128,17 @@ mod tests {
         }
         assert_eq!(WebSearchProvider::DeepSeek.canonical_name(), "deepseek");
         assert!(WebSearchProvider::ALL.contains(&WebSearchProvider::DeepSeek));
+    }
+
+    #[test]
+    fn autom_aliases_resolve_to_autom() {
+        for name in ["autom", "autom-dev", "autom_dev", " Autom "] {
+            assert_eq!(
+                WebSearchProvider::from_config_name(name),
+                Some(WebSearchProvider::Autom),
+                "{name}"
+            );
+        }
     }
 
     #[test]

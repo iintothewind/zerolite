@@ -61,3 +61,9 @@ the agent's bundles. Step 2 is a wasted tool round.
   `unknown_skill_lists_available_names`,
   `skills_section_compact_mode_omits_instructions_but_keeps_tools` (R5),
   `prompt_skills_compact_mode_omits_instructions_but_keeps_tools` (R5).
+- **Merge 2026-12-16 (upstream `671b530dc`):** #13151 and #13203 (a runtime profile switch
+  that turns the built-in skills on or off, and the `read_skill`
+  built-in path) left out in full, tests included: the fork ships no
+  built-in skill (#9579 `zeroclaw-docs` left out, v0.9.0 D3), so the switch
+  would govern nothing. `skills/mod.rs`, `skills/service.rs`, `read_skill.rs`
+  and `tools/mod.rs` stay the fork's.

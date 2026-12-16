@@ -164,13 +164,11 @@ impl Tool for ContentSearchTool {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
 
-        #[allow(clippy::cast_possible_truncation)]
         let context_before = args
             .get("context_before")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
 
-        #[allow(clippy::cast_possible_truncation)]
         let context_after = args
             .get("context_after")
             .and_then(|v| v.as_u64())
@@ -181,7 +179,6 @@ impl Tool for ContentSearchTool {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        #[allow(clippy::cast_possible_truncation)]
         let max_results = args
             .get("max_results")
             .and_then(|v| v.as_u64())
@@ -343,7 +340,10 @@ impl Tool for ContentSearchTool {
 }
 
 impl ContentSearchTool {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one call site passes the parsed tool arguments through to the backend"
+    )]
     async fn execute_external_search(
         &self,
         backend: SearchBackend,
@@ -415,7 +415,10 @@ impl ContentSearchTool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "takes seven search options, both paths, the security policy and the deadline"
+)]
 fn run_internal_search_with_deadline(
     pattern: &str,
     search_path: &Path,
@@ -468,7 +471,10 @@ fn check_internal_deadline(deadline: Instant) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the recursive walk hands every level the settings, output lines and result count"
+)]
 fn visit_internal_search_path(
     path: &Path,
     workspace_canon: &Path,
@@ -593,7 +599,6 @@ fn visit_internal_search_path(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn search_internal_file(
     file: &Path,
     regex: &regex::Regex,

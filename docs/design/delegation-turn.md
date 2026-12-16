@@ -130,6 +130,12 @@
   #12506 (`context-management.md` §1 #11). Ported #12231: a tool's own
   turn loop (delegate, subagent) and a cross-agent SOP step run outside the
   parent's `TOOL_PROTOCOL_PROMPTS` scope.
+- **Merge 2026-12-16 (upstream `671b530dc`):** #11730 (a foreground delegate's tool calls shown in
+  the parent turn) taken, owner decision 2026-12-16 (Q3). In
+  `tool_execution.rs` the tool future runs inside both scopes:
+  `without_tool_protocol_prompts(scope_parent_turn_events(..))`, so the child
+  sees the parent's event sink and never the parent's prompts. Test:
+  `tools_see_the_parent_event_sink_but_not_the_parent_protocol_prompts`.
 
 ## Sources
 

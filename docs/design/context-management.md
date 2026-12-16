@@ -69,6 +69,8 @@ Divergences, decision by decision (`#N` is the merge-report citation):
 | 10 | Older turns' tool context is collapsed when a request is built (`keep_tool_context_turns`, #11297), so the sent prefix is rewritten every turn | Not taken as a per-request collapse: tool rounds are removed only when a trim fires and the kept turns still exceed the budget, oldest turn first, never the newest (owner decision 2026-11-30); `keep_tool_context_turns` stays the channel-cache switch | R1, R6, R8 |
 | 11 | Request-time collapse of older turns' tool context plus a ratio-scaled projection of the provider-facing size (#12506) | Not taken: same ground as #10 (the sent prefix stays append-only) and #7 (the calibration anchor, not a ratio, sizes the request); merge 2026-12 | R1, R5, R6 |
 | 12 | The delegated task text is stamped with the current date and time (#12488) | Not taken: the delegate receives the task text only (locked decision "No runtime wall-clock injection"); merge 2026-12 | R1 |
+| 13 | Turn-end summary compaction (#13123) gets an exception row in `crates/zeroclaw-runtime/AGENTS.md` (#13146) | Row not taken; #13123 itself is not upstream yet and would be a new subsystem under R7; merge 2026-12-16 | R6, R7 |
+| 14 | `[CURRENT DATE & TIME: …]` user-message prefix and its `strip_user_message_timestamp` helper (`agent/prompt.rs`, brought along by #13174) | Not taken: the fork injects no wall-clock, so there is nothing to strip; merge 2026-12-16 | R1 |
 
 **`[runtime_profiles.<alias>.context]` is the only place context policy is
 configured.** A knob that exists upstream and not here was rejected, not

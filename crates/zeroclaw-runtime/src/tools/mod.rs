@@ -15,6 +15,7 @@ pub mod cron_run;
 pub mod cron_runs;
 pub mod cron_update;
 pub mod delegate;
+mod delegate_activity;
 mod delegate_progress;
 pub mod deliver_file;
 pub mod file_read;
@@ -44,7 +45,7 @@ pub mod spawn_subagent;
 mod subprocess_memory;
 pub mod todo_write;
 pub(crate) mod undeclared_arguments;
-pub mod verifiable_intent;
+pub use zeroclaw_tools::verifiable_intent_tool as verifiable_intent;
 
 // Tool types from zeroclaw-tools (direct imports, no shims)
 pub use zeroclaw_tools::a2a_client::{
@@ -717,15 +718,7 @@ pub fn build_mcp_capability_tools(
     out
 }
 
-pub const BUILTIN_TOOL_INTEGRATIONS: &[(&str, &str)] = &[
-    ("Shell", "Terminal command execution"),
-    ("File System", "Read/write files"),
-    ("Weather", "Forecasts & conditions (wttr.in)"),
-    (
-        "Spawn SubAgent",
-        "Spawn an ephemeral SubAgent that inherits this agent's identity",
-    ),
-];
+pub use zeroclaw_providers::integrations::registry::BUILTIN_TOOL_INTEGRATIONS;
 
 pub use shell_env::ForwardedEnvironment;
 
@@ -2773,7 +2766,10 @@ fn all_tools_with_runtime_on_thread(
             ))
             .with_firecrawl_api_key_override(WebSearchTool::firecrawl_api_key_override(
                 root_config,
-            )),
+            ))
+            .with_autom_api_key_override(WebSearchTool::autom_api_key_override(root_config))
+            .with_autom_engine_override(WebSearchTool::autom_engine_override(root_config))
+            .with_sofya_api_key_override(WebSearchTool::sofya_api_key_override(root_config)),
                 security.clone(),
             ))
         );

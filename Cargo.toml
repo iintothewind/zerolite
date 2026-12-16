@@ -8,6 +8,7 @@ members = [
   "crates/zeroclaw-observability",
   "crates/zeroclaw-security",
   "crates/zeroclaw-service",
+  "crates/zeroclaw-tunnel",
   "crates/zeroclaw-i18n",
   "crates/zeroclaw-config",
   "crates/zeroclaw-context",
@@ -66,6 +67,7 @@ zeroclaw-i18n = { path = "crates/zeroclaw-i18n", version = "1.4.3" }
 zeroclaw-observability = { path = "crates/zeroclaw-observability", version = "1.4.3" }
 zeroclaw-security = { path = "crates/zeroclaw-security", version = "1.4.3" }
 zeroclaw-service = { path = "crates/zeroclaw-service", version = "1.4.3" }
+zeroclaw-tunnel = { path = "crates/zeroclaw-tunnel", version = "1.4.3" }
 zeroclaw-config = { path = "crates/zeroclaw-config", version = "1.4.3", default-features = false }
 zeroclaw-log = { path = "crates/zeroclaw-log", version = "1.4.3" }
 zeroclaw-tls = { path = "crates/zeroclaw-tls", version = "1.4.3" }
