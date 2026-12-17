@@ -1439,6 +1439,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Chat workspace (multi-agent tabs / split)
     'workspace.tablist_label': 'Open chats',
+    'workspace.switch_chat': 'Switch chat',
     'workspace.close_chat': 'Close chat',
     'workspace.open_chat': 'Open chat',
     'workspace.layout_split': 'Split view',

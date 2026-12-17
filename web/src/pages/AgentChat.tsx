@@ -1,5 +1,6 @@
 import { memo, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, useId } from 'react';
 import { Link, Navigate, useParams } from 'react-router-dom';
+import { ChatSwitcher } from '@/components/ChatSwitcher';
 import { Bot, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, FolderOpen, MoreVertical } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -960,10 +961,7 @@ export function AgentChatInner({
           which made the merge look like a no-op on empty chats). */}
       <div className="relative flex min-w-0 items-center justify-between gap-2 px-3 sm:px-4 py-2 border-b border-pc-border bg-pc-surface">
         <div className="flex min-w-0 shrink-0 sm:shrink items-center gap-1.5 sm:gap-2">
-          <Bot className="h-4 w-4 shrink-0 text-pc-accent" />
-          <span className="min-w-0 max-w-[5.5rem] sm:max-w-[12rem] truncate text-sm font-medium text-pc-text" title={agentAlias}>
-            {agentAlias}
-          </span>
+          <ChatSwitcher alias={agentAlias} />
           {operator && (
             <Link
               to={`/agent/${encodeURIComponent(agentAlias)}/workspace`}

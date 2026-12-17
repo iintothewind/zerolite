@@ -1,4 +1,4 @@
-import type { WorkspaceLayout } from '@/components/ChatTabBar';
+import type { WorkspaceLayout } from '@/components/ChatSwitcher';
 import { getActiveSessionId, newSessionId } from '@/lib/chatSessions';
 import { generateUUID } from '@/lib/uuid';
 

@@ -268,7 +268,17 @@ function renderChat(alias: string) {
   return render(`/agent/${alias}`, createElement(AgentChat), "/agent/:alias");
 }
 
-function chatTab(r: ReactTestRenderer, alias: string) {
+/** The chats are listed in the drawer of a pane's header; open the first pane's. */
+async function openSwitcher(r: ReactTestRenderer) {
+  // Already open: its list is on screen.
+  if (r.root.findAll((n) => n.type === "button" && typeof n.props.id === "string" && n.props.id.startsWith("chat-tab-")).length > 0) return;
+  const [trigger] = r.root.findAll((n) => n.type === "button" && n.props["data-chat-switcher"] === "");
+  assert.ok(trigger);
+  await act(async () => { trigger.props.onClick(); });
+}
+
+async function chatTab(r: ReactTestRenderer, alias: string) {
+  await openSwitcher(r);
   return r.root.find((n) => n.type === "button" && n.props.id === `chat-tab-${alias}`);
 }
 
@@ -289,12 +299,12 @@ test("selecting a hidden chat replaces the focused left pane and keeps the right
   const r = await renderChat("apricot");
   assertVisibleChats(r, "apricot", "birch");
 
-  await click(chatTab(r, "cedar"));
-  assert.equal(chatTab(r, "cedar").props["aria-selected"], true);
+  await click(await chatTab(r, "cedar"));
+  assert.equal((await chatTab(r, "cedar")).props["aria-selected"], true);
   assertVisibleChats(r, "cedar", "birch");
 
-  await click(chatTab(r, "birch"));
-  assert.equal(chatTab(r, "birch").props["aria-selected"], true);
+  await click(await chatTab(r, "birch"));
+  assert.equal((await chatTab(r, "birch")).props["aria-selected"], true);
   assertVisibleChats(r, "cedar", "birch");
 });
 
@@ -303,8 +313,8 @@ test("selecting a hidden chat replaces the focused right pane and keeps the left
   const r = await renderChat("birch");
   assertVisibleChats(r, "apricot", "birch");
 
-  await click(chatTab(r, "cedar"));
-  assert.equal(chatTab(r, "cedar").props["aria-selected"], true);
+  await click(await chatTab(r, "cedar"));
+  assert.equal((await chatTab(r, "cedar")).props["aria-selected"], true);
   assertVisibleChats(r, "apricot", "cedar");
 });
 
@@ -313,9 +323,11 @@ test("switching from split to tabs and back preserves both chats in order", asyn
   const r = await renderChat("cedar");
   assertVisibleChats(r, "birch", "cedar");
 
+  await openSwitcher(r);
   await click(r.root.find((n) => n.type === "button" && n.props["aria-label"] === "Tabs view"));
   assertVisibleChats(r, "cedar");
 
+  await openSwitcher(r);
   await click(r.root.find((n) => n.type === "button" && n.props["aria-label"] === "Split view"));
   assertVisibleChats(r, "birch", "cedar");
 });
@@ -323,11 +335,11 @@ test("switching from split to tabs and back preserves both chats in order", asyn
 test("opening the selected chat again restores the updated split pair", async () => {
   seedSplit("birch", ["apricot", "birch"]);
   const r = await renderChat("birch");
-  await click(chatTab(r, "cedar"));
+  await click(await chatTab(r, "cedar"));
   assertVisibleChats(r, "apricot", "cedar");
   await act(async () => { r.unmount(); });
 
   const restored = await renderChat("cedar");
-  assert.equal(chatTab(restored, "cedar").props["aria-selected"], true);
+  assert.equal((await chatTab(restored, "cedar")).props["aria-selected"], true);
   assertVisibleChats(restored, "apricot", "cedar");
 });

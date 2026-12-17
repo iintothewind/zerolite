@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AgentProvider } from '@/contexts/AgentContext';
 import { AgentChatInner, type AgentChatStatus } from '@/pages/AgentChat';
-import { ChatTabBar, type TabIndicator, type WorkspaceLayout } from '@/components/ChatTabBar';
+import {
+  ChatPaneKeyContext,
+  ChatWorkspaceContext,
+  type ChatWorkspaceControls,
+  type TabIndicator,
+  type WorkspaceLayout,
+} from '@/components/ChatSwitcher';
 import { basePath } from '@/lib/basePath';
 import {
   applySessionChange,
@@ -101,7 +107,7 @@ export interface ChatWorkspaceProps {
 /**
  * Multi-agent chat workspace.
  *
- * Renders several agent chats as tabs. EVERY open chat is mounted at all times
+ * Renders several agent chats, switched from a drawer in each chat's header. EVERY open chat is mounted at all times
  * inside its own `<AgentProvider>` (one provider = one live WebSocket). Tab and
  * layout switches change only CSS visibility (`hidden`), never the mounted set,
  * so background chats stay connected and keep streaming. A pane only unmounts —
@@ -357,29 +363,26 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
     });
   }, [tabs]);
 
+  // Handed to each pane's header (ChatSwitcher). There is no tab bar row: the
+  // agent name at the left of a chat's header becomes the drawer for these.
+  const controls = useMemo<ChatWorkspaceControls>(() => ({
+    tabs: labelledTabs,
+    activeKey: activeTab?.key ?? '',
+    indicators,
+    layout: effectiveLayout,
+    splitDisabled,
+    onSelect: selectTab,
+    onClose: closeChat,
+    onOpen: openChat,
+    onToggleLayout: toggleLayout,
+  }), [labelledTabs, activeTab, indicators, effectiveLayout, splitDisabled, selectTab, closeChat, openChat, toggleLayout]);
+
   return (
+    <ChatWorkspaceContext.Provider value={controls}>
     <div translate="no" className="notranslate flex flex-col h-full min-h-0 overflow-x-clip">
       {/* overflow-x-clip: nothing in a chat pane may give Layout's <main> a
           sideways extent. <main> is overflow-x hidden, and hidden overflow
           still scrolls when the browser reveals a focused control. */}
-      {/* Single-pane users rarely need tabs / split / "+ agent". Hide the whole
-          chrome row until a second pane exists — reclaim ~40px for messages.
-          Opening another agent via the sidebar (or deep link) adds a tab and
-          the bar reappears. */}
-      {tabs.length > 1 && (
-        <ChatTabBar
-          tabs={labelledTabs}
-          activeKey={activeTab?.key ?? ''}
-          indicators={indicators}
-          layout={effectiveLayout}
-          splitDisabled={splitDisabled}
-          onSelect={selectTab}
-          onClose={closeChat}
-          onOpen={openChat}
-          onToggleLayout={toggleLayout}
-        />
-      )}
-
       {/* Content area. Every open chat is mounted here at all times; only CSS
           visibility changes between tab/layout switches, so background sockets
           stay alive. In split layout the two visible panes share the width. */}
@@ -411,12 +414,15 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
                 reservedSessionIds={reservedByKey[tab.key]}
                 onSessionChange={onSessionChangeFor(tab.key)}
               >
-                <AgentChatInner agentAlias={tab.alias} onStatus={onStatusFor(tab.key)} />
+                <ChatPaneKeyContext.Provider value={tab.key}>
+                  <AgentChatInner agentAlias={tab.alias} onStatus={onStatusFor(tab.key)} />
+                </ChatPaneKeyContext.Provider>
               </AgentProvider>
             </div>
           );
         })}
       </div>
     </div>
+    </ChatWorkspaceContext.Provider>
   );
 }
