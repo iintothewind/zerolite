@@ -7713,7 +7713,7 @@ dependencies = [
 
 [[package]]
 name = "runtime-composition-consumer"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -11698,7 +11698,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "cargo_metadata",
@@ -11795,7 +11795,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -11867,7 +11867,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-api"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -11912,7 +11912,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-channels"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -12003,14 +12003,14 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-commands"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "zeroclaw-config"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12059,7 +12059,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-context"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -12067,7 +12067,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-dist"
-version = "1.4.4"
+version = "1.4.5"
 
 [[package]]
 name = "zeroclaw-egress-plugin-fixture"
@@ -12079,7 +12079,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-eval"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12096,7 +12096,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-gateway"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12162,7 +12162,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-hardware"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12186,7 +12186,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-i18n"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "directories",
  "fluent",
@@ -12200,7 +12200,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-infra"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "chardetng",
@@ -12227,7 +12227,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-log"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -12249,7 +12249,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-log-attribution-macro-consumer"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "zeroclaw-log",
  "zeroclaw-log-attribution-macro-support",
@@ -12257,14 +12257,14 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-log-attribution-macro-support"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "zeroclaw-api",
 ]
 
 [[package]]
 name = "zeroclaw-macros"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -12273,7 +12273,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-memory"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12309,7 +12309,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-observability"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12341,7 +12341,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-plugins"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12384,7 +12384,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-providers"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12430,7 +12430,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-relay-proto"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -12438,7 +12438,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-rpc-client"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -12449,7 +12449,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-rpc-proto"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "schemars",
  "serde",
@@ -12461,7 +12461,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-runtime"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12545,7 +12545,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-security"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12585,7 +12585,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-service"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "cap-std",
@@ -12605,7 +12605,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-sop-graph"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "schemars",
  "serde",
@@ -12615,7 +12615,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-spawn"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "serde_json",
  "tokio",
@@ -12626,7 +12626,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-tls"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "chacha20poly1305 0.11.0",
@@ -12649,7 +12649,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-tool-call-parser"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "regex",
  "serde",
@@ -12719,7 +12719,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-tools"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "async-imap",
@@ -12783,7 +12783,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-tunnel"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12798,7 +12798,7 @@ dependencies = [
 
 [[package]]
 name = "zerocode"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -12903,7 +12903,7 @@ dependencies = [
 
 [[package]]
 name = "zerorelay"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
