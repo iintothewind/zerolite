@@ -4652,6 +4652,11 @@ pub struct AliasedAgentConfig {
     #[tab(Bundles)]
     #[serde(default)]
     pub acp_enable_mcp: bool,
+    /// Frames of canvas history this agent keeps on disk, across all of its
+    /// canvases. Unset: `[canvas] history_frames`. Clamped to 20..=1000.
+    #[tab(General)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_history_frames: Option<u32>,
     /// Cron job aliases. Each entry references `cron[key]`, a declarative
     /// scheduled job invoked by the scheduler on its configured trigger.
     /// When the cron fires, this agent is the actor that executes the job.
@@ -4793,6 +4798,7 @@ impl Default for AliasedAgentConfig {
             knowledge_bundles: Vec::new(),
             mcp_bundles: Vec::new(),
             acp_enable_mcp: false,
+            canvas_history_frames: None,
             cron_jobs: Vec::new(),
             tts_provider: crate::providers::TtsProviderRef::default(),
             transcription_provider: crate::providers::TranscriptionProviderRef::default(),
@@ -5590,6 +5596,27 @@ impl Config {
                 ));
             }
         }
+    }
+
+    /// Frames of canvas history `agent_alias` keeps: its own
+    /// `canvas_history_frames`, else `[canvas] history_frames`, clamped to
+    /// [`MIN_CANVAS_HISTORY_FRAMES`]..=[`MAX_CANVAS_HISTORY_FRAMES`].
+    #[must_use]
+    pub fn canvas_history_frames(&self, agent_alias: &str) -> u32 {
+        self.agents
+            .get(agent_alias)
+            .and_then(|agent| agent.canvas_history_frames)
+            .unwrap_or(self.canvas.history_frames)
+            .clamp(MIN_CANVAS_HISTORY_FRAMES, MAX_CANVAS_HISTORY_FRAMES)
+    }
+
+    /// The canvas history database of an agent:
+    /// `<agent workspace>/canvas/canvas.db`.
+    #[must_use]
+    pub fn canvas_history_db(&self, agent_alias: &str) -> std::path::PathBuf {
+        self.agent_workspace_dir(agent_alias)
+            .join("canvas")
+            .join("canvas.db")
     }
 
     /// Resolve the per-agent workspace directory for `alias`.
@@ -9600,7 +9627,7 @@ fn default_allowed_domains_star() -> Vec<String> {
 /// Live Canvas configuration (`[canvas]` section).
 ///
 /// Canvas pages run in a sandboxed frame in the dashboard user's browser.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "canvas"]
 pub struct CanvasConfig {
@@ -9611,6 +9638,32 @@ pub struct CanvasConfig {
     /// can reach, including its local network, outside `web_fetch` rules.
     #[serde(default)]
     pub allow_network: bool,
+    /// Frames of canvas history each agent keeps on disk, counted across all
+    /// of its canvases; the oldest go first. Default 200, clamped to
+    /// 20..=1000. `[agents.<alias>] canvas_history_frames` overrides it for
+    /// one agent.
+    #[serde(default = "default_canvas_history_frames")]
+    pub history_frames: u32,
+}
+
+/// Default of `[canvas] history_frames`.
+pub const DEFAULT_CANVAS_HISTORY_FRAMES: u32 = 200;
+/// Fewest frames of canvas history an agent may keep.
+pub const MIN_CANVAS_HISTORY_FRAMES: u32 = 20;
+/// Most frames of canvas history an agent may keep.
+pub const MAX_CANVAS_HISTORY_FRAMES: u32 = 1000;
+
+fn default_canvas_history_frames() -> u32 {
+    DEFAULT_CANVAS_HISTORY_FRAMES
+}
+
+impl Default for CanvasConfig {
+    fn default() -> Self {
+        Self {
+            allow_network: false,
+            history_frames: DEFAULT_CANVAS_HISTORY_FRAMES,
+        }
+    }
 }
 
 // ── Web fetch ────────────────────────────────────────────────────

@@ -2352,7 +2352,7 @@ fn all_tools_with_runtime_on_thread(
     register_tool!("weather", Arc::new(WeatherTool::new()));
     register_tool!("canvas", {
         let mut canvas = CanvasTool::new(canvas_store.unwrap_or_default())
-            .with_default_canvas(agent_alias)
+            .with_agent(agent_alias)
             .with_screenshot_dir(workspace_dir.join("canvas_screenshots"))
             .with_policy(security.clone());
         // http(s) image references are fetched under the web_fetch rules;
@@ -2371,7 +2371,7 @@ fn all_tools_with_runtime_on_thread(
         {
             canvas = canvas.with_image_fetcher(Arc::new(fetcher));
         }
-        Arc::new(canvas)
+        Arc::new(canvas.register_inliner())
     });
     register_tool!("TodoWrite", Arc::new(TodoWriteTool::new()));
 

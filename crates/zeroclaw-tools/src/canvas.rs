@@ -21,13 +21,14 @@ use zeroclaw_api::media::{MarkerKind, RenderedMarker};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 
+use crate::canvas_archive::{CanvasArchive, FrameMeta, StoredFrame, canvas_owner, preview};
 use crate::canvas_images::{ImageInliner, read_permitted_file};
 use crate::image_info::ImageInfoTool;
 use crate::web_fetch::WebFetchTool;
 
-/// Maximum authored source per canvas frame (2 MB), from `content` or
+/// Maximum authored source per canvas frame (10 MB), from `content` or
 /// `content_path`. Big enough to inline a script library such as p5.js.
-pub const MAX_CONTENT_SIZE: usize = 2 * 1024 * 1024;
+pub const MAX_CONTENT_SIZE: usize = 10 * 1024 * 1024;
 
 /// Most of a frame's source `snapshot` hands back to the model (256 KB); the
 /// rest is cut and the total size reported.
@@ -304,9 +305,15 @@ impl CanvasEntry {
         }
     }
 
-    /// Make `frame` current, record it in history and broadcast it.
-    fn push(&mut self, frame: CanvasFrame) {
+    /// Make `frame` current, record it in the in-memory history unless the
+    /// canvas's history is kept on disk, and broadcast it.
+    fn push(&mut self, frame: CanvasFrame, keep_history: bool) {
         self.current = Some(frame.clone());
+        if !keep_history {
+            self.history.clear();
+            let _ = self.tx.send(CanvasEvent::Frame(frame));
+            return;
+        }
         self.history.push(frame.clone());
         if self.history.len() > MAX_HISTORY_FRAMES {
             let excess = self.history.len() - MAX_HISTORY_FRAMES;
@@ -517,10 +524,39 @@ pub fn decode_screenshot(payload: &str) -> Result<CanvasImage, String> {
 
 /// Shared canvas store — holds all active canvases.
 /// Thread-safe and cheaply cloneable (wraps `Arc`).
+///
+/// With an archive set ([`Self::set_archive`]), the history of every canvas
+/// whose owner has one is kept on disk instead of in memory, and a canvas not
+/// in memory is loaded from it on first use ([`Self::ensure_loaded`]).
 #[derive(Clone)]
 pub struct CanvasStore {
     inner: Arc<RwLock<HashMap<String, CanvasEntry>>>,
     pending: PendingMap,
+    archive: Arc<RwLock<Option<Arc<CanvasArchive>>>>,
+    /// Each agent's image inliner, used to show its stored frames again.
+    inliners: Arc<RwLock<HashMap<String, Arc<ImageInliner>>>>,
+}
+
+/// One frame of a canvas history list: its metadata, not its content.
+pub type CanvasFrameMeta = FrameMeta;
+
+fn meta_of(frame: &CanvasFrame) -> FrameMeta {
+    FrameMeta {
+        frame_id: frame.frame_id.clone(),
+        content_type: frame.content_type.clone(),
+        timestamp: frame.timestamp.clone(),
+        bytes: frame.authored().len(),
+        preview: preview(frame.authored()),
+    }
+}
+
+fn stored_of(frame: &CanvasFrame) -> StoredFrame {
+    StoredFrame {
+        frame_id: frame.frame_id.clone(),
+        content_type: frame.content_type.clone(),
+        timestamp: frame.timestamp.clone(),
+        source: frame.authored().to_string(),
+    }
 }
 
 impl Default for CanvasStore {
@@ -534,7 +570,185 @@ impl CanvasStore {
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
             pending: Arc::new(Mutex::new(HashMap::new())),
+            archive: Arc::new(RwLock::new(None)),
+            inliners: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Whether an archive is set.
+    pub fn has_archive(&self) -> bool {
+        self.archive.read().is_some()
+    }
+
+    /// Keep canvas history on disk through `archive` (or stop, with `None`).
+    pub fn set_archive(&self, archive: Option<Arc<CanvasArchive>>) {
+        *self.archive.write() = archive;
+    }
+
+    /// Let stored frames of `owner`'s canvases be shown with its images
+    /// inlined again.
+    pub fn register_inliner(&self, owner: &str, inliner: Arc<ImageInliner>) {
+        self.inliners.write().insert(owner.to_string(), inliner);
+    }
+
+    /// The archive that keeps the history of `canvas_id`, if any.
+    fn archive_for(&self, canvas_id: &str) -> Option<Arc<CanvasArchive>> {
+        let archive = self.archive.read().clone()?;
+        archive.target_for(canvas_id).is_some().then_some(archive)
+    }
+
+    /// Record a published frame in the archive of its canvas, if any.
+    fn archive_frame(&self, canvas_id: &str, frame: &CanvasFrame) {
+        if let Some(archive) = self.archive_for(canvas_id) {
+            archive.append(canvas_id, stored_of(frame));
+        }
+    }
+
+    /// `frame` as a viewer gets it: its images inlined by the owner's inliner
+    /// when one is registered, else its source as stored.
+    async fn rehydrate(&self, canvas_id: &str, stored: StoredFrame) -> CanvasFrame {
+        let inliner = self.inliners.read().get(canvas_owner(canvas_id)).cloned();
+        let content = match inliner {
+            Some(inliner) => {
+                inliner
+                    .inline(&stored.content_type, &stored.source)
+                    .await
+                    .content
+            }
+            None => stored.source.clone(),
+        };
+        CanvasFrame {
+            source: (content != stored.source).then_some(stored.source),
+            frame_id: stored.frame_id,
+            content_type: stored.content_type,
+            content,
+            timestamp: stored.timestamp,
+        }
+    }
+
+    /// Load the latest stored frame of `canvas_id` when the canvas has no
+    /// frame in memory (after a restart, or after it was dropped).
+    pub async fn ensure_loaded(&self, canvas_id: &str) {
+        if self.snapshot(canvas_id).is_some() {
+            return;
+        }
+        let Some(archive) = self.archive_for(canvas_id) else {
+            return;
+        };
+        let id = canvas_id.to_string();
+        let loaded = tokio::task::spawn_blocking(move || {
+            archive.flush();
+            archive.latest(&id)
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some((stored, title)) = loaded else {
+            return;
+        };
+        let frame = self.rehydrate(canvas_id, stored).await;
+        let mut store = self.inner.write();
+        Self::prune_unused_empty_locked(&mut store);
+        if !store.contains_key(canvas_id) && store.len() >= MAX_CANVAS_COUNT {
+            return;
+        }
+        let entry = store
+            .entry(canvas_id.to_string())
+            .or_insert_with(CanvasEntry::new);
+        // A frame published while this one loaded is newer: keep it.
+        if entry.current.is_none() {
+            entry.current = Some(frame.clone());
+            if entry.title.is_none() {
+                entry.title = title;
+            }
+            let _ = entry.tx.send(CanvasEvent::Frame(frame));
+        }
+    }
+
+    /// The history of `canvas_id`, oldest first, without frame content: from
+    /// the archive when it keeps this canvas, else from memory.
+    pub async fn history_meta(&self, canvas_id: &str) -> Vec<FrameMeta> {
+        match self.archive_for(canvas_id) {
+            Some(archive) => {
+                let id = canvas_id.to_string();
+                tokio::task::spawn_blocking(move || {
+                    archive.flush();
+                    archive.history(&id)
+                })
+                .await
+                .unwrap_or_default()
+            }
+            None => self.history(canvas_id).iter().map(meta_of).collect(),
+        }
+    }
+
+    /// One frame of `canvas_id` by id, ready to show.
+    pub async fn frame(&self, canvas_id: &str, frame_id: &str) -> Option<CanvasFrame> {
+        {
+            let store = self.inner.read();
+            if let Some(entry) = store.get(canvas_id) {
+                let in_memory = entry
+                    .current
+                    .iter()
+                    .chain(entry.history.iter())
+                    .find(|frame| frame.frame_id == frame_id);
+                if let Some(frame) = in_memory {
+                    return Some(frame.clone());
+                }
+            }
+        }
+        let archive = self.archive_for(canvas_id)?;
+        let (id, wanted) = (canvas_id.to_string(), frame_id.to_string());
+        let stored = tokio::task::spawn_blocking(move || {
+            archive.flush();
+            archive.frame(&id, &wanted)
+        })
+        .await
+        .ok()
+        .flatten()?;
+        Some(self.rehydrate(canvas_id, stored).await)
+    }
+
+    /// Every canvas in memory or on disk, with `owner`'s only when given,
+    /// sorted by id.
+    pub async fn list_all(&self, owner: Option<&str>) -> Vec<CanvasInfo> {
+        let mut infos = self.list_info();
+        // Release the lock before awaiting.
+        let archive = self.archive.read().clone();
+        if let Some(archive) = archive {
+            let owners: Vec<String> = match owner {
+                Some(owner) => vec![owner.to_string()],
+                None => archive.owners(),
+            };
+            let stored = tokio::task::spawn_blocking(move || {
+                archive.flush();
+                owners
+                    .iter()
+                    .flat_map(|owner| archive.canvases(owner))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            for canvas in stored {
+                if infos.iter().any(|info| info.canvas_id == canvas.canvas_id) {
+                    continue;
+                }
+                infos.push(CanvasInfo {
+                    canvas_id: canvas.canvas_id,
+                    title: canvas.title,
+                    content_type: Some(canvas.latest.content_type),
+                    bytes: canvas.latest.bytes,
+                    frame_id: Some(canvas.latest.frame_id),
+                    updated_at: Some(canvas.latest.timestamp),
+                    viewers: 0,
+                });
+            }
+        }
+        if let Some(owner) = owner {
+            infos.retain(|info| canvas_owner(&info.canvas_id) == owner);
+        }
+        infos.sort_by(|a, b| a.canvas_id.cmp(&b.canvas_id));
+        infos
     }
 
     /// Push a new frame to a canvas. Creates the canvas if it does not exist.
@@ -545,21 +759,7 @@ impl CanvasStore {
         content_type: &str,
         content: &str,
     ) -> Option<CanvasFrame> {
-        let frame = new_frame(content_type, content);
-
-        let mut store = self.inner.write();
-        Self::prune_unused_empty_locked(&mut store);
-
-        // Enforce canvas count limit for new canvases.
-        if !store.contains_key(canvas_id) && store.len() >= MAX_CANVAS_COUNT {
-            return None;
-        }
-
-        store
-            .entry(canvas_id.to_string())
-            .or_insert_with(CanvasEntry::new)
-            .push(frame.clone());
-        Some(frame)
+        self.render_frame(canvas_id, new_frame(content_type, content))
     }
 
     /// Replace exact snippets of the current frame's source and publish the
@@ -569,27 +769,37 @@ impl CanvasStore {
         if edits.is_empty() {
             return Err(PatchError::NoEdits);
         }
-        let mut store = self.inner.write();
-        let entry = store.get_mut(canvas_id).ok_or(PatchError::Empty)?;
-        let current = entry.current.as_ref().ok_or(PatchError::Empty)?;
-        let content = apply_edits(&current.content, edits)?;
-        let frame = new_frame(&current.content_type, &content);
-        entry.push(frame.clone());
+        let keep_history = self.archive_for(canvas_id).is_none();
+        let frame = {
+            let mut store = self.inner.write();
+            let entry = store.get_mut(canvas_id).ok_or(PatchError::Empty)?;
+            let current = entry.current.as_ref().ok_or(PatchError::Empty)?;
+            let content = apply_edits(&current.content, edits)?;
+            let frame = new_frame(&current.content_type, &content);
+            entry.push(frame.clone(), keep_history);
+            frame
+        };
+        self.archive_frame(canvas_id, &frame);
         Ok(frame)
     }
 
     /// Publish `frame` like [`Self::render`]. Returns `None` if the maximum
     /// canvas count has been reached and this is a new canvas.
     pub fn render_frame(&self, canvas_id: &str, frame: CanvasFrame) -> Option<CanvasFrame> {
-        let mut store = self.inner.write();
-        Self::prune_unused_empty_locked(&mut store);
-        if !store.contains_key(canvas_id) && store.len() >= MAX_CANVAS_COUNT {
-            return None;
+        let keep_history = self.archive_for(canvas_id).is_none();
+        {
+            let mut store = self.inner.write();
+            Self::prune_unused_empty_locked(&mut store);
+            // Enforce canvas count limit for new canvases.
+            if !store.contains_key(canvas_id) && store.len() >= MAX_CANVAS_COUNT {
+                return None;
+            }
+            store
+                .entry(canvas_id.to_string())
+                .or_insert_with(CanvasEntry::new)
+                .push(frame.clone(), keep_history);
         }
-        store
-            .entry(canvas_id.to_string())
-            .or_insert_with(CanvasEntry::new)
-            .push(frame.clone());
+        self.archive_frame(canvas_id, &frame);
         Some(frame)
     }
 
@@ -601,21 +811,29 @@ impl CanvasStore {
         base_frame_id: &str,
         frame: CanvasFrame,
     ) -> Result<CanvasFrame, PatchError> {
-        let mut store = self.inner.write();
-        let entry = store.get_mut(canvas_id).ok_or(PatchError::Changed)?;
-        match &entry.current {
-            Some(current) if current.frame_id == base_frame_id => {}
-            _ => return Err(PatchError::Changed),
+        let keep_history = self.archive_for(canvas_id).is_none();
+        {
+            let mut store = self.inner.write();
+            let entry = store.get_mut(canvas_id).ok_or(PatchError::Changed)?;
+            match &entry.current {
+                Some(current) if current.frame_id == base_frame_id => {}
+                _ => return Err(PatchError::Changed),
+            }
+            entry.push(frame.clone(), keep_history);
         }
-        entry.push(frame.clone());
+        self.archive_frame(canvas_id, &frame);
         Ok(frame)
     }
 
     /// Name a canvas for `list`; an empty title removes it.
     pub fn set_title(&self, canvas_id: &str, title: &str) {
         let title = title.trim();
+        let title = (!title.is_empty()).then(|| truncate_chars(title.to_string(), 120));
         if let Some(entry) = self.inner.write().get_mut(canvas_id) {
-            entry.title = (!title.is_empty()).then(|| truncate_chars(title.to_string(), 120));
+            entry.title = title.clone();
+        }
+        if let Some(archive) = self.archive_for(canvas_id) {
+            archive.set_title(canvas_id, title);
         }
     }
 
@@ -659,6 +877,9 @@ impl CanvasStore {
     /// When the canvas has no remaining viewers, the empty entry is removed so it
     /// no longer occupies a slot toward the maximum canvas count.
     pub fn clear(&self, canvas_id: &str) -> bool {
+        if let Some(archive) = self.archive_for(canvas_id) {
+            archive.clear(canvas_id);
+        }
         let mut store = self.inner.write();
         let Some(entry) = store.get_mut(canvas_id) else {
             return false;
@@ -874,10 +1095,12 @@ fn success(text: impl Into<String>) -> ToolResult {
 pub struct CanvasTool {
     store: CanvasStore,
     default_canvas_id: String,
+    /// The agent whose canvases this tool works on; `None` works on any id.
+    owner: Option<String>,
     screenshot_dir: Option<PathBuf>,
     policy: Option<Arc<SecurityPolicy>>,
     image_fetcher: Option<Arc<WebFetchTool>>,
-    inliner: ImageInliner,
+    inliner: Arc<ImageInliner>,
 }
 
 impl CanvasTool {
@@ -885,11 +1108,56 @@ impl CanvasTool {
         Self {
             store,
             default_canvas_id: FALLBACK_CANVAS_ID.to_string(),
+            owner: None,
             screenshot_dir: None,
             policy: None,
             image_fetcher: None,
-            inliner: ImageInliner::new(None, None),
+            inliner: Arc::new(ImageInliner::new(None, None)),
         }
+    }
+
+    /// Work on `agent_alias`'s canvases only: its own canvas `<alias>` is the
+    /// default, and any other name becomes `<alias>:<name>`.
+    #[must_use]
+    pub fn with_agent(mut self, agent_alias: &str) -> Self {
+        let alias = agent_alias.trim();
+        if !alias.is_empty() {
+            self.default_canvas_id = alias.to_string();
+            self.owner = Some(alias.to_string());
+        }
+        self
+    }
+
+    /// Let the store show this agent's stored frames with images inlined by
+    /// this tool's rules. Call it after the policy and fetcher are set.
+    #[must_use]
+    pub fn register_inliner(self) -> Self {
+        if let Some(owner) = &self.owner {
+            self.store.register_inliner(owner, self.inliner.clone());
+        }
+        self
+    }
+
+    /// The store id of the canvas a call names: within this agent's
+    /// namespace when the tool has one.
+    fn canvas_id(&self, requested: Option<&str>) -> Result<String, String> {
+        let Some(requested) = requested.map(str::trim).filter(|id| !id.is_empty()) else {
+            return Ok(self.default_canvas_id.clone());
+        };
+        let Some(owner) = &self.owner else {
+            return Ok(requested.to_string());
+        };
+        if requested == owner || (requested.contains(':') && canvas_owner(requested) == owner) {
+            return Ok(requested.to_string());
+        }
+        if requested.contains(':') {
+            return Err(format!(
+                "Canvas '{requested}' belongs to agent '{}'; this agent can only use its own \
+                 canvases ('{owner}' or '{owner}:<name>').",
+                canvas_owner(requested)
+            ));
+        }
+        Ok(format!("{owner}:{requested}"))
     }
 
     /// Canvas used when a call names none (the agent's own canvas).
@@ -917,7 +1185,10 @@ impl CanvasTool {
     #[must_use]
     pub fn with_policy(mut self, policy: Arc<SecurityPolicy>) -> Self {
         self.policy = Some(policy);
-        self.inliner = ImageInliner::new(self.policy.clone(), self.image_fetcher.clone());
+        self.inliner = Arc::new(ImageInliner::new(
+            self.policy.clone(),
+            self.image_fetcher.clone(),
+        ));
         self
     }
 
@@ -926,7 +1197,10 @@ impl CanvasTool {
     #[must_use]
     pub fn with_image_fetcher(mut self, fetcher: Arc<WebFetchTool>) -> Self {
         self.image_fetcher = Some(fetcher);
-        self.inliner = ImageInliner::new(self.policy.clone(), self.image_fetcher.clone());
+        self.inliner = Arc::new(ImageInliner::new(
+            self.policy.clone(),
+            self.image_fetcher.clone(),
+        ));
         self
     }
 
@@ -938,6 +1212,11 @@ impl CanvasTool {
                     .list_info()
                     .into_iter()
                     .filter(|info| info.viewers > 0)
+                    .filter(|info| {
+                        self.owner
+                            .as_deref()
+                            .is_none_or(|owner| canvas_owner(&info.canvas_id) == owner)
+                    })
                     .map(|info| info.canvas_id)
                     .collect();
                 let open = if watched.is_empty() {
@@ -1270,9 +1549,10 @@ impl Tool for CanvasTool {
          Never build or paste base64 yourself. Scripts: inline <script> always runs; \
          <script src=\"https://...\"> (e.g. a CDN library) and fetch() work only when the operator \
          set [canvas] allow_network = true. If a library does not load, put it in the page \
-         itself (download it, then render with content_path; up to 2 MB). eval and screenshot \
+         itself (download it, then render with content_path; up to 10 MB). eval and screenshot \
          need the user's Canvas window open on that canvas. canvas_id defaults to this agent's \
-         own canvas."
+         own canvas; any other name is another canvas of this agent. Canvases and their \
+         history survive restarts."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -1360,12 +1640,14 @@ impl Tool for CanvasTool {
             )));
         };
 
-        let canvas_id = args
-            .get("canvas_id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .unwrap_or(&self.default_canvas_id);
+        let canvas_id = match self.canvas_id(args.get("canvas_id").and_then(|v| v.as_str())) {
+            Ok(id) => id,
+            Err(error) => return Ok(failure(error)),
+        };
+        let canvas_id = canvas_id.as_str();
+        if action != "list" {
+            self.store.ensure_loaded(canvas_id).await;
+        }
 
         let result = match action {
             "render" => self.render(canvas_id, &args).await,
@@ -1414,7 +1696,7 @@ impl Tool for CanvasTool {
             },
 
             "list" => {
-                let infos = self.store.list_info();
+                let infos = self.store.list_all(self.owner.as_deref()).await;
                 if infos.is_empty() {
                     success("No canvases have content or an open window.")
                 } else {
@@ -2403,5 +2685,153 @@ mod tests {
             store.render("test", "text", &big);
         }
         assert_eq!(store.history("test").len(), 2);
+    }
+
+    struct AgentDirs(PathBuf);
+
+    impl crate::canvas_archive::ArchiveResolver for AgentDirs {
+        fn target(&self, owner: &str) -> Option<crate::canvas_archive::ArchiveTarget> {
+            matches!(owner, "zero" | "ivar").then(|| crate::canvas_archive::ArchiveTarget {
+                db_path: self.0.join(owner).join("canvas.db"),
+                max_frames: 200,
+            })
+        }
+        fn owners(&self) -> Vec<String> {
+            vec!["ivar".into(), "zero".into()]
+        }
+    }
+
+    /// Wait for `store`'s queued writes, as a restarted gateway would find them.
+    fn settle(store: &CanvasStore) {
+        store.archive.read().clone().unwrap().flush();
+    }
+
+    fn archived_store(dir: &std::path::Path) -> CanvasStore {
+        let store = CanvasStore::new();
+        store.set_archive(CanvasArchive::start(Arc::new(AgentDirs(dir.to_path_buf()))));
+        store
+    }
+
+    #[tokio::test]
+    async fn archived_history_survives_a_new_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = archived_store(dir.path());
+        let one = first.render("zero", "html", "<p>one</p>").unwrap();
+        let two = first.render("zero", "html", "<p>two</p>").unwrap();
+        first.set_title("zero", "Mine");
+        // Kept on disk, not in memory.
+        assert!(first.history("zero").is_empty());
+        let ids: Vec<String> = first
+            .history_meta("zero")
+            .await
+            .into_iter()
+            .map(|m| m.frame_id)
+            .collect();
+        assert_eq!(ids, [one.frame_id.clone(), two.frame_id.clone()]);
+
+        // A restarted gateway: nothing in memory until the canvas is used.
+        let second = archived_store(dir.path());
+        assert!(second.snapshot("zero").is_none());
+        second.ensure_loaded("zero").await;
+        let current = second.snapshot("zero").unwrap();
+        assert_eq!(current.frame_id, two.frame_id);
+        assert_eq!(current.content, "<p>two</p>");
+        assert_eq!(second.list_info()[0].title.as_deref(), Some("Mine"));
+        let earlier = second.frame("zero", &one.frame_id).await.unwrap();
+        assert_eq!(earlier.content, "<p>one</p>");
+        assert_eq!(second.history_meta("zero").await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn clear_removes_the_stored_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = archived_store(dir.path());
+        store.render("zero", "html", "<p>one</p>");
+        assert!(store.clear("zero"));
+        assert!(store.history_meta("zero").await.is_empty());
+        settle(&store);
+        let restarted = archived_store(dir.path());
+        restarted.ensure_loaded("zero").await;
+        assert!(restarted.snapshot("zero").is_none());
+    }
+
+    #[tokio::test]
+    async fn canvases_of_unknown_owners_keep_history_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = archived_store(dir.path());
+        store.render("default", "html", "a");
+        store.render("default", "html", "b");
+        assert_eq!(store.history("default").len(), 2);
+        assert_eq!(store.history_meta("default").await.len(), 2);
+        assert!(!dir.path().join("default").exists());
+    }
+
+    #[tokio::test]
+    async fn list_all_includes_stored_canvases_and_filters_by_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = archived_store(dir.path());
+        first.render("zero:notes", "markdown", "# n");
+        first.render("ivar", "html", "<p>i</p>");
+        settle(&first);
+        let second = archived_store(dir.path());
+        let all: Vec<String> = second
+            .list_all(None)
+            .await
+            .into_iter()
+            .map(|i| i.canvas_id)
+            .collect();
+        assert_eq!(all, ["ivar", "zero:notes"]);
+        let mine = second.list_all(Some("zero")).await;
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].content_type.as_deref(), Some("markdown"));
+    }
+
+    #[tokio::test]
+    async fn an_agent_tool_works_only_on_its_own_canvases() {
+        let store = CanvasStore::new();
+        let tool = CanvasTool::new(store.clone()).with_agent("zero");
+        let render = |id: Option<&str>| {
+            let mut args = json!({"action": "render", "content": "<p>x</p>"});
+            if let Some(id) = id {
+                args["canvas_id"] = json!(id);
+            }
+            args
+        };
+        assert!(tool.execute(render(None)).await.unwrap().success);
+        assert!(store.snapshot("zero").is_some());
+        assert!(tool.execute(render(Some("notes"))).await.unwrap().success);
+        assert!(store.snapshot("zero:notes").is_some());
+        assert!(
+            tool.execute(render(Some("zero:plan")))
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(store.snapshot("zero:plan").is_some());
+
+        let refused = tool.execute(render(Some("ivar:notes"))).await.unwrap();
+        assert!(!refused.success);
+        assert!(refused.error.unwrap().contains("belongs to agent 'ivar'"));
+        assert!(store.snapshot("ivar:notes").is_none());
+
+        store.render("ivar", "html", "<p>theirs</p>");
+        let listed = tool.execute(json!({"action": "list"})).await.unwrap();
+        let text = listed.output.to_string();
+        assert!(text.contains("zero:notes"));
+        assert!(!text.contains("theirs") && !text.contains("\"ivar\""));
+    }
+
+    #[tokio::test]
+    async fn a_stored_frame_without_an_inliner_shows_its_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = archived_store(dir.path());
+        first.render("zero", "html", "<img src=\"/no/such/file.png\">");
+        settle(&first);
+        let second = archived_store(dir.path());
+        // No inliner registered: the stored source is shown as is.
+        second.ensure_loaded("zero").await;
+        let frame = second.snapshot("zero").unwrap();
+        assert_eq!(frame.content, "<img src=\"/no/such/file.png\">");
+        assert_eq!(frame.authored(), frame.content);
     }
 }

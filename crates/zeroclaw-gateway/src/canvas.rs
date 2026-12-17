@@ -12,6 +12,36 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use zeroclaw_tools::canvas_archive::{ArchiveResolver, ArchiveTarget};
+
+/// Keeps each configured agent's canvas history in its workspace
+/// (`<workspace>/canvas/canvas.db`), sized by `[canvas] history_frames` and
+/// the agent's `canvas_history_frames`, read from the live config at each use.
+pub struct ConfigArchiveResolver {
+    config: zeroclaw_config::live::LiveConfigHandle,
+}
+
+impl ConfigArchiveResolver {
+    pub fn new(config: zeroclaw_config::live::LiveConfigHandle) -> Self {
+        Self { config }
+    }
+}
+
+impl ArchiveResolver for ConfigArchiveResolver {
+    fn target(&self, owner: &str) -> Option<ArchiveTarget> {
+        let config = self.config.read();
+        config.agents.contains_key(owner).then(|| ArchiveTarget {
+            db_path: config.canvas_history_db(owner),
+            max_frames: config.canvas_history_frames(owner) as usize,
+        })
+    }
+
+    fn owners(&self) -> Vec<String> {
+        let mut owners: Vec<String> = self.config.read().agents.keys().cloned().collect();
+        owners.sort();
+        owners
+    }
+}
 
 /// POST /api/canvas/:id request body.
 #[derive(Deserialize)]
@@ -95,7 +125,14 @@ pub async fn handle_canvas_list(
         return e.into_response();
     }
 
-    let ids = state.canvas_store.list();
+    let ids: Vec<String> = state
+        .canvas_store
+        .list_all(None)
+        .await
+        .into_iter()
+        .filter(|info| info.content_type.is_some())
+        .map(|info| info.canvas_id)
+        .collect();
     Json(serde_json::json!({ "canvases": ids })).into_response()
 }
 
@@ -109,6 +146,7 @@ pub async fn handle_canvas_get(
         return e.into_response();
     }
 
+    state.canvas_store.ensure_loaded(&id).await;
     match state.canvas_store.snapshot(&id) {
         Some(frame) => Json(serde_json::json!({
             "canvas_id": id,
@@ -123,7 +161,9 @@ pub async fn handle_canvas_get(
     }
 }
 
-/// GET /api/canvas/:id/history — get canvas frame history.
+/// GET /api/canvas/:id/history — the canvas's frame history, oldest first:
+/// each frame's id, content type, time, size and a short preview, without
+/// its content (`GET /api/canvas/:id/frames/:frame_id` returns one frame).
 pub async fn handle_canvas_history(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -133,12 +173,38 @@ pub async fn handle_canvas_history(
         return e.into_response();
     }
 
-    let history = state.canvas_store.history(&id);
+    let history = state.canvas_store.history_meta(&id).await;
     Json(serde_json::json!({
         "canvas_id": id,
         "frames": history,
     }))
     .into_response()
+}
+
+/// GET /api/canvas/:id/frames/:frame_id — one frame of the canvas history.
+pub async fn handle_canvas_frame(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, frame_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers) {
+        return e.into_response();
+    }
+
+    match state.canvas_store.frame(&id, &frame_id).await {
+        Some(frame) => Json(serde_json::json!({
+            "canvas_id": id,
+            "frame": frame,
+        }))
+        .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("Frame '{frame_id}' of canvas '{id}' not found")
+            })),
+        )
+            .into_response(),
+    }
 }
 
 /// POST /api/canvas/:id — push content to a canvas.
@@ -306,6 +372,8 @@ async fn handle_canvas_socket(
     // Initial frames share the live feed's cancellation path so a stalled
     // first send cannot hold the session watch after sign-out or reload.
     let forward = async {
+        // A canvas kept on disk shows its latest frame after a restart.
+        state.canvas_store.ensure_loaded(&canvas_id).await;
         // Subscribe to canvas updates
         let mut rx = match state.canvas_store.subscribe(&canvas_id) {
             Some(rx) => rx,

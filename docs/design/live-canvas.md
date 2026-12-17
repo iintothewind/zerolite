@@ -19,11 +19,16 @@ rendered.
   The entry stays highlighted while that window is open (BroadcastChannel
   `open`/`closed`/`ping`). When the browser blocks the pop-up, the canvas
   opens in the same tab with a banner that says why.
-- **R2: Each agent has its own canvas by default.** `CanvasTool` uses the
-  agent alias as its default `canvas_id` (`with_default_canvas`, wired in
-  `all_tools_with_runtime_on_thread`). The canvas window opens the canvas of
-  the chat page you are on, otherwise the one used last, and has a dropdown
-  to switch canvases.
+- **R2: Each agent has its own canvases.** A canvas id names its owner:
+  `<alias>` is the agent's own canvas, `<alias>:<name>` another canvas of it
+  (`canvas_archive::canvas_owner`). `CanvasTool::with_agent` (wired in
+  `all_tools_with_runtime_on_thread`) makes the alias the default
+  `canvas_id`, turns any other name into `<alias>:<name>`, refuses another
+  agent's `other:<name>`, and limits `list` and the "windows are open on"
+  hint to the agent's own canvases. The gateway REST and WebSocket routes
+  take the full id, so their owner is the id's prefix. The canvas window
+  opens the canvas of the chat page you are on, otherwise the one used last,
+  and has a dropdown to switch canvases.
 - **R3: Control traffic is not part of the frame history.** `eval` and
   `screenshot` are `CanvasEvent::Control` broadcasts. They never touch
   `current` or `history`. Upstream pushed `eval` as a frame, which blanked
@@ -118,7 +123,7 @@ rendered.
     and per-hop redirect checks apply. No Firecrawl. With `web_fetch`
     disabled, URLs stay links.
   The bytes must sniff as png, jpeg, gif, webp, bmp or svg. Per image ≤ 2 MB,
-  frame after inlining ≤ 6 MB. The tool result lists each image with its
+  frame after inlining ≤ 16 MB. The tool result lists each image with its
   format, pixel size and bytes (`inlined (jpeg 169×300, 6400 bytes)`), so one
   `render` both shows and confirms it; there is no separate `attach_image`. A
   reference that fails stays as written and the result says why; the render
@@ -131,7 +136,9 @@ rendered.
   returns the source, `update` edits it and re-inlines, `list` counts its
   bytes. Changes prepared outside the store lock (update, append, prepend)
   commit only if the canvas still shows the frame they were based on.
-  History keeps 50 frames and at most 32 MB; the current frame always stays.
+  A canvas whose owner is a configured agent keeps its history on disk
+  (R18); any other canvas keeps it in memory, 50 frames and at most 32 MB,
+  and the current frame always stays.
 - **R14: The CSP allows http(s) images as a fallback.** `img-src` adds
   `https:` and `http:` in html, svg and text frames. A link the server did not
   inline still shows, and so do the gateway's own static files (`/logo.png`
@@ -219,14 +226,64 @@ rendered.
   Found in production (conversation 961b0ec9): a page with
   `<script src="https://unpkg.com/konva…">` rendered blank, and a page with
   p5.js (1 MB) pasted in was refused by the old 256 KB source limit.
-  The authored source limit (`content` and `content_path`) is therefore 2 MB,
-  enough to inline a library with the network off. `snapshot` returns at most
+  The authored source limit (`content` and `content_path`) is therefore
+  10 MB (first 256 KB, then 2 MB), enough to inline a library with the
+  network off. `snapshot` returns at most
   the first 256 KB of the source and says how much was cut, so one call
   cannot fill the model's context.
 
+- **R18: Canvas history survives restarts, one SQLite database per agent.**
+  The gateway gives the store a `CanvasArchive` (`canvas_archive.rs`,
+  `ConfigArchiveResolver` in the gateway's `canvas.rs`). Each configured
+  agent's frames go to `<agent workspace>/canvas/canvas.db`
+  (`Config::canvas_history_db`), so agents never share a file and deleting an
+  agent's workspace deletes its history. What is stored is the authored
+  source with its image references, never the inlined images; a stored
+  frame is inlined again when shown, through the inliner the agent's tool
+  registered (`CanvasTool::register_inliner`). An image whose file is gone
+  (a `/tmp` file after a reboot) stays a link and shows broken: accepted.
+  The store keeps only the current frame of such a canvas in memory; the
+  history is read from the database on demand, and a canvas not in memory is
+  loaded on first use (`CanvasStore::ensure_loaded`: tool calls, the canvas
+  WebSocket, `GET /api/canvas/{id}`). Writes go through one writer thread,
+  never under the store lock; readers first wait for queued writes, so a
+  read always sees the writes made before it. WAL with `synchronous=NORMAL`:
+  a power cut may lose the last frame. Each agent keeps
+  `[canvas] history_frames` frames (default 200), or its own
+  `[agents.<alias>] canvas_history_frames`, clamped to 20..=1000, counted
+  across all of its canvases, and at most 2 GB of source
+  (`MAX_ARCHIVE_BYTES`); the oldest frames go first, on the next write after
+  a lower limit, and a canvas whose last frame goes is removed. The 20
+  floor: one round of `update` iterations is 30-50 frames, and fewer would
+  push every other canvas out. Freed pages go back to the file system
+  (`auto_vacuum = INCREMENTAL`, run once 4 MB is free); measured with
+  500 KB frames, deleting half of a 500 MB database shrank it to 251 MB in
+  0.5 s, and a rolling window of frames keeps the file the same size. A file
+  that is not a usable canvas database is renamed `*.db.broken-<time>` and
+  replaced by an empty one; the gateway still starts. `clear` deletes the
+  canvas's stored frames too.
+- **R19: The history list loads the stored history and fetches one frame at
+  a time.** `GET /api/canvas/{id}/history` returns each frame's id, content
+  type, time, size and an 80-character preview, oldest first, without
+  content; `GET /api/canvas/{id}/frames/{frame_id}` returns one frame ready
+  to show. The canvas window loads the list when its socket opens (so also
+  after a gateway reload) and merges frames that arrived meanwhile
+  (`canvasHistory.logic.ts`); up to 1000 entries times a 10 MB frame would
+  not fit in one response. Entries and the header read
+  `html · 49d8da7f · 26-12-16 13:42` (`yy-MM-dd HH:mm`, local time; the full
+  id and the time with seconds are tooltips). Clicking the id in the header
+  copies the full id: the async clipboard needs a secure context, and the
+  dashboard is usually opened over plain http on a LAN address, so the
+  window falls back to a selection copy (`execCommand('copy')`) and, if
+  that fails too, shows the id selected for Ctrl+C.
+
 ## Limits
 
-- The canvas store lives in memory: a gateway restart loses all canvases.
+- Canvases whose owner is not a configured agent (the `default` canvas of a
+  tool without an agent, a REST id with an unknown prefix) live in memory
+  only: a gateway restart loses them.
+- History is written in the background: a crash or power cut can lose the
+  last frame or two.
 - With several open viewers, each one runs an `eval`, so side effects repeat.
   Only the first answer counts.
 - An export shows what a capture shows: images the browser loads from
@@ -246,12 +303,17 @@ rendered.
 ## Code anchors
 
 `crates/zeroclaw-tools/src/canvas.rs` (`CanvasStore::{request, resolve, patch,
-commit_over, list_info}`, `apply_edits`, `combine_sources`,
-`decode_screenshot`, `CanvasTool`), `crates/zeroclaw-tools/src/canvas_images.rs`,
+commit_over, list_info, list_all, ensure_loaded, history_meta, frame}`,
+`apply_edits`, `combine_sources`, `decode_screenshot`, `CanvasTool`),
+`crates/zeroclaw-tools/src/canvas_archive.rs`,
+`crates/zeroclaw-tools/src/canvas_images.rs`,
 `WebFetchTool::fetch_image_bytes` in `crates/zeroclaw-tools/src/web_fetch.rs`, `crates/zeroclaw-gateway/src/canvas.rs`
-(`handle_canvas_result`, `event_message`), the `canvas_result_router` in
+(`handle_canvas_result`, `handle_canvas_history`, `handle_canvas_frame`,
+`ConfigArchiveResolver`, `event_message`), `Config::{canvas_history_frames,
+canvas_history_db}`, the `canvas_result_router` in
 `crates/zeroclaw-gateway/src/lib.rs`, the canvas registration in
 `crates/zeroclaw-runtime/src/tools/mod.rs`, `web/src/pages/Canvas.tsx`,
-`canvasHtmlDocument.ts`, `canvasRaster.ts`, `web/src/lib/canvasWindow.ts`,
+`canvasHtmlDocument.ts`, `canvasRaster.ts`, `canvasHistory.logic.ts`,
+`web/src/lib/canvasWindow.ts`,
 the Canvas entry in `Sidebar.tsx` / `CommandPalette.tsx`, and
 `canvasSelection.logic.ts`, and `takeCanvasSelections` in `AgentChat.tsx`.

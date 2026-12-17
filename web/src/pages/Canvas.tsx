@@ -31,6 +31,17 @@ import {
   type FrameGeometry,
   type SelectionBox,
 } from './canvasSelection.logic';
+import {
+  appendFrameMeta,
+  copyText,
+  execCopyIn,
+  formatFrameTime,
+  formatFrameTimeFull,
+  mergeHistory,
+  metaOf,
+  shortFrameId,
+  type FrameMeta,
+} from './canvasHistory.logic';
 
 interface CanvasFrame {
   frame_id: string;
@@ -86,6 +97,10 @@ const EXPORT_MARGIN = 16;
 const MAX_EXPORT_HEIGHT = 50000;
 // An export may run long; it fails only when no part finishes for this long.
 const EXPORT_IDLE_TIMEOUT_MS = 60000;
+// Earlier frames fetched for viewing, kept so clicking back and forth is instant.
+const FRAME_CACHE_SIZE = 20;
+// How long "Copied" stays next to the frame id.
+const COPIED_MS = 1500;
 
 function initialCanvasId(): string {
   const fromUrl = new URLSearchParams(window.location.search ?? '').get('canvas')?.trim();
@@ -122,7 +137,9 @@ export default function Canvas() {
   const [canvasId, setCanvasId] = useState(initialCanvasId);
   const [currentFrame, setCurrentFrame] = useState<CanvasFrame | null>(null);
   const [allowNetwork, setAllowNetwork] = useState(false);
-  const [history, setHistory] = useState<CanvasFrame[]>([]);
+  const [history, setHistory] = useState<FrameMeta[]>([]);
+  const [copied, setCopied] = useState(false);
+  const [manualCopy, setManualCopy] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
   const [lagged, setLagged] = useState(0);
   const [showHistory, setShowHistory] = useState(true);
@@ -142,6 +159,8 @@ export default function Canvas() {
   const displayedFrameRef = useRef<CanvasFrame | null>(null);
   const loadedFrameIdRef = useRef<string | null>(null);
   const loadWaitersRef = useRef<Array<() => void>>([]);
+  const frameCacheRef = useRef<Map<string, CanvasFrame>>(new Map());
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const canvasIdRef = useRef(canvasId);
   canvasIdRef.current = canvasId;
   displayedFrameRef.current = currentFrame;
@@ -164,7 +183,33 @@ export default function Canvas() {
     return () => {
       if (armTimerRef.current) clearTimeout(armTimerRef.current);
       if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
     };
+  }, []);
+
+  const rememberFrame = useCallback((frame: CanvasFrame) => {
+    const cache = frameCacheRef.current;
+    cache.delete(frame.frame_id);
+    cache.set(frame.frame_id, frame);
+    while (cache.size > FRAME_CACHE_SIZE) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }, []);
+
+  // The stored history of `id` (kept by the gateway across restarts), merged
+  // with frames that came over the socket meanwhile.
+  const loadHistory = useCallback(async (id: string) => {
+    try {
+      const data = await apiFetch<{ frames?: FrameMeta[] }>(
+        `/api/canvas/${encodeURIComponent(id)}/history`,
+      );
+      if (canvasIdRef.current !== id) return;
+      setHistory((seen) => mergeHistory(Array.isArray(data.frames) ? data.frames : [], seen));
+    } catch {
+      // The live frames still fill the list.
+    }
   }, []);
 
   // Tell chat tabs this window is open (the sidebar highlights its entry).
@@ -459,6 +504,7 @@ export default function Canvas() {
       opened = true;
       setConnected(true);
       setLagged(0);
+      void loadHistory(id);
     };
     ws.onclose = (event: CloseEvent) => {
       setConnected(false);
@@ -491,10 +537,13 @@ export default function Canvas() {
           liveFrameRef.current = null;
           setCurrentFrame(null);
           setHistory([]);
+          frameCacheRef.current.clear();
         } else {
-          liveFrameRef.current = msg.frame;
-          setCurrentFrame(msg.frame);
-          setHistory((prev) => [...prev.slice(-49), msg.frame!]);
+          const frame = msg.frame;
+          liveFrameRef.current = frame;
+          rememberFrame(frame);
+          setCurrentFrame(frame);
+          setHistory((prev) => appendFrameMeta(prev, metaOf(frame)));
         }
       } else if (msg.type === 'control' && msg.request) {
         void handleControl(id, msg.request);
@@ -504,7 +553,7 @@ export default function Canvas() {
     };
 
     wsRef.current = ws;
-  }, [getWsUrl, handleControl]);
+  }, [getWsUrl, handleControl, loadHistory, rememberFrame]);
 
   useEffect(() => {
     connectWs(canvasId);
@@ -624,10 +673,56 @@ export default function Canvas() {
       // no history API (tests): the state change alone is enough.
     }
     liveFrameRef.current = null;
+    frameCacheRef.current.clear();
     setCanvasId(id);
     setCurrentFrame(null);
     setHistory([]);
+    setManualCopy(null);
     setLagged(0);
+  };
+
+  // Show an earlier frame: the live one, one fetched before, or fetched now.
+  const showHistoryFrame = async (frameId: string) => {
+    const live = liveFrameRef.current;
+    if (live?.frame_id === frameId) {
+      setCurrentFrame(live);
+      return;
+    }
+    const cached = frameCacheRef.current.get(frameId);
+    if (cached) {
+      setCurrentFrame(cached);
+      return;
+    }
+    const id = canvasId;
+    try {
+      const data = await apiFetch<{ frame: CanvasFrame }>(
+        `/api/canvas/${encodeURIComponent(id)}/frames/${encodeURIComponent(frameId)}`,
+      );
+      if (canvasIdRef.current !== id || !data.frame) return;
+      rememberFrame(data.frame);
+      setCurrentFrame(data.frame);
+    } catch (err) {
+      showNotice('error', `${t('canvas.frame_load_failed')}${errorText(err)}`);
+    }
+  };
+
+  // Copy the full id of the shown frame; over plain http the clipboard API is
+  // missing, so the selection copy is used, and failing that the id is shown
+  // selected for Ctrl+C.
+  const copyFrameId = async (frameId: string) => {
+    const ok = await copyText(frameId, {
+      isSecureContext: window.isSecureContext === true,
+      clipboard: navigator.clipboard,
+      execCopy: execCopyIn(document),
+    });
+    if (!ok) {
+      setManualCopy(frameId);
+      return;
+    }
+    setManualCopy(null);
+    setCopied(true);
+    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = setTimeout(() => setCopied(false), COPIED_MS);
   };
 
   const handleReconnect = () => {
@@ -660,6 +755,7 @@ export default function Canvas() {
         method: 'DELETE',
       });
       liveFrameRef.current = null;
+      frameCacheRef.current.clear();
       setCurrentFrame(null);
       setHistory([]);
     } catch (err) {
@@ -854,9 +950,40 @@ export default function Canvas() {
             <>
               {currentFrame.content_type}
               {' · '}
-              <span className="font-mono text-pc-text-secondary">{currentFrame.frame_id.substring(0, 8)}</span>
+              {manualCopy === currentFrame.frame_id ? (
+                <input
+                  readOnly
+                  autoFocus
+                  value={currentFrame.frame_id}
+                  aria-label={t('canvas.copy_manual')}
+                  title={t('canvas.copy_manual')}
+                  onFocus={(e) => e.currentTarget.select()}
+                  onBlur={() => setManualCopy(null)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape' || e.key === 'Enter') setManualCopy(null);
+                  }}
+                  className="w-[23rem] max-w-full h-6 px-1 rounded-[var(--radius-sm)] font-mono text-xs border border-pc-accent/40 bg-pc-input text-pc-text"
+                />
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void copyFrameId(currentFrame.frame_id)}
+                  title={`${currentFrame.frame_id} — ${t('canvas.copy_frame_id')}`}
+                  aria-label={t('canvas.copy_frame_id')}
+                  className="font-mono text-pc-text-secondary hover:text-pc-accent hover:underline cursor-copy"
+                >
+                  {shortFrameId(currentFrame.frame_id)}
+                </button>
+              )}
+              {copied && (
+                <span role="status" className="ml-1 text-status-success">
+                  {t('canvas.copied')}
+                </span>
+              )}
               {' · '}
-              {new Date(currentFrame.timestamp).toLocaleTimeString()}
+              <span title={formatFrameTimeFull(currentFrame.timestamp)}>
+                {formatFrameTime(currentFrame.timestamp)}
+              </span>
               {!isLive && <span className="ml-2 text-status-warning">{t('canvas.history_frame')}</span>}
             </>
           )}
@@ -1054,7 +1181,7 @@ export default function Canvas() {
                   return (
                     <button
                       key={frame.frame_id}
-                      onClick={() => setCurrentFrame(frame)}
+                      onClick={() => void showHistoryFrame(frame.frame_id)}
                       className={[
                         'w-full text-left px-2 py-1.5 rounded-[var(--radius-sm)] text-xs transition-colors border',
                         active
@@ -1062,13 +1189,23 @@ export default function Canvas() {
                           : 'border-transparent hover:bg-[var(--pc-hover)]',
                       ].join(' ')}
                     >
-                      <div className="flex items-center justify-between">
-                        <span className="font-mono truncate text-pc-accent">{frame.content_type}</span>
-                        <span className="text-pc-text-muted">{new Date(frame.timestamp).toLocaleTimeString()}</span>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono truncate">
+                          <span className="text-pc-accent">{frame.content_type}</span>
+                          <span className="text-pc-text-muted">{' · '}</span>
+                          <span className="text-pc-text-secondary" title={frame.frame_id}>
+                            {shortFrameId(frame.frame_id)}
+                          </span>
+                        </span>
+                        <span
+                          className="shrink-0 text-pc-text-muted"
+                          title={formatFrameTimeFull(frame.timestamp)}
+                        >
+                          {formatFrameTime(frame.timestamp)}
+                        </span>
                       </div>
                       <div className="truncate mt-0.5 text-[0.65rem] text-pc-text-muted">
-                        {frame.content.substring(0, 60)}
-                        {frame.content.length > 60 ? '...' : ''}
+                        {frame.preview}
                       </div>
                     </button>
                   );

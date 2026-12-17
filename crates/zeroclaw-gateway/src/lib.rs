@@ -1747,6 +1747,15 @@ pub async fn run_gateway_with_plugin_webhooks(
         config.data_dir.clone(),
     ));
     let canvas_store = canvas_store.unwrap_or_default();
+    // Keep each agent's canvas history on disk. A store reused across a
+    // reload keeps the archive it already has.
+    if !canvas_store.has_archive()
+        && let Some(archive) = zeroclaw_tools::canvas_archive::CanvasArchive::start(Arc::new(
+            canvas::ConfigArchiveResolver::new(config_state.clone()),
+        ))
+    {
+        canvas_store.set_archive(Some(archive));
+    }
     let agent_alias_opt = default_agent_alias(&config);
 
     let (composio_key, composio_entity_id) = if config.composio.enabled {
@@ -2926,6 +2935,10 @@ pub async fn run_gateway_with_plugin_webhooks(
         .route(
             "/api/canvas/{id}/history",
             get(canvas::handle_canvas_history),
+        )
+        .route(
+            "/api/canvas/{id}/frames/{frame_id}",
+            get(canvas::handle_canvas_frame),
         );
 
     #[cfg(feature = "plugins-wasm")]
