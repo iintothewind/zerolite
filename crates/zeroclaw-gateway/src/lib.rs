@@ -2938,7 +2938,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         )
         .route(
             "/api/canvas/{id}/frames/{frame_id}",
-            get(canvas::handle_canvas_frame),
+            get(canvas::handle_canvas_frame).delete(canvas::handle_canvas_frame_remove),
         );
 
     #[cfg(feature = "plugins-wasm")]

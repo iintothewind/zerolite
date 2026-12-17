@@ -181,6 +181,12 @@ pub enum CanvasEvent {
     Frame(CanvasFrame),
     /// An eval/screenshot request for connected viewers.
     Control(CanvasControl),
+    /// A frame was removed; `current` is the frame the canvas shows now
+    /// (`None` when it was the last one).
+    Removed {
+        frame_id: String,
+        current: Option<CanvasFrame>,
+    },
 }
 
 /// A validated screenshot returned by a viewer.
@@ -537,6 +543,13 @@ pub struct CanvasStore {
     inliners: Arc<RwLock<HashMap<String, Arc<ImageInliner>>>>,
 }
 
+/// What a canvas shows after [`CanvasStore::remove_frame`].
+#[derive(Debug, Clone)]
+pub struct RemovedFrame {
+    /// The frame now current; `None` when the canvas is empty.
+    pub current: Option<CanvasFrame>,
+}
+
 /// One frame of a canvas history list: its metadata, not its content.
 pub type CanvasFrameMeta = FrameMeta;
 
@@ -870,6 +883,74 @@ impl CanvasStore {
             .get(canvas_id)
             .map(|entry| entry.history.clone())
             .unwrap_or_default()
+    }
+
+    /// Remove one frame of `canvas_id`, from memory and from the archive.
+    /// When it was the current frame the one before it becomes current; when
+    /// it was the last, the canvas is left empty. Viewers are told either
+    /// way. `None` when the canvas has no such frame.
+    pub async fn remove_frame(&self, canvas_id: &str, frame_id: &str) -> Option<RemovedFrame> {
+        // From the archive first: it decides what is current next.
+        let mut found = false;
+        let mut stored_next = None;
+        if let Some(archive) = self.archive_for(canvas_id) {
+            let (id, wanted) = (canvas_id.to_string(), frame_id.to_string());
+            let (existed, latest) = tokio::task::spawn_blocking(move || {
+                archive.flush();
+                let existed = archive.frame(&id, &wanted).is_some();
+                if existed {
+                    archive.remove_frame(&id, &wanted);
+                    archive.flush();
+                }
+                (existed, archive.latest(&id).map(|(frame, _)| frame))
+            })
+            .await
+            .unwrap_or((false, None));
+            found = existed;
+            stored_next = Some(latest);
+        }
+        let archived_next = match stored_next {
+            Some(Some(stored)) => Some(Some(self.rehydrate(canvas_id, stored).await)),
+            Some(None) => Some(None),
+            None => None,
+        };
+
+        let mut store = self.inner.write();
+        let Some(entry) = store.get_mut(canvas_id) else {
+            return found.then(|| RemovedFrame {
+                current: archived_next.flatten(),
+            });
+        };
+        if let Some(index) = entry.history.iter().position(|f| f.frame_id == frame_id) {
+            entry.history.remove(index);
+            found = true;
+        }
+        if entry
+            .current
+            .as_ref()
+            .is_some_and(|current| current.frame_id == frame_id)
+        {
+            entry.current = match archived_next {
+                Some(next) => next,
+                None => entry.history.last().cloned(),
+            };
+            found = true;
+        }
+        if !found {
+            return None;
+        }
+        let current = entry.current.clone();
+        if current.is_none() {
+            entry.title = None;
+        }
+        let _ = entry.tx.send(CanvasEvent::Removed {
+            frame_id: frame_id.to_string(),
+            current: current.clone(),
+        });
+        if current.is_none() && entry.history.is_empty() && entry.tx.receiver_count() == 0 {
+            store.remove(canvas_id);
+        }
+        Some(RemovedFrame { current })
     }
 
     /// Clear a canvas (removes current content and history).
@@ -2753,6 +2834,77 @@ mod tests {
         let restarted = archived_store(dir.path());
         restarted.ensure_loaded("zero").await;
         assert!(restarted.snapshot("zero").is_none());
+    }
+
+    #[tokio::test]
+    async fn removing_the_current_frame_shows_the_one_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = archived_store(dir.path());
+        let mut rx = store.subscribe("zero").unwrap();
+        let one = store.render("zero", "html", "<p>one</p>").unwrap();
+        let two = store.render("zero", "html", "<p>two</p>").unwrap();
+        while rx.try_recv().is_ok() {}
+
+        let removed = store.remove_frame("zero", &two.frame_id).await.unwrap();
+        assert_eq!(removed.current.unwrap().frame_id, one.frame_id);
+        assert_eq!(store.snapshot("zero").unwrap().frame_id, one.frame_id);
+        match rx.try_recv().unwrap() {
+            CanvasEvent::Removed { frame_id, current } => {
+                assert_eq!(frame_id, two.frame_id);
+                assert_eq!(current.unwrap().frame_id, one.frame_id);
+            }
+            other => panic!("expected Removed, got {other:?}"),
+        }
+        let ids: Vec<String> = store
+            .history_meta("zero")
+            .await
+            .into_iter()
+            .map(|m| m.frame_id)
+            .collect();
+        assert_eq!(ids, std::slice::from_ref(&one.frame_id));
+        assert!(store.remove_frame("zero", &two.frame_id).await.is_none());
+
+        // The last frame leaves the canvas empty, on disk too.
+        let removed = store.remove_frame("zero", &one.frame_id).await.unwrap();
+        assert!(removed.current.is_none());
+        assert!(store.snapshot("zero").is_none());
+        settle(&store);
+        let restarted = archived_store(dir.path());
+        restarted.ensure_loaded("zero").await;
+        assert!(restarted.snapshot("zero").is_none());
+    }
+
+    #[tokio::test]
+    async fn removing_an_older_frame_keeps_the_current_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = archived_store(dir.path());
+        let one = store.render("zero", "html", "<p>one</p>").unwrap();
+        let two = store.render("zero", "html", "<p>two</p>").unwrap();
+        let removed = store.remove_frame("zero", &one.frame_id).await.unwrap();
+        assert_eq!(removed.current.unwrap().frame_id, two.frame_id);
+        assert_eq!(store.history_meta("zero").await.len(), 1);
+        assert!(store.frame("zero", &one.frame_id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn removing_a_frame_of_a_canvas_kept_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = archived_store(dir.path());
+        let a = store.render("default", "html", "a").unwrap();
+        let b = store.render("default", "html", "b").unwrap();
+        let removed = store.remove_frame("default", &b.frame_id).await.unwrap();
+        assert_eq!(removed.current.unwrap().frame_id, a.frame_id);
+        assert_eq!(store.history("default").len(), 1);
+        assert!(store.remove_frame("default", "missing").await.is_none());
+        assert!(
+            store
+                .remove_frame("default", &a.frame_id)
+                .await
+                .unwrap()
+                .current
+                .is_none()
+        );
+        assert!(store.list_info().iter().all(|i| i.canvas_id != "default"));
     }
 
     #[tokio::test]

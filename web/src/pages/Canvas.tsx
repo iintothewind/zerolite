@@ -37,8 +37,10 @@ import {
   execCopyIn,
   formatFrameTime,
   formatFrameTimeFull,
+  frameShownAfterRemoval,
   mergeHistory,
   metaOf,
+  removeFrameMeta,
   shortFrameId,
   type FrameMeta,
 } from './canvasHistory.logic';
@@ -62,7 +64,10 @@ interface CanvasControl {
 interface WsCanvasMessage {
   type: string;
   canvas_id: string;
-  frame?: CanvasFrame;
+  /** `frame_removed`: the frame now current, null when none is left. */
+  frame?: CanvasFrame | null;
+  /** `frame_removed`: the removed frame. */
+  frame_id?: string;
   /** `[canvas] allow_network` when the gateway sent this frame. */
   allow_network?: boolean;
   request?: CanvasControl;
@@ -144,13 +149,12 @@ export default function Canvas() {
   const [lagged, setLagged] = useState(0);
   const [showHistory, setShowHistory] = useState(true);
   const [canvasList, setCanvasList] = useState<string[]>([]);
-  const [clearArmed, setClearArmed] = useState(false);
+  const [removing, setRemoving] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'error' | 'ok'; text: string } | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [exporting, setExporting] = useState<string | null>(null);
   const [blocked, setBlocked] = useState(popupWasBlocked);
   const wsRef = useRef<WebSocket | null>(null);
-  const armTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   // Newest frame from the server: what eval/screenshot act on, even while the
@@ -171,17 +175,8 @@ export default function Canvas() {
     noticeTimerRef.current = setTimeout(() => setNotice(null), 5000);
   }, []);
 
-  const disarmClear = useCallback(() => {
-    if (armTimerRef.current) {
-      clearTimeout(armTimerRef.current);
-      armTimerRef.current = null;
-    }
-    setClearArmed(false);
-  }, []);
-
   useEffect(() => {
     return () => {
-      if (armTimerRef.current) clearTimeout(armTimerRef.current);
       if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
       if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
     };
@@ -197,6 +192,29 @@ export default function Canvas() {
       cache.delete(oldest);
     }
   }, []);
+
+  // A frame was removed (here or by another viewer): drop it, and follow the
+  // frame now current unless an earlier frame is on screen. Applied twice
+  // (the DELETE answer and the socket event) it changes nothing more.
+  const applyRemoval = useCallback(
+    (frameId: string, current: CanvasFrame | null) => {
+      const previousLiveId = liveFrameRef.current?.frame_id;
+      frameCacheRef.current.delete(frameId);
+      if (current) {
+        liveFrameRef.current = current;
+        rememberFrame(current);
+      } else {
+        liveFrameRef.current = null;
+        frameCacheRef.current.clear();
+      }
+      setCurrentFrame((shown) => frameShownAfterRemoval(shown, frameId, previousLiveId, current));
+      setHistory((prev) => {
+        const next = removeFrameMeta(prev, frameId, current);
+        return current ? appendFrameMeta(next, metaOf(current)) : next;
+      });
+    },
+    [rememberFrame],
+  );
 
   // The stored history of `id` (kept by the gateway across restarts), merged
   // with frames that came over the socket meanwhile.
@@ -545,6 +563,9 @@ export default function Canvas() {
           setCurrentFrame(frame);
           setHistory((prev) => appendFrameMeta(prev, metaOf(frame)));
         }
+      } else if (msg.type === 'frame_removed' && msg.frame_id) {
+        setAllowNetwork(msg.allow_network === true);
+        applyRemoval(msg.frame_id, msg.frame ?? null);
       } else if (msg.type === 'control' && msg.request) {
         void handleControl(id, msg.request);
       } else if (msg.type === 'lagged') {
@@ -553,7 +574,7 @@ export default function Canvas() {
     };
 
     wsRef.current = ws;
-  }, [getWsUrl, handleControl, loadHistory, rememberFrame]);
+  }, [applyRemoval, getWsUrl, handleControl, loadHistory, rememberFrame]);
 
   useEffect(() => {
     connectWs(canvasId);
@@ -661,7 +682,6 @@ export default function Canvas() {
     const id = next.trim();
     if (!id || id === canvasId) return;
     setNotice(null);
-    disarmClear();
     setRegionMode(false);
     rememberCanvas(id);
     try {
@@ -734,32 +754,30 @@ export default function Canvas() {
     }
   };
 
-  // Armed two-click clear: the first click arms a danger "Confirm clear?"
-  // state that disarms itself after a short window; the second click within
-  // that window performs the destructive DELETE.
-  const handleClear = async () => {
-    if (!clearArmed) {
-      setNotice(null);
-      setClearArmed(true);
-      if (armTimerRef.current) clearTimeout(armTimerRef.current);
-      armTimerRef.current = setTimeout(() => {
-        armTimerRef.current = null;
-        setClearArmed(false);
-      }, 4000);
-      return;
-    }
-
-    disarmClear();
+  // Remove the frame on screen. The frame before it becomes current when it
+  // was the current one; the last one leaves the canvas empty.
+  const handleRemove = async () => {
+    const frame = currentFrame;
+    if (!frame || removing) return;
+    setNotice(null);
+    setRemoving(true);
+    const id = canvasId;
     try {
-      await apiFetch(`/api/canvas/${encodeURIComponent(canvasId)}`, {
-        method: 'DELETE',
-      });
-      liveFrameRef.current = null;
-      frameCacheRef.current.clear();
-      setCurrentFrame(null);
-      setHistory([]);
+      await apiFetch(
+        `/api/canvas/${encodeURIComponent(id)}/frames/${encodeURIComponent(frame.frame_id)}`,
+        { method: 'DELETE' },
+      );
+      if (canvasIdRef.current !== id) return;
+      // The socket event carries the frame now current; until it arrives,
+      // show what this page already has.
+      const live = liveFrameRef.current;
+      if (live && live.frame_id !== frame.frame_id) {
+        applyRemoval(frame.frame_id, live);
+      }
     } catch (err) {
-      showNotice('error', `${t('canvas.clear_failed')}${errorText(err)}`);
+      showNotice('error', `${t('canvas.remove_failed')}${errorText(err)}`);
+    } finally {
+      setRemoving(false);
     }
   };
 
@@ -1013,6 +1031,7 @@ export default function Canvas() {
           variant="ghost"
           size="sm"
           onClick={() => setShowHistory(!showHistory)}
+          disabled={!currentFrame}
           title={t('canvas.toggle_history')}
           aria-label={t('canvas.toggle_history')}
           aria-pressed={showHistory}
@@ -1020,15 +1039,14 @@ export default function Canvas() {
           <History className="h-4 w-4" />
         </Button>
         <Button
-          variant={clearArmed ? 'danger' : 'ghost'}
+          variant="ghost"
           size="sm"
-          onClick={handleClear}
-          onBlur={disarmClear}
-          title={clearArmed ? t('canvas.confirm_clear') : t('canvas.clear_canvas')}
-          aria-label={clearArmed ? t('canvas.confirm_clear_canvas') : t('canvas.clear_canvas')}
+          onClick={handleRemove}
+          disabled={!currentFrame || removing}
+          title={t('canvas.remove_frame')}
+          aria-label={t('canvas.remove_frame')}
         >
           <Trash2 className="h-4 w-4" />
-          {clearArmed && <span className="text-xs">{t('canvas.confirm_clear_prompt')}</span>}
         </Button>
         <Button
           variant="ghost"
@@ -1167,7 +1185,7 @@ export default function Canvas() {
           )}
         </div>
 
-        {showHistory && (
+        {showHistory && currentFrame && (
           <aside className="w-64 shrink-0 overflow-y-auto border-l border-pc-border bg-pc-surface">
             <div className="px-3 py-2 border-b border-pc-border text-[11px] font-medium uppercase tracking-wide text-pc-text-faint sticky top-0 bg-pc-surface">
               {t('canvas.frame_history')} ({history.length})

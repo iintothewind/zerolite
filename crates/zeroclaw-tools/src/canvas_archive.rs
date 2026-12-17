@@ -130,6 +130,11 @@ enum Op {
         owner: String,
         canvas_id: String,
     },
+    Remove {
+        owner: String,
+        canvas_id: String,
+        frame_id: String,
+    },
     Flush(mpsc::Sender<()>),
 }
 
@@ -196,6 +201,16 @@ impl CanvasArchive {
         self.send(Op::Clear {
             owner: canvas_owner(canvas_id).to_string(),
             canvas_id: canvas_id.to_string(),
+        });
+    }
+
+    /// Queue the removal of one frame of `canvas_id`; the canvas goes too
+    /// when it was its last frame.
+    pub fn remove_frame(&self, canvas_id: &str, frame_id: &str) {
+        self.send(Op::Remove {
+            owner: canvas_owner(canvas_id).to_string(),
+            canvas_id: canvas_id.to_string(),
+            frame_id: frame_id.to_string(),
         });
     }
 
@@ -442,7 +457,10 @@ fn run_writer(resolver: &dyn ArchiveResolver, rx: &mpsc::Receiver<Op>) {
             | Op::Title {
                 owner, canvas_id, ..
             }
-            | Op::Clear { owner, canvas_id } => (owner.clone(), canvas_id.clone()),
+            | Op::Clear { owner, canvas_id }
+            | Op::Remove {
+                owner, canvas_id, ..
+            } => (owner.clone(), canvas_id.clone()),
         };
         let Some(target) = resolver.target(&owner) else {
             continue;
@@ -473,6 +491,7 @@ fn run_writer(resolver: &dyn ArchiveResolver, rx: &mpsc::Receiver<Op>) {
                 )
                 .map(|_| ()),
             Op::Clear { .. } => clear(conn, &canvas_id),
+            Op::Remove { frame_id, .. } => remove_frame(conn, &canvas_id, &frame_id),
             Op::Flush(_) => Ok(()),
         };
         if let Err(e) = result {
@@ -562,6 +581,21 @@ fn clear(conn: &mut Connection, canvas_id: &str) -> rusqlite::Result<()> {
     )?;
     tx.execute(
         "DELETE FROM canvases WHERE canvas_id = ?1",
+        params![canvas_id],
+    )?;
+    tx.commit()?;
+    reclaim(conn)
+}
+
+fn remove_frame(conn: &mut Connection, canvas_id: &str, frame_id: &str) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "DELETE FROM frames WHERE canvas_id = ?1 AND frame_id = ?2",
+        params![canvas_id, frame_id],
+    )?;
+    tx.execute(
+        "DELETE FROM canvases WHERE canvas_id = ?1 \
+         AND NOT EXISTS (SELECT 1 FROM frames WHERE canvas_id = ?1)",
         params![canvas_id],
     )?;
     tx.commit()?;
@@ -702,6 +736,31 @@ mod tests {
         archive.flush();
         assert!(archive.latest("a").is_none());
         assert!(archive.latest("a:x").is_some());
+    }
+
+    #[test]
+    fn removing_a_frame_keeps_the_others_and_the_last_takes_the_canvas() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = archive(dir.path(), 100);
+        archive.append("a", stored("f1", "1"));
+        archive.append("a", stored("f2", "2"));
+        archive.append("a:x", stored("f3", "3"));
+        archive.remove_frame("a", "f2");
+        // A frame of another canvas is not touched by its id.
+        archive.remove_frame("a", "f3");
+        archive.flush();
+        assert_eq!(archive.latest("a").unwrap().0.frame_id, "f1");
+        assert!(archive.frame("a", "f2").is_none());
+        assert!(archive.latest("a:x").is_some());
+        archive.remove_frame("a", "f1");
+        archive.flush();
+        assert!(archive.latest("a").is_none());
+        let ids: Vec<String> = archive
+            .canvases("a")
+            .into_iter()
+            .map(|c| c.canvas_id)
+            .collect();
+        assert_eq!(ids, ["a:x"]);
     }
 
     #[test]

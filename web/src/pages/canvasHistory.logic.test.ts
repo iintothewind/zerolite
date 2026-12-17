@@ -6,9 +6,11 @@ import {
   copyText,
   formatFrameTime,
   formatFrameTimeFull,
+  frameShownAfterRemoval,
   mergeHistory,
   metaOf,
   previewOf,
+  removeFrameMeta,
   shortFrameId,
   type FrameMeta,
 } from './canvasHistory.logic.ts';
@@ -55,6 +57,24 @@ test('stored history comes first, then frames that arrived while it loaded', () 
     merged.map((m) => m.frame_id),
     ['a', 'b', 'c'],
   );
+});
+
+test('a removed frame leaves the list, and the last one empties it', () => {
+  const list = [meta('a'), meta('b'), meta('c')];
+  assert.deepEqual(removeFrameMeta(list, 'b', meta('c')).map((m) => m.frame_id), ['a', 'c']);
+  assert.deepEqual(removeFrameMeta([meta('a')], 'a', null), []);
+});
+
+test('after a removal the live frame is shown unless an older frame is on screen', () => {
+  const [a, b, c] = [meta('a'), meta('b'), meta('c')];
+  // The live frame c was removed while shown: b, now live, is shown.
+  assert.equal(frameShownAfterRemoval(c, 'c', 'c', b), b);
+  // An older frame a is on screen and another one was removed: keep a.
+  assert.equal(frameShownAfterRemoval(a, 'b', 'c', c), a);
+  // The removed frame was the older one on screen: back to the live frame.
+  assert.equal(frameShownAfterRemoval(a, 'a', 'c', c), c);
+  assert.equal(frameShownAfterRemoval(null, 'c', 'c', b), b);
+  assert.equal(frameShownAfterRemoval(c, 'c', 'c', null), null);
 });
 
 test('copy uses the clipboard on a secure page', async () => {

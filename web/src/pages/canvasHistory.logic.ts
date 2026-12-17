@@ -68,6 +68,31 @@ export function mergeHistory(stored: FrameMeta[], seen: FrameMeta[], max = MAX_H
   return merged.length > max ? merged.slice(merged.length - max) : merged;
 }
 
+/**
+ * The history after a frame was removed: without it, and empty when the
+ * canvas has no frame left (`current` null).
+ */
+export function removeFrameMeta(list: FrameMeta[], frameId: string, current: { frame_id: string } | null): FrameMeta[] {
+  if (!current) return [];
+  return list.filter((m) => m.frame_id !== frameId);
+}
+
+/**
+ * Which frame to show after `removedId` was removed and `current` became the
+ * live frame: the new live frame when the removed or the old live frame was
+ * on screen, else the earlier frame the user is looking at.
+ */
+export function frameShownAfterRemoval<F extends { frame_id: string }>(
+  shown: F | null,
+  removedId: string,
+  previousLiveId: string | undefined,
+  current: F | null,
+): F | null {
+  if (!current) return null;
+  if (!shown || shown.frame_id === removedId || shown.frame_id === previousLiveId) return current;
+  return shown;
+}
+
 interface CopyEnv {
   isSecureContext: boolean;
   clipboard?: { writeText(text: string): Promise<void> };

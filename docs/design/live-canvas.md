@@ -276,6 +276,18 @@ rendered.
   dashboard is usually opened over plain http on a LAN address, so the
   window falls back to a selection copy (`execCommand('copy')`) and, if
   that fails too, shows the id selected for Ctrl+C.
+- **R20: The window removes one frame, not the canvas.** The trash button
+  removes the frame on screen, in one click (no confirm step):
+  `DELETE /api/canvas/{id}/frames/{frame_id}` drops it from memory and from
+  the archive (`CanvasStore::remove_frame`). When it was the current frame
+  the one before it becomes current, so the agent's next `update` edits
+  that one; when it was the last, the canvas is empty and its stored row is
+  gone. Every viewer gets a `frame_removed` socket message carrying the
+  frame now current (or null) and follows it, unless it is looking at
+  another earlier frame. Clearing the whole canvas is left to the agent's
+  `clear` action. Without a frame, export, select, history and remove are
+  disabled; reconnect is not, because it is the way back after the socket
+  drops.
 
 ## Limits
 

@@ -113,6 +113,13 @@ fn event_message(
             "canvas_id": canvas_id,
             "request": request,
         }),
+        zeroclaw_runtime::tools::CanvasEvent::Removed { frame_id, current } => serde_json::json!({
+            "type": "frame_removed",
+            "canvas_id": canvas_id,
+            "frame_id": frame_id,
+            "frame": current,
+            "allow_network": allow_network,
+        }),
     }
 }
 
@@ -195,6 +202,35 @@ pub async fn handle_canvas_frame(
         Some(frame) => Json(serde_json::json!({
             "canvas_id": id,
             "frame": frame,
+        }))
+        .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("Frame '{frame_id}' of canvas '{id}' not found")
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// DELETE /api/canvas/:id/frames/:frame_id — remove one frame. The frame
+/// before it becomes current when it was the current one.
+pub async fn handle_canvas_frame_remove(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, frame_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers) {
+        return e.into_response();
+    }
+
+    match state.canvas_store.remove_frame(&id, &frame_id).await {
+        Some(removed) => Json(serde_json::json!({
+            "canvas_id": id,
+            "frame_id": frame_id,
+            "status": "removed",
+            "current_frame_id": removed.current.map(|frame| frame.frame_id),
         }))
         .into_response(),
         None => (
@@ -551,5 +587,22 @@ mod tests {
         assert_eq!(msg["type"], "frame");
         assert_eq!(msg["frame"]["content_type"], "svg");
         assert_eq!(msg["allow_network"], true);
+    }
+
+    #[tokio::test]
+    async fn removed_frames_serialize_with_the_frame_now_current() {
+        let store = CanvasStore::new();
+        let first = store.render("c", "html", "a").unwrap();
+        let second = store.render("c", "html", "b").unwrap();
+        let mut rx = store.subscribe("c").unwrap();
+        store.remove_frame("c", &second.frame_id).await.unwrap();
+        let msg = event_message("c", rx.try_recv().unwrap(), false);
+        assert_eq!(msg["type"], "frame_removed");
+        assert_eq!(msg["frame_id"], second.frame_id);
+        assert_eq!(msg["frame"]["frame_id"], first.frame_id);
+
+        store.remove_frame("c", &first.frame_id).await.unwrap();
+        let msg = event_message("c", rx.try_recv().unwrap(), false);
+        assert!(msg["frame"].is_null());
     }
 }
