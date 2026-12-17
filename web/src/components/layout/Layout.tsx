@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { Navigate, Outlet, useLocation } from 'react-router-dom';
 import Sidebar from '@/components/layout/Sidebar';
-import Header from '@/components/layout/Header';
+import { Menu } from 'lucide-react';
 import ReloadBanner from '@/components/layout/ReloadBanner';
 import UnsavedChangesBanner from '@/components/layout/UnsavedChangesBanner';
 import { MainColumn } from '@/components/layout/MainColumn';
@@ -80,7 +80,24 @@ export default function Layout() {
     // of moving the shell.
     <div className="min-h-dvh flow-root bg-pc-base text-pc-text">
       {/* Fixed slim icon rail (desktop) + drawer (mobile). */}
-      <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} />
+      <Sidebar
+        open={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
+        onOpenPalette={openPalette}
+      />
+
+      {/* Phones have no top bar: a slim tab on the left edge opens the drawer,
+          which holds search, settings, language and the account. */}
+      {!sidebarOpen && (
+        <button
+          type="button"
+          onClick={() => setSidebarOpen(true)}
+          aria-label={t('header.open_menu')}
+          className="md:hidden fixed left-0 top-1/2 z-30 flex h-12 w-5 -translate-y-1/2 items-center justify-center rounded-r-lg border border-l-0 border-pc-border bg-pc-elevated text-pc-text-muted opacity-70 active:opacity-100"
+        >
+          <Menu className="h-3.5 w-3.5" />
+        </button>
+      )}
 
       {/* Main area — offset by the fixed 56px rail on desktop, full-width on
           mobile. The rail is always slim, so the offset is constant. `dvh`,
@@ -88,10 +105,6 @@ export default function Layout() {
           made the shell taller than the visible area and the whole page
           scrollable. */}
       <MainColumn viaRelay={viaRelay} shellRef={shellRef}>
-        <Header
-          onMenuToggle={() => setSidebarOpen((v) => !v)}
-          onOpenPalette={openPalette}
-        />
         <ReloadBanner />
         <UnsavedChangesBanner />
 
@@ -119,7 +132,7 @@ export default function Layout() {
       </MainColumn>
 
       {/* Command palette — mounted once for the whole app. Toggled globally
-          via ⌘K / Ctrl+K and from the Header search trigger. */}
+          via ⌘K / Ctrl+K and from the rail search button. */}
       <CommandPalette open={paletteOpen} onClose={closePalette} />
     </div>
   );

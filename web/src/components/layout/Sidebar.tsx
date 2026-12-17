@@ -3,7 +3,8 @@ import { CANVAS_NAV_PATH, openCanvasFromPage, useCanvasWindowOpen } from '../../
 import { basePath } from '../../lib/basePath';
 import { navAccessFor, pathAccess } from '../../lib/navAccess';
 import { findActiveNavPath } from './sidebarNav';
-import { railAsideStyle, railLinkClassName, railNavClassName } from './sidebarRail';
+import { railAsideStyle, railButtonClassName, railLinkClassName, railNavClassName } from './sidebarRail';
+import { RailControls } from './RailControls';
 import { SidebarNavLink } from './SidebarNavLink';
 import {
   Activity,
@@ -16,6 +17,7 @@ import {
   MessageSquare,
   Monitor,
   Puzzle,
+  Search,
   Settings,
   Smartphone,
   Sparkles,
@@ -338,9 +340,10 @@ function DrawerGroup({ group, index, activePath, onClick, canvasOpen }: {
 interface SidebarProps {
   open: boolean;
   onClose: () => void;
+  onOpenPalette: () => void;
 }
 
-export default function Sidebar({ open, onClose }: SidebarProps) {
+export default function Sidebar({ open, onClose, onOpenPalette }: SidebarProps) {
   const { pathname } = useLocation();
   const navigate = useNavigate();
   const activePath = findActiveNavPath(pathname, navPaths);
@@ -402,6 +405,18 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
         aria-label={t('nav.aria.primary')}
       >
         <RailLogo />
+        {/* Command-palette trigger (also bound to ⌘K / Ctrl+K). */}
+        <div className="px-1.5 pt-2 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenPalette}
+            title={t('nav.cmdk.placeholder')}
+            aria-label={t('nav.cmdk.placeholder')}
+            className={railButtonClassName}
+          >
+            <Search className="h-[22px] w-[22px] shrink-0" />
+          </button>
+        </div>
         <nav className={railNavClassName} aria-label={t('nav.aria.primary')}>
           {visibleGroups.map((group, index) => (
             <div key={group.headingKey} className="space-y-1" role="group" aria-label={t(group.headingKey)}>
@@ -425,6 +440,9 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
             </div>
           ))}
         </nav>
+        <div className="border-t shrink-0 pt-2" style={{ borderColor: 'var(--pc-border)' }}>
+          <RailControls layout="rail" />
+        </div>
         <RailFooter version={version} hasUpdate={hasUpdate} onOpen={openUpgrade} />
       </aside>
 
@@ -450,6 +468,23 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
             />
           ))}
         </nav>
+        <div className="border-t shrink-0 pt-2" style={{ borderColor: 'var(--pc-border)' }}>
+          <div className="flex flex-row items-center gap-1 px-2 pb-0">
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenPalette();
+              }}
+              title={t('nav.cmdk.placeholder')}
+              aria-label={t('nav.cmdk.placeholder')}
+              className={railButtonClassName}
+            >
+              <Search className="h-[22px] w-[22px] shrink-0" />
+            </button>
+          </div>
+          <RailControls layout="drawer" />
+        </div>
         <DrawerFooter version={version} hasUpdate={hasUpdate} onOpen={openUpgrade} />
       </aside>
 

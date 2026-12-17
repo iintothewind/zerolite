@@ -23,3 +23,12 @@ export const railAsideStyle = {
   background: "var(--pc-bg-sidebar)",
   borderColor: "var(--pc-border)",
 } as const;
+
+// Icon buttons in the rail that are not navigation links (search, settings,
+// language, account, sign-out). Same footprint and idle/hover colours as the
+// nav links so the column reads as one list.
+export const railButtonClassName =
+  railLinkClassName +
+  " rounded-[var(--radius-md)] cursor-pointer transition-colors duration-150 " +
+  "text-pc-text-muted hover:text-pc-text-secondary hover:bg-[var(--pc-hover)] " +
+  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]";
