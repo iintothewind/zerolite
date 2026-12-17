@@ -310,3 +310,153 @@ test("an eval request on a non-html frame is answered with an explicit error", a
   assert.equal(body.payload, undefined);
   assert.match(body.error, /not scriptable/);
 });
+
+// ── Following new frames, and the lock an agent request puts on the canvas ──
+
+const svgFrame = (id: string) => ({
+  frame_id: id,
+  content_type: "svg",
+  content: `<svg id="${id}"/>`,
+  timestamp: new Date(0).toISOString(),
+});
+
+async function pushFrame(id: string): Promise<void> {
+  await act(async () => {
+    last().onmessage?.({ data: JSON.stringify({ type: "frame", canvas_id: "default", frame: svgFrame(id) }) });
+  });
+}
+
+async function pushEval(requestId: string): Promise<void> {
+  await act(async () => {
+    last().onmessage?.({
+      data: JSON.stringify({
+        type: "control",
+        canvas_id: "default",
+        request: { request_id: requestId, kind: "eval", expression: "1" },
+      }),
+    });
+  });
+}
+
+function shownId(): string | null {
+  assert.ok(renderer);
+  const iframes = renderer.root.findAll((n) => n.type === "iframe");
+  if (iframes.length === 0) return null;
+  const match = /<svg id="([^"]+)"/.exec(String(iframes[0]!.props.srcDoc));
+  return match ? match[1]! : null;
+}
+
+async function loadShown(): Promise<void> {
+  assert.ok(renderer);
+  const iframe = renderer.root.find((n) => n.type === "iframe");
+  await act(async () => iframe.props.onLoad());
+}
+
+function historyRow(id: string): ReactTestInstance {
+  assert.ok(renderer);
+  return renderer.root.find((n) => n.type === "button" && n.props["data-frame-id"] === id);
+}
+
+async function pick(id: string): Promise<void> {
+  await act(async () => {
+    historyRow(id).props.onClick();
+  });
+}
+
+function locked(): boolean {
+  assert.ok(renderer);
+  return renderer.root.findAll((n) => n.props["data-testid"] === "canvas-agent-lock").length > 0;
+}
+
+const wait = (ms: number) => act(async () => {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+});
+
+test("an earlier frame on screen stays there while new frames arrive", async () => {
+  const { t } = await import("../lib/i18n.ts");
+  await mountCanvas();
+  await openLast();
+  await pushFrame("a");
+  await pushFrame("b");
+  assert.equal(shownId(), "b", "a user on the live frame follows it");
+  await pick("a");
+  assert.equal(shownId(), "a");
+  await pushFrame("c");
+  await pushFrame("d");
+  assert.equal(shownId(), "a", "new frames do not replace the frame the user picked");
+  assert.ok(historyRow("d"), "the new frames are listed");
+  assert.ok(renderer);
+  const latest = renderer.root.find((n) => n.type === "button" && n.props.title === t("canvas.show_latest"));
+  await act(async () => latest.props.onClick());
+  assert.equal(shownId(), "d");
+  await pushFrame("e");
+  assert.equal(shownId(), "e", "after Latest the user follows again");
+});
+
+test("an agent request locks the canvas on the live frame, then gives the user's frame back", async () => {
+  posted.length = 0;
+  await mountCanvas();
+  await openLast();
+  await pushFrame("a");
+  await pushFrame("b");
+  await pick("a");
+  await pushEval("r1");
+  assert.ok(locked(), "the lock layer is up");
+  assert.equal(shownId(), "b", "the agent works on the live frame");
+  assert.ok(renderer);
+  assert.equal(renderer.root.find((n) => n.type === "fieldset").props.disabled, true, "history is locked");
+  await pick("a");
+  assert.equal(shownId(), "b", "a click during the lock changes nothing");
+  await loadShown();
+  await pushFrame("c");
+  assert.equal(shownId(), "b", "a new frame does not replace the frame the agent works on");
+  await wait(50);
+  assert.equal(posted.length, 1, "the agent got its answer");
+  await wait(500);
+  assert.equal(locked(), false);
+  assert.equal(shownId(), "a", "the user's frame is back");
+});
+
+test("a user following the live frame gets the newest frame once the agent is done", async () => {
+  await mountCanvas();
+  await openLast();
+  await pushFrame("a");
+  await loadShown();
+  await pushEval("r2");
+  assert.ok(locked());
+  await pushFrame("b");
+  assert.equal(shownId(), "a");
+  await wait(550);
+  assert.equal(locked(), false);
+  assert.equal(shownId(), "b");
+});
+
+test("an agent request stops a box being drawn, with a notice; drawn boxes stay", async () => {
+  const { t } = await import("../lib/i18n.ts");
+  await mountCanvas();
+  await openLast();
+  await pushFrame("a");
+  await loadShown();
+  assert.ok(renderer);
+  const toggle = renderer.root.find((n) => n.type === "button" && n.props["aria-pressed"] !== undefined
+    && n.props.title === t("canvas.select_region"));
+  await act(async () => toggle.props.onClick());
+  const overlay = () => renderer!.root.find((n) => n.type === "div" && n.props.onPointerDown && n.props.onPointerMove);
+  const at = (x: number, y: number) => ({
+    clientX: x,
+    clientY: y,
+    pointerId: 1,
+    currentTarget: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 300 }), setPointerCapture() {} },
+  });
+  await act(async () => overlay().props.onPointerDown(at(10, 10)));
+  await act(async () => overlay().props.onPointerUp(at(60, 60)));
+  await act(async () => overlay().props.onPointerDown(at(100, 100)));
+  await act(async () => overlay().props.onPointerMove(at(150, 150)));
+  await pushEval("r3");
+  const alert = renderer.root.find((n) => n.props.role === "alert");
+  assert.match(String(alert.props.children), /stopped/);
+  await wait(550);
+  assert.equal(locked(), false);
+  const boxes = renderer.root.findAll((n) => n.type === "div" && /border-2 border-pc-accent bg-pc-accent/.test(String(n.props.className)));
+  assert.equal(boxes.length, 1, "the finished box is kept, the one being drawn is dropped");
+});

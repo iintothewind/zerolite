@@ -29,6 +29,36 @@ export interface FrameGeometry {
 /** Most boxes one selection holds. */
 export const MAX_SELECTION_BOXES = 10;
 
+/**
+ * The boxes of a selection, with the frame they were drawn on: they belong to
+ * that frame's layout, so another frame on screen shows none of them, and
+ * they come back when that frame is shown again (after an agent request took
+ * the canvas for a moment).
+ */
+export interface FrameSelection {
+  frameId: string | null;
+  boxes: SelectionBox[];
+}
+
+export const EMPTY_SELECTION: FrameSelection = { frameId: null, boxes: [] };
+
+/** The boxes drawn on `frameId`. */
+export function boxesOn(selection: FrameSelection, frameId: string | null | undefined): SelectionBox[] {
+  return frameId != null && selection.frameId === frameId ? selection.boxes : [];
+}
+
+/** `box` added on `frameId`; boxes of another frame are dropped. */
+export function addBoxOn(selection: FrameSelection, frameId: string, box: SelectionBox): FrameSelection {
+  const boxes = boxesOn(selection, frameId);
+  if (boxes.length >= MAX_SELECTION_BOXES) return selection;
+  return { frameId, boxes: [...boxes, box] };
+}
+
+/** The selection without box `index` of `frameId`. */
+export function removeBoxOn(selection: FrameSelection, frameId: string, index: number): FrameSelection {
+  return { frameId, boxes: boxesOn(selection, frameId).filter((_, i) => i !== index) };
+}
+
 /** Smallest box side the window keeps, in CSS px (a click is not a box). */
 export const MIN_SELECTION_SIDE = 8;
 

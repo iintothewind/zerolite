@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { boxFromDrag, describeSelection, mapBox, readFrameGeometry } from './canvasSelection.logic.ts';
+import {
+  EMPTY_SELECTION,
+  MAX_SELECTION_BOXES,
+  addBoxOn,
+  boxFromDrag,
+  boxesOn,
+  describeSelection,
+  mapBox,
+  readFrameGeometry,
+  removeBoxOn,
+} from './canvasSelection.logic.ts';
 
 const frame = { frame_id: '1d78f3ed-d66b-4389-8ff1-502f95d08943', content_type: 'svg' };
 
@@ -90,4 +100,23 @@ test('readFrameGeometry is self-contained, so the frame bridge can embed it', ()
   assert.equal(typeof new Function(`return (${source});`)(), 'function');
   assert.ok(!source.includes('`') && !source.includes('${'), 'no template literals');
   assert.ok(!/\bimport\b|\brequire\(/.test(source), 'no imports');
+});
+
+test('boxes belong to the frame they were drawn on and come back with it', () => {
+  const box = { x: 1, y: 2, w: 30, h: 40 };
+  const sel = addBoxOn(addBoxOn(EMPTY_SELECTION, 'a', box), 'a', { ...box, x: 50 });
+  assert.equal(boxesOn(sel, 'a').length, 2);
+  // Another frame on screen (an agent request showed the live frame): none shown, none lost.
+  assert.deepEqual(boxesOn(sel, 'b'), []);
+  assert.equal(boxesOn(sel, 'a').length, 2);
+  assert.deepEqual(boxesOn(sel, undefined), []);
+  // Drawing on another frame starts that frame's selection.
+  assert.deepEqual(addBoxOn(sel, 'b', box), { frameId: 'b', boxes: [box] });
+  assert.deepEqual(boxesOn(removeBoxOn(sel, 'a', 0), 'a'), [{ ...box, x: 50 }]);
+});
+
+test('a selection holds at most MAX_SELECTION_BOXES boxes', () => {
+  let sel = EMPTY_SELECTION;
+  for (let i = 0; i < MAX_SELECTION_BOXES + 3; i++) sel = addBoxOn(sel, 'a', { x: i, y: 0, w: 10, h: 10 });
+  assert.equal(boxesOn(sel, 'a').length, MAX_SELECTION_BOXES);
 });

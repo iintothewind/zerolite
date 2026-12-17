@@ -36,7 +36,9 @@ export type CanvasBridgeOp =
       maxScale?: number;
     }
   | { op: 'export'; scale: number; maxScale: number; minLongEdge: number; margin: number; maxHeight: number }
-  | { op: 'geometry' };
+  | { op: 'geometry' }
+  /** Stop the running request `target` (an export); no answer follows. */
+  | { op: 'cancel'; target: string };
 
 /** Request the dashboard posts into an `html` frame. */
 export type CanvasBridgeRequest = CanvasBridgeOp & { __zcCanvas: 1; id: string };
@@ -73,7 +75,9 @@ export interface CanvasExportValue {
 //   capture — rasterizes the live document into a bounded JPEG;
 //   export  — draws the drawn part of the page (findContentBox) into one
 //             full-resolution PNG, posting progress messages before the
-//             answer (see canvasRaster.ts).
+//             answer (see canvasRaster.ts);
+//   cancel  — stops a running export at its next tile (the dashboard gave
+//             the frame to an agent request).
 const bridgeSource = `(function () {
   var serializeDocument = ${serializeDocument.toString()};
   var rasterize = ${rasterizeXhtml.toString()};
@@ -83,6 +87,7 @@ const bridgeSource = `(function () {
   var pngWriter = ${createPngWriter.toString()};
   var geometry = ${readFrameGeometry.toString()};
   var results = (window.__zcEvalResults = {});
+  var cancelled = {};
   function serialize(value) {
     if (value === undefined) return 'undefined';
     if (typeof Node !== 'undefined' && value instanceof Node) {
@@ -153,6 +158,10 @@ const bridgeSource = `(function () {
     if (ev.source !== window.parent) return;
     var m = ev.data;
     if (!m || m.${CANVAS_BRIDGE_TAG} !== 1 || typeof m.id !== 'string') return;
+    if (m.op === 'cancel') {
+      if (typeof m.target === 'string') cancelled[m.target] = true;
+      return;
+    }
     function reply(r) { r.${CANVAS_BRIDGE_TAG} = 1; r.id = m.id; window.parent.postMessage(r, '*'); }
     try {
       if (m.op === 'eval') reply({ ok: true, value: await evaluate(m.id, String(m.expression)) });
@@ -160,12 +169,15 @@ const bridgeSource = `(function () {
       else if (m.op === 'geometry') reply({ ok: true, value: geometry(window) });
       else if (m.op === 'export') {
         reply({ ok: true, value: await exportPage(m, function (done, total) {
+          if (cancelled[m.id]) throw new Error('cancelled');
           window.parent.postMessage({ ${CANVAS_BRIDGE_TAG}: 1, id: m.id, progress: [done, total] }, '*');
         }) });
       }
       else reply({ ok: false, error: 'unknown canvas bridge request' });
     } catch (e) {
       reply({ ok: false, error: String((e && e.message) || e) });
+    } finally {
+      delete cancelled[m.id];
     }
   });
 })();`;

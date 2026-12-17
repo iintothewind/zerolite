@@ -93,6 +93,108 @@ export function frameShownAfterRemoval<F extends { frame_id: string }>(
   return shown;
 }
 
+/**
+ * Whether a frame that just arrived replaces the one on screen: only while the
+ * user follows the live frame (the previous live frame, or nothing, is shown)
+ * and nothing holds the view — a region selection or an agent request.
+ */
+export function followsNewFrame(
+  shownId: string | undefined,
+  previousLiveId: string | undefined,
+  held: boolean,
+): boolean {
+  if (held) return false;
+  return shownId === undefined || shownId === previousLiveId;
+}
+
+/** What the user was looking at when an agent request took the canvas. */
+export interface ResumePoint<F> {
+  /** The frame on screen; null once it was removed. */
+  frame: F | null;
+  /** The user followed the live frame (and was not selecting a region). */
+  following: boolean;
+}
+
+/**
+ * The frame to show once the agent's requests finished: the live frame for a
+ * user who followed it, else the frame they were looking at (or the one they
+ * picked meanwhile), else the live frame when that one is gone.
+ */
+export function frameAfterAgent<F>(resume: ResumePoint<F> | null, live: F | null): F | null {
+  if (!resume || resume.following || !resume.frame) return live;
+  return resume.frame;
+}
+
+/** Memory a frame takes: its content is a UTF-16 string. */
+export function frameBytes(frame: { content: string }): number {
+  return frame.content.length * 2;
+}
+
+/**
+ * Earlier frames fetched for viewing, least recently used dropped first,
+ * bounded by count and by the memory their content takes. One frame larger
+ * than the byte budget is still kept, alone.
+ */
+export class FrameCache<F extends { frame_id: string; content: string }> {
+  private readonly entries = new Map<string, F>();
+  private readonly maxEntries: number;
+  private readonly maxBytes: number;
+  private total = 0;
+
+  constructor(maxEntries: number, maxBytes: number) {
+    this.maxEntries = maxEntries;
+    this.maxBytes = maxBytes;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get bytes(): number {
+    return this.total;
+  }
+
+  /** The cached frame, now the most recently used. */
+  get(frameId: string): F | undefined {
+    const frame = this.entries.get(frameId);
+    if (frame) {
+      this.entries.delete(frameId);
+      this.entries.set(frameId, frame);
+    }
+    return frame;
+  }
+
+  put(frame: F): void {
+    this.delete(frame.frame_id);
+    this.entries.set(frame.frame_id, frame);
+    this.total += frameBytes(frame);
+    while (this.entries.size > 1 && (this.entries.size > this.maxEntries || this.total > this.maxBytes)) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.delete(oldest);
+    }
+  }
+
+  delete(frameId: string): void {
+    const frame = this.entries.get(frameId);
+    if (!frame) return;
+    this.entries.delete(frameId);
+    this.total -= frameBytes(frame);
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.total = 0;
+  }
+}
+
+/** How many frames in `history` are newer than `frameId`; 0 when it is not listed. */
+export function newerFrameCount(history: { frame_id: string }[], frameId: string | undefined): number {
+  if (frameId === undefined) return 0;
+  const index = history.findIndex((m) => m.frame_id === frameId);
+  return index < 0 ? 0 : history.length - 1 - index;
+}
+
 interface CopyEnv {
   isSecureContext: boolean;
   clipboard?: { writeText(text: string): Promise<void> };

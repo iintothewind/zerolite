@@ -1,6 +1,6 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { memo, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { usePolling } from '@/hooks/usePolling';
-import { Monitor, Trash2, History, RefreshCw, Camera, ScanLine, X, Send, AlertTriangle, ImageDown, RotateCcw } from 'lucide-react';
+import { Monitor, Trash2, History, RefreshCw, Camera, ScanLine, X, Send, AlertTriangle, ImageDown, RotateCcw, Lock, SkipForward } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { basePath } from '@/lib/basePath';
 import { AUTH_EVENTS, getToken } from '@/lib/auth';
@@ -24,25 +24,35 @@ import {
   serializeDocument,
 } from './canvasRaster';
 import {
+  EMPTY_SELECTION,
   MAX_SELECTION_BOXES,
+  addBoxOn,
   boxFromDrag,
+  boxesOn,
   describeSelection,
   readFrameGeometry,
+  removeBoxOn,
   type FrameGeometry,
+  type FrameSelection,
   type SelectionBox,
 } from './canvasSelection.logic';
 import {
+  FrameCache,
   appendFrameMeta,
   copyText,
   execCopyIn,
+  followsNewFrame,
   formatFrameTime,
   formatFrameTimeFull,
+  frameAfterAgent,
   frameShownAfterRemoval,
   mergeHistory,
   metaOf,
+  newerFrameCount,
   removeFrameMeta,
   shortFrameId,
   type FrameMeta,
+  type ResumePoint,
 } from './canvasHistory.logic';
 
 interface CanvasFrame {
@@ -88,8 +98,10 @@ const REGION_MAX_SCALE = 4;
 const EVAL_BRIDGE_TIMEOUT_MS = 10000;
 const EVAL_BRIDGE_TIMEOUT_MAX_MS = 60000;
 const CAPTURE_BRIDGE_TIMEOUT_MS = 18000;
-// The capture indicator stays up at least this long so the user notices it.
+// The lock an agent request puts on the canvas stays up at least this long,
+// so the user notices it (and quick evals do not flicker it).
 const CAPTURE_PILL_MIN_MS = 1500;
+const AGENT_LOCK_MIN_MS = 400;
 const SELECTION_ACK_TIMEOUT_MS = 2000;
 // Full-page image export: output pixels per CSS px, and the tallest page drawn.
 const EXPORT_SCALE = 3;
@@ -102,8 +114,10 @@ const EXPORT_MARGIN = 16;
 const MAX_EXPORT_HEIGHT = 50000;
 // An export may run long; it fails only when no part finishes for this long.
 const EXPORT_IDLE_TIMEOUT_MS = 60000;
-// Earlier frames fetched for viewing, kept so clicking back and forth is instant.
+// Earlier frames fetched for viewing, kept so clicking back and forth is
+// instant; bounded by count and by the memory their content takes.
 const FRAME_CACHE_SIZE = 20;
+const FRAME_CACHE_BYTES = 48 * 1024 * 1024;
 // How long "Copied" stays next to the frame id.
 const COPIED_MS = 1500;
 
@@ -125,6 +139,13 @@ function exportFileName(canvasId: string): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
   return `${canvasId.replace(/[^\w.-]+/g, '_') || 'canvas'}-${stamp}.png`;
+}
+
+/** The error a user action ends with when an agent request took the canvas. */
+function interruptedError(): Error {
+  const err = new Error('interrupted by an agent request');
+  err.name = 'AbortError';
+  return err;
 }
 
 function downloadBlob(blob: Blob, name: string) {
@@ -151,7 +172,9 @@ export default function Canvas() {
   const [canvasList, setCanvasList] = useState<string[]>([]);
   const [removing, setRemoving] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'error' | 'ok'; text: string } | null>(null);
-  const [capturing, setCapturing] = useState(false);
+  // The agent request holding the canvas: user actions wait until it ends.
+  const [agentWork, setAgentWork] = useState<CanvasControl['kind'] | null>(null);
+  const [pendingFrameId, setPendingFrameId] = useState<string | null>(null);
   const [exporting, setExporting] = useState<string | null>(null);
   const [blocked, setBlocked] = useState(popupWasBlocked);
   const wsRef = useRef<WebSocket | null>(null);
@@ -163,11 +186,31 @@ export default function Canvas() {
   const displayedFrameRef = useRef<CanvasFrame | null>(null);
   const loadedFrameIdRef = useRef<string | null>(null);
   const loadWaitersRef = useRef<Array<() => void>>([]);
-  const frameCacheRef = useRef<Map<string, CanvasFrame>>(new Map());
+  const [frameCache] = useState(() => new FrameCache<CanvasFrame>(FRAME_CACHE_SIZE, FRAME_CACHE_BYTES));
+  // Agent requests running; while any is, the canvas belongs to the agent.
+  const agentOpsRef = useRef(0);
+  const agentTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const resumeRef = useRef<ResumePoint<CanvasFrame> | null>(null);
+  // The user's running action on the frame (export, sending a selection).
+  const userOpRef = useRef<AbortController | null>(null);
+  const historyFetchRef = useRef<AbortController | null>(null);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const canvasIdRef = useRef(canvasId);
   canvasIdRef.current = canvasId;
   displayedFrameRef.current = currentFrame;
+
+  // Region selection state lives up here: new frames and agent requests read it.
+  const [regionMode, setRegionMode] = useState(false);
+  const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
+  const [dragBox, setDragBox] = useState<SelectionBox | null>(null);
+  const [selection, setSelection] = useState<FrameSelection>(EMPTY_SELECTION);
+  const [sending, setSending] = useState(false);
+  const regionModeRef = useRef(regionMode);
+  regionModeRef.current = regionMode;
+  const dragStartRef = useRef(dragStart);
+  dragStartRef.current = dragStart;
+  // Region mode began on the live frame: leaving it goes back to following.
+  const regionFollowRef = useRef(false);
 
   const showNotice = useCallback((tone: 'error' | 'ok', text: string) => {
     setNotice({ tone, text });
@@ -176,22 +219,19 @@ export default function Canvas() {
   }, []);
 
   useEffect(() => {
+    const agentTimers = agentTimersRef.current;
     return () => {
       if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
       if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      agentTimers.forEach((timer) => clearTimeout(timer));
+      agentTimers.clear();
+      userOpRef.current?.abort();
+      historyFetchRef.current?.abort();
+      frameCache.clear();
     };
-  }, []);
+  }, [frameCache]);
 
-  const rememberFrame = useCallback((frame: CanvasFrame) => {
-    const cache = frameCacheRef.current;
-    cache.delete(frame.frame_id);
-    cache.set(frame.frame_id, frame);
-    while (cache.size > FRAME_CACHE_SIZE) {
-      const oldest = cache.keys().next().value;
-      if (oldest === undefined) break;
-      cache.delete(oldest);
-    }
-  }, []);
+  const rememberFrame = useCallback((frame: CanvasFrame) => frameCache.put(frame), [frameCache]);
 
   // A frame was removed (here or by another viewer): drop it, and follow the
   // frame now current unless an earlier frame is on screen. Applied twice
@@ -199,13 +239,14 @@ export default function Canvas() {
   const applyRemoval = useCallback(
     (frameId: string, current: CanvasFrame | null) => {
       const previousLiveId = liveFrameRef.current?.frame_id;
-      frameCacheRef.current.delete(frameId);
+      frameCache.delete(frameId);
+      if (resumeRef.current?.frame?.frame_id === frameId) resumeRef.current.frame = null;
       if (current) {
         liveFrameRef.current = current;
         rememberFrame(current);
       } else {
         liveFrameRef.current = null;
-        frameCacheRef.current.clear();
+        frameCache.clear();
       }
       setCurrentFrame((shown) => frameShownAfterRemoval(shown, frameId, previousLiveId, current));
       setHistory((prev) => {
@@ -213,7 +254,7 @@ export default function Canvas() {
         return current ? appendFrameMeta(next, metaOf(current)) : next;
       });
     },
-    [rememberFrame],
+    [frameCache, rememberFrame],
   );
 
   // The stored history of `id` (kept by the gateway across restarts), merged
@@ -261,10 +302,11 @@ export default function Canvas() {
   }, []);
 
   /** Show `frame` (if it is not already shown) and wait until its document loaded. */
-  const showLoaded = useCallback(async (frame: CanvasFrame): Promise<void> => {
+  const showLoaded = useCallback(async (frame: CanvasFrame, signal?: AbortSignal): Promise<void> => {
     if (displayedFrameRef.current?.frame_id !== frame.frame_id) setCurrentFrame(frame);
     const deadline = Date.now() + 5000;
     while (loadedFrameIdRef.current !== frame.frame_id) {
+      if (signal?.aborted) throw interruptedError();
       if (Date.now() > deadline) throw new Error('the canvas frame did not finish loading');
       await new Promise<void>((resolve) => {
         loadWaitersRef.current.push(resolve);
@@ -279,13 +321,27 @@ export default function Canvas() {
       request: CanvasBridgeOp,
       timeoutMs: number,
       onProgress?: (done: number, total: number) => void,
+      signal?: AbortSignal,
     ): Promise<T> => {
       const target = iframeRef.current?.contentWindow;
       if (!target) return Promise.reject(new Error('the canvas frame is not available'));
+      if (signal?.aborted) return Promise.reject(interruptedError());
       const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
       return new Promise<T>((resolve, reject) => {
+        const settle = () => {
+          clearTimeout(timer);
+          window.removeEventListener('message', onMessage);
+          signal?.removeEventListener('abort', onAbort);
+        };
+        // The user's action gave way to an agent request: stop it in the frame too.
+        const onAbort = () => {
+          settle();
+          target.postMessage({ __zcCanvas: 1, id: `${id}-cancel`, op: 'cancel', target: id }, '*');
+          reject(interruptedError());
+        };
         const onTimeout = () => {
           window.removeEventListener('message', onMessage);
+          signal?.removeEventListener('abort', onAbort);
           reject(
             new Error(
               onProgress
@@ -307,11 +363,12 @@ export default function Canvas() {
             timer = setTimeout(onTimeout, timeoutMs);
             return;
           }
-          window.removeEventListener('message', onMessage);
+          settle();
           if (data.ok) resolve((data.value ?? '') as T);
           else reject(new Error(data.error || 'the canvas frame reported an error'));
         }
         window.addEventListener('message', onMessage);
+        signal?.addEventListener('abort', onAbort);
         // The sandboxed frame has an opaque origin, so no narrower target fits.
         const message: CanvasBridgeRequest = { __zcCanvas: 1, id, ...request };
         target.postMessage(message, '*');
@@ -375,7 +432,11 @@ export default function Canvas() {
 
   /** Draw the drawn part of the shown frame, past the visible area, into one full-resolution PNG. */
   const exportShown = useCallback(
-    async (frame: CanvasFrame, onProgress: (done: number, total: number) => void): Promise<CanvasExportValue> => {
+    async (
+      frame: CanvasFrame,
+      onProgress: (done: number, total: number) => void,
+      signal?: AbortSignal,
+    ): Promise<CanvasExportValue> => {
       if (frame.content_type === 'html') {
         return bridgeCall<CanvasExportValue>(
           {
@@ -388,8 +449,12 @@ export default function Canvas() {
           },
           EXPORT_IDLE_TIMEOUT_MS,
           onProgress,
+          signal,
         );
       }
+      const checkAbort = () => {
+        if (signal?.aborted) throw interruptedError();
+      };
       // Non-scriptable frames: lay out a copy in a hidden frame that runs no
       // script (sandboxed without allow-scripts), so its full size can be read.
       const iframe = iframeRef.current;
@@ -408,13 +473,16 @@ export default function Canvas() {
           probe.srcdoc = srcdoc;
           document.body.appendChild(probe);
         });
+        checkAbort();
         const doc = probe.contentDocument;
         if (!doc) throw new Error('the canvas frame could not be laid out');
         const extent = measureDocument(doc, MAX_EXPORT_HEIGHT);
         const background =
           getComputedStyle(document.documentElement).getPropertyValue('--pc-bg-base').trim() || '#1e1e24';
         const xhtml = serializeDocument(doc);
-        const box = (await findContentBox(xhtml, extent, EXPORT_MARGIN, background)) ?? {
+        const found = await findContentBox(xhtml, extent, EXPORT_MARGIN, background);
+        checkAbort();
+        const box = found ?? {
           x: 0,
           y: 0,
           width: extent.width,
@@ -433,7 +501,11 @@ export default function Canvas() {
             maxScale: EXPORT_MAX_SCALE,
             minLongEdge: EXPORT_MIN_LONG_EDGE,
             background,
-            onProgress,
+            // Throwing here stops the export at the next tile.
+            onProgress: (done, total) => {
+              checkAbort();
+              onProgress(done, total);
+            },
           },
           createPngWriter,
         );
@@ -446,12 +518,61 @@ export default function Canvas() {
   );
 
   // ── Agent requests (eval / screenshot) ────────────────────────────────────
+  // An agent request takes the canvas: the user's running action on the frame
+  // stops (with a notice), user actions are locked, and the live frame is
+  // shown until the last request ends; then the user gets back the frame they
+  // were looking at, or the newest frame when they were following it.
+  const beginAgentOp = useCallback(
+    (kind: CanvasControl['kind']) => {
+      if (agentOpsRef.current === 0) {
+        const shown = displayedFrameRef.current;
+        const live = liveFrameRef.current;
+        resumeRef.current = {
+          frame: shown,
+          following: !regionModeRef.current && (!shown || shown.frame_id === live?.frame_id),
+        };
+        const running = userOpRef.current;
+        const drawing = dragStartRef.current !== null;
+        userOpRef.current = null;
+        running?.abort();
+        setDragStart(null);
+        setDragBox(null);
+        if (running || drawing) showNotice('error', t('canvas.agent_interrupted'));
+      }
+      agentOpsRef.current += 1;
+      setAgentWork(kind);
+    },
+    [showNotice],
+  );
+
+  const endAgentOp = useCallback((kind: CanvasControl['kind'], started: number) => {
+    const release = () => {
+      agentOpsRef.current = Math.max(0, agentOpsRef.current - 1);
+      if (agentOpsRef.current > 0) return;
+      const next = frameAfterAgent(resumeRef.current, liveFrameRef.current);
+      resumeRef.current = null;
+      setAgentWork(null);
+      if (next) setCurrentFrame(next);
+    };
+    const minMs = kind === 'screenshot' ? CAPTURE_PILL_MIN_MS : AGENT_LOCK_MIN_MS;
+    const wait = minMs - (Date.now() - started);
+    if (wait <= 0) {
+      release();
+      return;
+    }
+    const timer = setTimeout(() => {
+      agentTimersRef.current.delete(timer);
+      release();
+    }, wait);
+    agentTimersRef.current.add(timer);
+  }, []);
+
   const handleControl = useCallback(
     async (id: string, request: CanvasControl) => {
       let payload: string | undefined;
       let error: string | undefined;
       const started = Date.now();
-      if (request.kind === 'screenshot') setCapturing(true);
+      beginAgentOp(request.kind);
       try {
         const live = liveFrameRef.current;
         if (!live) throw new Error('the canvas is empty');
@@ -473,10 +594,7 @@ export default function Canvas() {
       } catch (err) {
         error = errorText(err);
       } finally {
-        if (request.kind === 'screenshot') {
-          const wait = Math.max(0, CAPTURE_PILL_MIN_MS - (Date.now() - started));
-          setTimeout(() => setCapturing(false), wait);
-        }
+        endAgentOp(request.kind, started);
       }
       try {
         await apiFetch(`/api/canvas/${encodeURIComponent(id)}/result`, {
@@ -487,7 +605,7 @@ export default function Canvas() {
         // 409: another open viewer answered first. Nothing to do either way.
       }
     },
-    [bridgeCall, captureShown, showLoaded],
+    [beginAgentOp, bridgeCall, captureShown, endAgentOp, showLoaded],
   );
 
   // ── Socket ────────────────────────────────────────────────────────────────
@@ -553,14 +671,22 @@ export default function Canvas() {
         setAllowNetwork(msg.allow_network === true);
         if (msg.frame.content_type === 'clear') {
           liveFrameRef.current = null;
+          if (resumeRef.current) resumeRef.current = { frame: null, following: true };
           setCurrentFrame(null);
           setHistory([]);
-          frameCacheRef.current.clear();
+          frameCache.clear();
         } else {
           const frame = msg.frame;
+          const previousLiveId = liveFrameRef.current?.frame_id;
           liveFrameRef.current = frame;
           rememberFrame(frame);
-          setCurrentFrame(frame);
+          // Only a user following the live frame is moved to the new one: an
+          // earlier frame, a region selection or an agent request keeps the
+          // frame on screen (the history list shows the new one).
+          const held = regionModeRef.current || agentOpsRef.current > 0;
+          if (followsNewFrame(displayedFrameRef.current?.frame_id, previousLiveId, held)) {
+            setCurrentFrame(frame);
+          }
           setHistory((prev) => appendFrameMeta(prev, metaOf(frame)));
         }
       } else if (msg.type === 'frame_removed' && msg.frame_id) {
@@ -574,7 +700,7 @@ export default function Canvas() {
     };
 
     wsRef.current = ws;
-  }, [applyRemoval, getWsUrl, handleControl, loadHistory, rememberFrame]);
+  }, [applyRemoval, frameCache, getWsUrl, handleControl, loadHistory, rememberFrame]);
 
   useEffect(() => {
     connectWs(canvasId);
@@ -683,6 +809,10 @@ export default function Canvas() {
     if (!id || id === canvasId) return;
     setNotice(null);
     setRegionMode(false);
+    setSelection(EMPTY_SELECTION);
+    historyFetchRef.current?.abort();
+    historyFetchRef.current = null;
+    setPendingFrameId(null);
     rememberCanvas(id);
     try {
       const url = new URL(window.location.href);
@@ -693,7 +823,7 @@ export default function Canvas() {
       // no history API (tests): the state change alone is enough.
     }
     liveFrameRef.current = null;
-    frameCacheRef.current.clear();
+    frameCache.clear();
     setCanvasId(id);
     setCurrentFrame(null);
     setHistory([]);
@@ -702,28 +832,53 @@ export default function Canvas() {
   };
 
   // Show an earlier frame: the live one, one fetched before, or fetched now.
-  const showHistoryFrame = async (frameId: string) => {
+  // Only the last click counts: a fetch still running for an earlier click is
+  // aborted, so a late answer never replaces the frame picked after it.
+  const showHistoryFrame = useCallback(
+    async (frameId: string) => {
+      if (agentOpsRef.current > 0) return;
+      historyFetchRef.current?.abort();
+      historyFetchRef.current = null;
+      setPendingFrameId(null);
+      const live = liveFrameRef.current;
+      if (live?.frame_id === frameId) {
+        setCurrentFrame(live);
+        return;
+      }
+      const cached = frameCache.get(frameId);
+      if (cached) {
+        setCurrentFrame(cached);
+        return;
+      }
+      const id = canvasIdRef.current;
+      const fetchCtl = new AbortController();
+      historyFetchRef.current = fetchCtl;
+      setPendingFrameId(frameId);
+      try {
+        const data = await apiFetch<{ frame: CanvasFrame }>(
+          `/api/canvas/${encodeURIComponent(id)}/frames/${encodeURIComponent(frameId)}`,
+          { signal: fetchCtl.signal },
+        );
+        if (fetchCtl.signal.aborted || canvasIdRef.current !== id || !data.frame) return;
+        rememberFrame(data.frame);
+        // An agent request took the canvas meanwhile: show it once it ends.
+        if (agentOpsRef.current > 0) resumeRef.current = { frame: data.frame, following: false };
+        else setCurrentFrame(data.frame);
+      } catch (err) {
+        if (!fetchCtl.signal.aborted) showNotice('error', `${t('canvas.frame_load_failed')}${errorText(err)}`);
+      } finally {
+        if (historyFetchRef.current === fetchCtl) {
+          historyFetchRef.current = null;
+          setPendingFrameId(null);
+        }
+      }
+    },
+    [frameCache, rememberFrame, showNotice],
+  );
+
+  const showLatest = () => {
     const live = liveFrameRef.current;
-    if (live?.frame_id === frameId) {
-      setCurrentFrame(live);
-      return;
-    }
-    const cached = frameCacheRef.current.get(frameId);
-    if (cached) {
-      setCurrentFrame(cached);
-      return;
-    }
-    const id = canvasId;
-    try {
-      const data = await apiFetch<{ frame: CanvasFrame }>(
-        `/api/canvas/${encodeURIComponent(id)}/frames/${encodeURIComponent(frameId)}`,
-      );
-      if (canvasIdRef.current !== id || !data.frame) return;
-      rememberFrame(data.frame);
-      setCurrentFrame(data.frame);
-    } catch (err) {
-      showNotice('error', `${t('canvas.frame_load_failed')}${errorText(err)}`);
-    }
+    if (live && agentOpsRef.current === 0) void showHistoryFrame(live.frame_id);
   };
 
   // Copy the full id of the shown frame; over plain http the clipboard API is
@@ -758,7 +913,7 @@ export default function Canvas() {
   // was the current one; the last one leaves the canvas empty.
   const handleRemove = async () => {
     const frame = currentFrame;
-    if (!frame || removing) return;
+    if (!frame || removing || agentOpsRef.current > 0) return;
     setNotice(null);
     setRemoving(true);
     const id = canvasId;
@@ -786,41 +941,47 @@ export default function Canvas() {
   // CSS px, and SVG units for an SVG) into this agent's chat draft as text.
   // The overlay takes the wheel, so the frame cannot scroll while boxes are
   // drawn: viewport boxes and the scroll read at send time stay consistent.
-  const [regionMode, setRegionMode] = useState(false);
-  const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
-  const [dragBox, setDragBox] = useState<SelectionBox | null>(null);
-  const [boxes, setBoxes] = useState<SelectionBox[]>([]);
-  const [sending, setSending] = useState(false);
+  // Region mode holds the frame on screen (new frames do not replace it).
+  const shownFrameId = currentFrame?.frame_id;
+  const boxes = boxesOn(selection, shownFrameId);
 
-  const exitRegionMode = () => {
+  const enterRegionMode = () => {
+    regionFollowRef.current =
+      !!displayedFrameRef.current && displayedFrameRef.current.frame_id === liveFrameRef.current?.frame_id;
+    setRegionMode(true);
+  };
+
+  // Leaving region mode drops the boxes; a user who started it on the live
+  // frame follows the live frame again.
+  const exitRegionMode = useCallback(() => {
     setRegionMode(false);
     setDragStart(null);
     setDragBox(null);
-    setBoxes([]);
-  };
+    setSelection(EMPTY_SELECTION);
+    const live = liveFrameRef.current;
+    if (regionFollowRef.current && live && agentOpsRef.current === 0) setCurrentFrame(live);
+    regionFollowRef.current = false;
+  }, []);
 
-  // Boxes belong to the layout they were drawn on: a new frame drops them.
-  const shownFrameId = currentFrame?.frame_id;
+  // Boxes belong to the layout they were drawn on: they show only on their
+  // frame; a drag in progress ends when the frame changes.
   useEffect(() => {
     setDragStart(null);
     setDragBox(null);
-    setBoxes([]);
   }, [shownFrameId]);
 
-  // Esc leaves region selection (but not while the selection is being sent).
+  // Esc leaves region selection (but not while the selection is being sent,
+  // nor while an agent request holds the canvas).
   useEffect(() => {
-    if (!regionMode || sending) return;
+    if (!regionMode || sending || agentWork) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       event.preventDefault();
-      setRegionMode(false);
-      setDragStart(null);
-      setDragBox(null);
-      setBoxes([]);
+      exitRegionMode();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [regionMode, sending]);
+  }, [regionMode, sending, agentWork, exitRegionMode]);
 
   const pointIn = (event: React.PointerEvent<HTMLDivElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
@@ -831,7 +992,7 @@ export default function Canvas() {
   };
 
   const onRegionDown = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (sending || boxes.length >= MAX_SELECTION_BOXES) return;
+    if (sending || agentOpsRef.current > 0 || boxes.length >= MAX_SELECTION_BOXES) return;
     event.currentTarget.setPointerCapture?.(event.pointerId);
     const p = pointIn(event);
     setDragStart(p);
@@ -850,17 +1011,21 @@ export default function Canvas() {
   const onRegionUp = (event: React.PointerEvent<HTMLDivElement>) => {
     if (dragStart) {
       const box = boxFromDrag(dragStart, pointIn(event));
-      if (box) setBoxes((list) => (list.length < MAX_SELECTION_BOXES ? [...list, box] : list));
+      const frameId = displayedFrameRef.current?.frame_id;
+      if (box && frameId) setSelection((sel) => addBoxOn(sel, frameId, box));
     }
     setDragStart(null);
     setDragBox(null);
   };
-  const removeBox = (index: number) => setBoxes((list) => list.filter((_, i) => i !== index));
+  const removeBox = (index: number) => {
+    const frameId = displayedFrameRef.current?.frame_id;
+    if (frameId) setSelection((sel) => removeBoxOn(sel, frameId, index));
+  };
 
   /** Where the shown frame is scrolled, how big its page is, and its SVG's units. */
-  const frameGeometry = async (frame: CanvasFrame): Promise<FrameGeometry> => {
+  const frameGeometry = async (frame: CanvasFrame, signal?: AbortSignal): Promise<FrameGeometry> => {
     if (frame.content_type === 'html') {
-      return bridgeCall<FrameGeometry>({ op: 'geometry' }, CAPTURE_BRIDGE_TIMEOUT_MS);
+      return bridgeCall<FrameGeometry>({ op: 'geometry' }, CAPTURE_BRIDGE_TIMEOUT_MS, undefined, signal);
     }
     // Script-free frames share this origin (sandbox allow-same-origin only).
     const win = iframeRef.current?.contentWindow;
@@ -870,26 +1035,31 @@ export default function Canvas() {
 
   const sendSelection = async () => {
     const frame = displayedFrameRef.current;
-    if (!frame || boxes.length === 0) return;
+    if (!frame || boxes.length === 0 || agentOpsRef.current > 0) return;
+    const op = new AbortController();
+    userOpRef.current = op;
     setSending(true);
     try {
-      await showLoaded(frame);
-      const text = describeSelection(canvasId, frame, boxes, await frameGeometry(frame));
+      await showLoaded(frame, op.signal);
+      const text = describeSelection(canvasId, frame, boxes, await frameGeometry(frame, op.signal));
+      if (op.signal.aborted) return;
       const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
       const acked = await new Promise<boolean>((resolve) => {
-        const timer = setTimeout(() => {
+        const finish = (ok: boolean) => {
+          clearTimeout(timer);
           off();
-          resolve(false);
-        }, SELECTION_ACK_TIMEOUT_MS);
+          op.signal.removeEventListener('abort', onAbort);
+          resolve(ok);
+        };
+        const onAbort = () => finish(false);
+        const timer = setTimeout(() => finish(false), SELECTION_ACK_TIMEOUT_MS);
         const off = onCanvasMessage((message) => {
-          if (message.type === 'selection-ack' && message.id === id) {
-            clearTimeout(timer);
-            off();
-            resolve(true);
-          }
+          if (message.type === 'selection-ack' && message.id === id) finish(true);
         });
+        op.signal.addEventListener('abort', onAbort);
         postCanvasMessage({ type: 'selection', id, canvasId, text });
       });
+      if (op.signal.aborted) return;
       if (acked) {
         showNotice('ok', t('canvas.region_sent').replace('{agent}', canvasId));
         exitRegionMode();
@@ -897,22 +1067,29 @@ export default function Canvas() {
         showNotice('error', t('canvas.region_no_chat').replace('{agent}', canvasId));
       }
     } catch (err) {
-      showNotice('error', `${t('canvas.region_failed')}${errorText(err)}`);
+      if (!op.signal.aborted) showNotice('error', `${t('canvas.region_failed')}${errorText(err)}`);
     } finally {
+      if (userOpRef.current === op) userOpRef.current = null;
       setSending(false);
     }
   };
 
   const exportImage = async () => {
     const frame = displayedFrameRef.current;
-    if (!frame || exporting) return;
+    if (!frame || exporting || agentOpsRef.current > 0) return;
+    const op = new AbortController();
+    userOpRef.current = op;
     setNotice(null);
     setExporting(t('canvas.exporting').replace('{done}', '0').replace('{total}', '…'));
     try {
-      await showLoaded(frame);
-      const out = await exportShown(frame, (done, total) =>
-        setExporting(t('canvas.exporting').replace('{done}', String(done)).replace('{total}', String(total))),
+      await showLoaded(frame, op.signal);
+      const out = await exportShown(
+        frame,
+        (done, total) =>
+          setExporting(t('canvas.exporting').replace('{done}', String(done)).replace('{total}', String(total))),
+        op.signal,
       );
+      if (op.signal.aborted) return;
       downloadBlob(out.blob, exportFileName(canvasId));
       let text = t('canvas.export_done')
         .replace('{width}', String(out.width))
@@ -920,13 +1097,18 @@ export default function Canvas() {
       if (out.truncated) text += t('canvas.export_truncated').replace('{max}', String(MAX_EXPORT_HEIGHT));
       showNotice('ok', text);
     } catch (err) {
-      showNotice('error', `${t('canvas.export_failed')}${errorText(err)}`);
+      if (!op.signal.aborted) showNotice('error', `${t('canvas.export_failed')}${errorText(err)}`);
     } finally {
+      if (userOpRef.current === op) userOpRef.current = null;
       setExporting(null);
     }
   };
 
   const isLive = !!currentFrame && currentFrame.frame_id === liveFrameRef.current?.frame_id;
+  const locked = agentWork !== null;
+  const newerFrames = useMemo(() => newerFrameCount(history, shownFrameId), [history, shownFrameId]);
+  const historyNewestFirst = useMemo(() => [...history].reverse(), [history]);
+  const agentWorkText = agentWork === 'screenshot' ? t('canvas.capturing') : t('canvas.agent_reading');
 
   // ── Render ────────────────────────────────────────────────────────────────
   return (
@@ -940,6 +1122,7 @@ export default function Canvas() {
           id="canvas-pick"
           value={canvasId}
           onChange={(e) => switchCanvas(e.target.value)}
+          disabled={locked}
           className="h-7 px-2 rounded-[var(--radius-md)] font-mono text-xs border border-pc-border bg-pc-input text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40"
         >
           {canvasOptions.map((id) => (
@@ -954,13 +1137,18 @@ export default function Canvas() {
         {lagged > 0 && (
           <Badge tone="warn">{t('canvas.lagged').replace('{n}', String(lagged))}</Badge>
         )}
-        {capturing && (
+        {agentWork && (
           <span
             role="status"
+            title={t('canvas.agent_lock_hint')}
             className="inline-flex items-center gap-1.5 h-6 px-2.5 rounded-full font-medium border border-orange-500/40 bg-orange-500/15 text-orange-300"
           >
-            <Camera className="h-3.5 w-3.5" aria-hidden="true" />
-            {t('canvas.capturing')}
+            {agentWork === 'screenshot' ? (
+              <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            {agentWorkText}
           </span>
         )}
         <span className="ml-auto text-pc-text-muted">
@@ -1003,6 +1191,18 @@ export default function Canvas() {
                 {formatFrameTime(currentFrame.timestamp)}
               </span>
               {!isLive && <span className="ml-2 text-status-warning">{t('canvas.history_frame')}</span>}
+              {!isLive && liveFrameRef.current && (
+                <button
+                  type="button"
+                  onClick={showLatest}
+                  disabled={locked}
+                  title={t('canvas.show_latest')}
+                  className="ml-2 inline-flex items-center gap-1 text-pc-accent hover:underline disabled:opacity-50 disabled:no-underline"
+                >
+                  <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
+                  {t('canvas.latest').replace('{n}', String(newerFrames))}
+                </button>
+              )}
             </>
           )}
         </span>
@@ -1010,7 +1210,7 @@ export default function Canvas() {
           variant="ghost"
           size="sm"
           onClick={exportImage}
-          disabled={!currentFrame || !!exporting}
+          disabled={!currentFrame || !!exporting || locked}
           title={t('canvas.export_image_hint')}
         >
           <ImageDown className="h-4 w-4" />
@@ -1019,8 +1219,8 @@ export default function Canvas() {
         <Button
           variant={regionMode ? 'primary' : 'ghost'}
           size="sm"
-          onClick={() => (regionMode ? exitRegionMode() : setRegionMode(true))}
-          disabled={!currentFrame}
+          onClick={() => (regionMode ? exitRegionMode() : enterRegionMode())}
+          disabled={!currentFrame || locked}
           aria-pressed={regionMode}
           title={t('canvas.select_region')}
         >
@@ -1042,7 +1242,7 @@ export default function Canvas() {
           variant="ghost"
           size="sm"
           onClick={handleRemove}
-          disabled={!currentFrame || removing}
+          disabled={!currentFrame || removing || locked}
           title={t('canvas.remove_frame')}
           aria-label={t('canvas.remove_frame')}
         >
@@ -1168,7 +1368,12 @@ export default function Canvas() {
                       ? t('canvas.region_full').replace('{max}', String(MAX_SELECTION_BOXES))
                       : t('canvas.region_count').replace('{n}', String(boxes.length))}
                 </span>
-                <Button variant="ghost" size="sm" onClick={() => setBoxes([])} disabled={sending || boxes.length === 0}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setSelection(EMPTY_SELECTION)}
+                  disabled={sending || boxes.length === 0}
+                >
                   <RotateCcw className="h-4 w-4" />
                   {t('canvas.region_reset')}
                 </Button>
@@ -1183,6 +1388,20 @@ export default function Canvas() {
               </div>
             </div>
           )}
+
+          {agentWork && currentFrame && (
+            /* The agent's request owns the frame: block the user until it ends.
+               This layer is outside the frame, so it is not in a screenshot. */
+            <div
+              data-testid="canvas-agent-lock"
+              className="absolute inset-0 z-20 flex items-start justify-center pt-6 bg-slate-900/30 cursor-wait"
+            >
+              <span className="inline-flex items-center gap-2 px-3 py-2 rounded-[var(--radius-md)] text-xs font-medium border border-orange-500/40 bg-pc-elevated text-orange-300 shadow">
+                <Lock className="h-4 w-4" aria-hidden="true" />
+                {agentWorkText} · {t('canvas.agent_lock_hint')}
+              </span>
+            </div>
+          )}
         </div>
 
         {showHistory && currentFrame && (
@@ -1193,42 +1412,18 @@ export default function Canvas() {
             {history.length === 0 ? (
               <p className="p-3 text-xs text-pc-text-muted">{t('canvas.no_frames')}</p>
             ) : (
-              <div className="space-y-1 p-2">
-                {[...history].reverse().map((frame) => {
-                  const active = currentFrame?.frame_id === frame.frame_id;
-                  return (
-                    <button
-                      key={frame.frame_id}
-                      onClick={() => void showHistoryFrame(frame.frame_id)}
-                      className={[
-                        'w-full text-left px-2 py-1.5 rounded-[var(--radius-sm)] text-xs transition-colors border',
-                        active
-                          ? 'bg-pc-accent/10 border-pc-accent/30'
-                          : 'border-transparent hover:bg-[var(--pc-hover)]',
-                      ].join(' ')}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono truncate">
-                          <span className="text-pc-accent">{frame.content_type}</span>
-                          <span className="text-pc-text-muted">{' · '}</span>
-                          <span className="text-pc-text-secondary" title={frame.frame_id}>
-                            {shortFrameId(frame.frame_id)}
-                          </span>
-                        </span>
-                        <span
-                          className="shrink-0 text-pc-text-muted"
-                          title={formatFrameTimeFull(frame.timestamp)}
-                        >
-                          {formatFrameTime(frame.timestamp)}
-                        </span>
-                      </div>
-                      <div className="truncate mt-0.5 text-[0.65rem] text-pc-text-muted">
-                        {frame.preview}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
+              /* A disabled fieldset locks every row without re-rendering them. */
+              <fieldset disabled={locked} className="m-0 min-w-0 border-0 p-2 space-y-1 disabled:opacity-60">
+                {historyNewestFirst.map((frame) => (
+                  <HistoryRow
+                    key={frame.frame_id}
+                    frame={frame}
+                    active={currentFrame.frame_id === frame.frame_id}
+                    pending={pendingFrameId === frame.frame_id}
+                    onPick={showHistoryFrame}
+                  />
+                ))}
+              </fieldset>
             )}
           </aside>
         )}
@@ -1236,3 +1431,44 @@ export default function Canvas() {
     </div>
   );
 }
+
+/** One history entry. Memoized: a new frame re-renders only the rows that changed. */
+const HistoryRow = memo(function HistoryRow({
+  frame,
+  active,
+  pending,
+  onPick,
+}: {
+  frame: FrameMeta;
+  active: boolean;
+  pending: boolean;
+  onPick: (frameId: string) => Promise<void>;
+}) {
+  return (
+    <button
+      type="button"
+      data-frame-id={frame.frame_id}
+      onClick={() => void onPick(frame.frame_id)}
+      aria-busy={pending || undefined}
+      className={[
+        'w-full text-left px-2 py-1.5 rounded-[var(--radius-sm)] text-xs transition-colors border disabled:cursor-not-allowed',
+        active ? 'bg-pc-accent/10 border-pc-accent/30' : 'border-transparent hover:bg-[var(--pc-hover)]',
+        pending ? 'animate-pulse' : '',
+      ].join(' ')}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-mono truncate">
+          <span className="text-pc-accent">{frame.content_type}</span>
+          <span className="text-pc-text-muted">{' · '}</span>
+          <span className="text-pc-text-secondary" title={frame.frame_id}>
+            {shortFrameId(frame.frame_id)}
+          </span>
+        </span>
+        <span className="shrink-0 text-pc-text-muted" title={formatFrameTimeFull(frame.timestamp)}>
+          {formatFrameTime(frame.timestamp)}
+        </span>
+      </div>
+      <div className="truncate mt-0.5 text-[0.65rem] text-pc-text-muted">{frame.preview}</div>
+    </button>
+  );
+});

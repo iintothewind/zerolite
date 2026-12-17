@@ -84,7 +84,8 @@ rendered.
 - **R11: The user can point at places in the canvas; the chat gets their
   coordinates, not pictures.** Select region in the canvas window → drag one
   or more boxes (numbered, each removable, Reset clears them, at most 10;
-  a new frame drops them) → Send coordinates to chat. The text travels over
+  they belong to the frame they were drawn on and show only on it; leaving
+  region mode drops them) → Send coordinates to chat. The text travels over
   BroadcastChannel (`selection`) to the chat pane of the agent whose canvas
   it is (`takeCanvasSelections`), which appends it to the draft for the user
   to add an instruction to; the window shows whether a chat took it
@@ -275,7 +276,26 @@ rendered.
   copies the full id: the async clipboard needs a secure context, and the
   dashboard is usually opened over plain http on a LAN address, so the
   window falls back to a selection copy (`execCommand('copy')`) and, if
-  that fails too, shows the id selected for Ctrl+C.
+  that fails too, shows the id selected for Ctrl+C. Only a user following
+  the live frame is moved to a new frame; one looking at an earlier frame,
+  or selecting a region, keeps it, and the header offers "Latest (N newer)"
+  (`followsNewFrame`). Only the last history click counts: a fetch still
+  running for an earlier one is aborted. Fetched frames are cached, at most
+  20 and 48 MiB of content, least recently used out first (`FrameCache`);
+  rows are memoized, so a new frame does not re-render the whole list.
+- **R21: An agent request owns the canvas until it ends.** From the moment
+  an `eval` or `screenshot` request arrives until its last one ends (at
+  least 400 ms, 1.5 s for a screenshot, so the user sees it), the window
+  shows the live frame, does not swap in newer frames, and locks the user
+  out: canvas switch, history, select region, export and remove are
+  disabled, and a layer over the frame (outside it, so not in a screenshot)
+  says the agent is reading or capturing it. A user action running on the
+  frame when the request arrives (an export, sending a selection, a box
+  being drawn) is stopped, with a notice: the agent's result must come from
+  the frame it asked about. An html export is cancelled inside the frame
+  too (bridge `cancel`). Afterwards the user gets back the frame they were
+  looking at (or picked meanwhile) and its boxes, or the newest frame when
+  they were following it (`frameAfterAgent`).
 - **R20: The window removes one frame, not the canvas.** The trash button
   removes the frame on screen, in one click (no confirm step):
   `DELETE /api/canvas/{id}/frames/{frame_id}` drops it from memory and from

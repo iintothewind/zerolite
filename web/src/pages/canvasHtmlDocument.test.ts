@@ -65,3 +65,11 @@ test('the bridge answers capture, full-page export and geometry requests', () =>
   assert.ok(bridge.includes("m.op === 'geometry'"));
   assert.ok(bridge.includes('progress: [done, total]'), 'export reports progress before answering');
 });
+
+test('the bridge stops a running export on cancel, at its next tile', () => {
+  const doc = canvasHtmlDocument('<p>hi</p>');
+  const bridge = doc.slice(doc.indexOf('<script>(function () {'), doc.indexOf('</script>'));
+  assert.ok(bridge.includes("m.op === 'cancel'"));
+  assert.ok(bridge.includes("if (cancelled[m.id]) throw new Error('cancelled');"));
+  assert.ok(bridge.includes('delete cancelled[m.id];'), 'a finished request forgets its cancel mark');
+});

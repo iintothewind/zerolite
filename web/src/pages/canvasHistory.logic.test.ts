@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  FrameCache,
   appendFrameMeta,
+  followsNewFrame,
+  frameAfterAgent,
+  newerFrameCount,
   copyText,
   formatFrameTime,
   formatFrameTimeFull,
@@ -113,4 +117,64 @@ test('copy reports failure when nothing copied, so the id can be shown instead',
     execCopy: () => false,
   });
   assert.equal(ok, false);
+});
+
+test('a new frame replaces the shown one only for a user following the live frame', () => {
+  assert.equal(followsNewFrame('b', 'b', false), true);
+  assert.equal(followsNewFrame(undefined, undefined, false), true);
+  // An earlier frame is on screen: it stays.
+  assert.equal(followsNewFrame('a', 'b', false), false);
+  // Region selection or an agent request holds the view, even on the live frame.
+  assert.equal(followsNewFrame('b', 'b', true), false);
+});
+
+test('after the agent the user gets back their frame, or the newest one when following', () => {
+  const [a, c] = [meta('a'), meta('c')];
+  assert.equal(frameAfterAgent({ frame: a, following: false }, c), a);
+  assert.equal(frameAfterAgent({ frame: a, following: true }, c), c);
+  // Their frame was removed meanwhile, or nothing was recorded.
+  assert.equal(frameAfterAgent({ frame: null, following: false }, c), c);
+  assert.equal(frameAfterAgent(null, c), c);
+});
+
+test('newer frame count is what the Latest button shows', () => {
+  const list = [meta('a'), meta('b'), meta('c')];
+  assert.equal(newerFrameCount(list, 'a'), 2);
+  assert.equal(newerFrameCount(list, 'c'), 0);
+  assert.equal(newerFrameCount(list, 'x'), 0);
+  assert.equal(newerFrameCount(list, undefined), 0);
+});
+
+test('the frame cache is bounded by count and by memory, least recently used out first', () => {
+  const frame = (id: string, chars: number) => ({ frame_id: id, content: 'x'.repeat(chars) });
+  const byCount = new FrameCache<ReturnType<typeof frame>>(2, 1 << 20);
+  byCount.put(frame('a', 1));
+  byCount.put(frame('b', 1));
+  assert.ok(byCount.get('a'), 'a is now the most recently used');
+  byCount.put(frame('c', 1));
+  assert.equal(byCount.get('b'), undefined);
+  assert.ok(byCount.get('a'));
+  assert.equal(byCount.size, 2);
+
+  // 100 chars take 200 bytes: a 450-byte budget holds two of them.
+  const byBytes = new FrameCache<ReturnType<typeof frame>>(20, 450);
+  byBytes.put(frame('a', 100));
+  byBytes.put(frame('b', 100));
+  byBytes.put(frame('c', 100));
+  assert.equal(byBytes.size, 2);
+  assert.equal(byBytes.bytes, 400);
+  assert.equal(byBytes.get('a'), undefined);
+  // Putting the same frame again does not count it twice.
+  byBytes.put(frame('c', 100));
+  assert.equal(byBytes.bytes, 400);
+  // One frame over the budget is kept alone.
+  byBytes.put(frame('big', 1000));
+  assert.equal(byBytes.size, 1);
+  assert.equal(byBytes.bytes, 2000);
+  byBytes.delete('big');
+  assert.equal(byBytes.bytes, 0);
+  byBytes.put(frame('d', 1));
+  byBytes.clear();
+  assert.equal(byBytes.size, 0);
+  assert.equal(byBytes.bytes, 0);
 });
