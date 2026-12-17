@@ -1817,7 +1817,15 @@ mod tests {
     #[cfg(not(target_os = "windows"))]
     fn native_default_and_with_shell_are_different() {
         let default = NativeRuntime::new();
-        let configured = NativeRuntime::with_shell("bash".into());
+        // The default is the login shell, or `bash` when the user has no
+        // passwd entry (a container run as the host uid): configure a shell
+        // that differs from it either way.
+        let other = if shell_stem(&default_shell()) == "sh" {
+            "bash"
+        } else {
+            "sh"
+        };
+        let configured = NativeRuntime::with_shell(other.into());
         let cwd = std::env::temp_dir();
         let default_debug = format!(
             "{:?}",
