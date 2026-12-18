@@ -34,6 +34,26 @@ test('links open in a new tab; in-page anchors do not', () => {
   assert.doesNotMatch(html, /href="#fn"[^>]*target=/);
 });
 
+test('unsafe link schemes become plain text, not an anchor to the chat page', () => {
+  const html = render(
+    '[ok](https://example.com) [js](javascript:alert(1)) [dt](data:text/html;base64,PGgxPng8L2gxPg==) ' +
+      '[img](data:image/svg+xml;base64,PHN2Zy8+) [mail](mailto:a@b.com) [rel](/agent/zero)',
+  );
+  assert.doesNotMatch(html, /href=""/);
+  assert.doesNotMatch(html, /javascript:|data:/);
+  for (const text of ['js', 'dt', 'img']) assert.match(html, new RegExp(`<span class="chat-link-blocked">${text}</span>`));
+  assert.match(html, /href="https:\/\/example.com"/);
+  assert.match(html, /href="mailto:a@b.com"/);
+  assert.match(html, /href="\/agent\/zero"/);
+});
+
+test('html comments are dropped, also across lines; code keeps them', () => {
+  assert.equal(render('before <!-- hidden --> after'), '<p>before  after</p>');
+  assert.equal(render('<!--\nmultiline\n-->\n\ntext'), '<p>text</p>');
+  assert.match(render('`<!-- kept -->`'), /&lt;!-- kept --&gt;/);
+  assert.match(render('open <!-- never closed\n\nstill here'), /still here/);
+});
+
 test('code fences get highlight classes, including scala, toml and dockerfile', () => {
   const samples: Record<string, string> = {
     scala: 'object A { def f(x: Int): Int = x + 1 }',

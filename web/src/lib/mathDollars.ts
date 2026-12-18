@@ -8,7 +8,8 @@
  *
  * - the opening `$` is followed by a non-space character;
  * - the closing `$` is the next unescaped `$` on the same line, has a
- *   non-space character before it and no digit right after it.
+ *   non-space character before it and no digit, ASCII letter, `_` or `{`
+ *   right after it (stricter than Pandoc, for text without spaces).
  *
  * `$x$`, `$a^2+b^2=c^2$` and `$$…$$` are untouched. Fenced and indented code,
  * inline code spans and autolinks are left as written, so a backslash never
@@ -20,7 +21,11 @@ const FENCE = /^ {0,3}(`{3,}|~{3,})/;
 const LIST_ITEM = /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/;
 const AUTOLINK = /^<[a-zA-Z][a-zA-Z0-9+.-]{1,31}:[^\s<>]*>/;
 const SPACE = /\s/;
-const DIGIT = /[0-9]/;
+// Pandoc only forbids a digit after the closer. A letter, `_` or `{` is
+// refused too: in Chinese text there is no space before the next variable
+// ("$HOME、$PATH", "变量$HOME和$PATH"), and "**$HOME** and **$PATH**" puts a
+// `*` there, so the `$` of the second variable would otherwise close the first.
+const NOT_AFTER_CLOSER = /[0-9A-Za-z_{]/;
 
 function indentWidth(line: string): number {
   let w = 0;
@@ -47,7 +52,7 @@ function findCloser(s: string, open: number): number {
       if (s[j + 1] === '$') return -1;
       const before = s[j - 1] ?? '';
       const after = s[j + 1];
-      if (SPACE.test(before) || (after !== undefined && DIGIT.test(after))) return -1;
+      if (SPACE.test(before) || (after !== undefined && NOT_AFTER_CLOSER.test(after))) return -1;
       return j;
     }
   }

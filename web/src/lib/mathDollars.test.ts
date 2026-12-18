@@ -10,6 +10,18 @@ test('prices and shell variables become literal dollars', () => {
   assert.equal(fix('from $5 to $10'), 'from \\$5 to \\$10');
 });
 
+test('variables without spaces around them (Chinese text, bold) stay text', () => {
+  assert.equal(fix('用 $HOME、$PATH'), '用 \\$HOME、\\$PATH');
+  assert.equal(fix('变量$HOME和$PATH'), '变量\\$HOME和\\$PATH');
+  assert.equal(fix('**$HOME** and **$PATH**'), '**\\$HOME** and **\\$PATH**');
+  assert.equal(fix('${HOME}和${PATH}'), '\\${HOME}和\\${PATH}');
+});
+
+test('inline math next to Chinese text still works', () => {
+  assert.equal(fix('其中$x$是变量'), '其中$x$是变量');
+  assert.equal(fix('面积为$\\pi r^2$。'), '面积为$\\pi r^2$。');
+});
+
 test('real inline math is left alone', () => {
   for (const s of ['$x$', 'where $a^2+b^2=c^2$ holds', 'both $x$ and $y_1$.', '$\\{a\\}$ set', '$x$, then']) {
     assert.equal(fix(s), s);

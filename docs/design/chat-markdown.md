@@ -16,7 +16,9 @@
   the end of the message, and everything after it stops rendering as markdown.
   Autolinks (`<https://x>`) are a separate construct and keep working.
 - **R3: Links open in a new tab** (`noopener noreferrer`); `#` anchors keep
-  default navigation.
+  default navigation. react-markdown's URL filter empties `javascript:`,
+  `data:` and other unsafe schemes; such a link renders as plain text
+  (`chat-link-blocked`), because `<a href="">` would still open the chat page.
 - **R4: Highlighting is `rehype-highlight` with lowlight `common` plus scala,
   dockerfile, nginx, powershell and properties** (`lib/chatHighlight.ts`),
   `detect: false`. Colors are `--hl-*` variables with a dark and a light set,
@@ -46,6 +48,12 @@
 - **R8: A single `$` must look like math to be math.** `remark-math` pairs any
   two single dollars, so "costs $5 and $10" and "$HOME and $PATH" became
   formulas. `lib/mathDollars.ts` escapes, before parsing, every single `$` that
-  fails Pandoc's rule: a non-space after the opener, and a closer that is the
-  next `$` on the same line with a non-space before it and no digit after it.
-  Fenced and indented code, code spans, autolinks and `$$` are untouched.
+  fails a stricter Pandoc rule: a non-space after the opener, and a closer that
+  is the next `$` on the same line with a non-space before it and no digit,
+  ASCII letter, `_` or `{` after it. The extra characters cover text with no
+  space before the next variable ("$HOME、$PATH", "**$HOME** and **$PATH**");
+  math next to Chinese text ("其中$x$是变量") still renders. Fenced and
+  indented code, code spans, autolinks and `$$` are untouched.
+- **R9: HTML comments are dropped before parsing** (`lib/htmlComments.ts`),
+  also across lines; with R2 they would otherwise show as text. Comments in
+  code stay; an unclosed `<!--` is left as written.

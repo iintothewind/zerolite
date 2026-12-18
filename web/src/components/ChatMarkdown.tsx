@@ -8,13 +8,18 @@ import 'katex/dist/katex.min.css';
 import ChatImage from '@/components/ChatImage';
 import MermaidBlock from '@/components/MermaidBlock';
 import { chatHighlightAliases, chatHighlightLanguages, chatHighlightPlainText } from '@/lib/chatHighlight';
+import { stripHtmlComments } from '@/lib/htmlComments';
 import { escapeNonMathDollars } from '@/lib/mathDollars';
 import remarkNoHtml from '@/lib/remarkNoHtml';
 
 // Open chat links in a new tab so navigation never replaces the live chat
 // page. In-page anchors (e.g. GFM footnote refs) keep default navigation.
+// react-markdown's URL filter turns `javascript:`, `data:` and other unsafe
+// schemes into an empty href; an anchor with `href=""` would still open the
+// chat page itself, so such a link is shown as plain text.
 function ChatLink({ node: _node, href, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { node?: unknown }) {
-  return href?.startsWith('#') ? (
+  if (!href) return <span className="chat-link-blocked">{props.children}</span>;
+  return href.startsWith('#') ? (
     <a {...props} href={href} />
   ) : (
     <a {...props} href={href} target="_blank" rel="noopener noreferrer" />
@@ -66,8 +71,9 @@ const rehypePlugins: React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']
  * behave the same everywhere.
  */
 export default function ChatMarkdown({ children }: { children: string }) {
-  // Prices and shell variables (`$5`, `$HOME`) stay text, not math.
-  const source = useMemo(() => escapeNonMathDollars(children), [children]);
+  // HTML comments are dropped; prices and shell variables (`$5`, `$HOME`)
+  // stay text, not math.
+  const source = useMemo(() => escapeNonMathDollars(stripHtmlComments(children)), [children]);
   return (
     <ReactMarkdown remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={chatMarkdownComponents}>
       {source}
