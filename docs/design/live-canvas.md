@@ -308,6 +308,20 @@ rendered.
   `clear` action. Without a frame, export, select, history and remove are
   disabled; reconnect is not, because it is the way back after the socket
   drops.
+- **R22: The agent goes back to an earlier frame with `load_frame`, then
+  `update`.** `update` edits only the current frame, so the user naming an
+  earlier frame ("change frame e83e14c5") left the agent no path: it put the
+  frame id in `canvas_id`, got the empty canvas `zero:e83e14c5`, and a
+  successful "is empty". `load_frame(frame_id)` finds the frame in the
+  history (the whole id or a prefix of 4+ characters; without `canvas_id`,
+  in all of the agent's own canvases, an ambiguous prefix refused), publishes
+  a copy of it as a new current frame (the history is kept, nothing is
+  dropped; loading the current frame publishes nothing), and returns its
+  source like `snapshot`, so the next `update` can quote it. A separate
+  `update_frame` was rejected: restore-then-update covers it, restore alone
+  is useful, and the patch path stays single. `snapshot` and `update` on a
+  canvas with no frame now fail, naming the agent's canvases with content
+  and saying that a frame id is not a canvas id.
 
 ## Limits
 
@@ -336,7 +350,8 @@ rendered.
 
 `crates/zeroclaw-tools/src/canvas.rs` (`CanvasStore::{request, resolve, patch,
 commit_over, list_info, list_all, ensure_loaded, history_meta, frame}`,
-`apply_edits`, `combine_sources`, `decode_screenshot`, `CanvasTool`),
+`apply_edits`, `combine_sources`, `decode_screenshot`, `CanvasTool`
+(`load_frame`, `find_frame`, `no_frame_hint`)),
 `crates/zeroclaw-tools/src/canvas_archive.rs`,
 `crates/zeroclaw-tools/src/canvas_images.rs`,
 `WebFetchTool::fetch_image_bytes` in `crates/zeroclaw-tools/src/web_fetch.rs`, `crates/zeroclaw-gateway/src/canvas.rs`

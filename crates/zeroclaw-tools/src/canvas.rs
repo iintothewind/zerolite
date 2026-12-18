@@ -97,11 +97,15 @@ const ACTIONS: &[&str] = &[
     "render",
     "update",
     "snapshot",
+    "load_frame",
     "list",
     "clear",
     "eval",
     "screenshot",
 ];
+
+/// Shortest frame id prefix `load_frame` accepts.
+const MIN_FRAME_PREFIX: usize = 4;
 
 /// A single canvas frame (one render).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1492,7 +1496,11 @@ impl CanvasTool {
             ))
         };
         let Some(current) = self.store.snapshot(canvas_id) else {
-            return fail(PatchError::Empty);
+            return failure(format!(
+                "Update of canvas '{canvas_id}' failed, nothing changed: {}. {}",
+                PatchError::Empty,
+                self.no_frame_hint(canvas_id).await
+            ));
         };
         let authored = match apply_edits(current.authored(), edits) {
             Ok(authored) => authored,
@@ -1510,6 +1518,140 @@ impl CanvasTool {
             )),
             Err(e) => fail(e),
         }
+    }
+
+    /// What to tell an agent that named a canvas with no frame: which of its
+    /// canvases have one, and that a frame id is not a canvas id.
+    async fn no_frame_hint(&self, canvas_id: &str) -> String {
+        let canvases: Vec<String> = self
+            .store
+            .list_all(self.owner.as_deref())
+            .await
+            .into_iter()
+            .filter(|info| info.frame_id.is_some() && info.canvas_id != canvas_id)
+            .map(|info| info.canvas_id)
+            .collect();
+        let known = if canvases.is_empty() {
+            "No canvas has content.".to_string()
+        } else {
+            format!("Canvases with content: {}.", canvases.join(", "))
+        };
+        format!(
+            "{known} canvas_id names a canvas, not a frame: to show or edit an earlier frame, \
+             call load_frame with its frame_id."
+        )
+    }
+
+    /// Find `wanted`, a whole frame id or a prefix of one, in the history of
+    /// `canvases`: the canvas holding it and the full frame id.
+    async fn find_frame(
+        &self,
+        canvases: &[String],
+        wanted: &str,
+    ) -> Result<(String, String), String> {
+        let mut hits: Vec<(String, String)> = Vec::new();
+        for canvas in canvases {
+            for meta in self.store.history_meta(canvas).await {
+                if meta.frame_id == wanted {
+                    return Ok((canvas.clone(), meta.frame_id));
+                }
+                if wanted.len() >= MIN_FRAME_PREFIX && meta.frame_id.starts_with(wanted) {
+                    hits.push((canvas.clone(), meta.frame_id));
+                }
+            }
+        }
+        match hits.len() {
+            1 => Ok(hits.remove(0)),
+            0 => {
+                let place = match canvases {
+                    [only] => format!("canvas '{only}'"),
+                    _ => "this agent's canvases".to_string(),
+                };
+                let short = if wanted.len() < MIN_FRAME_PREFIX {
+                    format!(" (a prefix needs at least {MIN_FRAME_PREFIX} characters)")
+                } else {
+                    String::new()
+                };
+                Err(format!(
+                    "No frame '{wanted}' in the history of {place}{short}."
+                ))
+            }
+            _ => Err(format!(
+                "Frame prefix '{wanted}' matches {} frames ({}); give more of the frame id.",
+                hits.len(),
+                hits.iter()
+                    .map(|(canvas, id)| format!("{id} on '{canvas}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+
+    /// Make an earlier frame the current one again, as a new frame at the
+    /// end of the history, so `update` edits it. Without `canvas_id` the
+    /// frame is looked up in all of this agent's canvases.
+    async fn load_frame(&self, canvas_id: Option<&str>, frame_id: &str) -> ToolResult {
+        let canvases: Vec<String> = match canvas_id {
+            Some(id) => vec![id.to_string()],
+            None => self
+                .store
+                .list_all(self.owner.as_deref())
+                .await
+                .into_iter()
+                .map(|info| info.canvas_id)
+                .collect(),
+        };
+        let (canvas_id, frame_id) = match self.find_frame(&canvases, frame_id).await {
+            Ok(found) => found,
+            Err(error) => return failure(error),
+        };
+        let canvas_id = canvas_id.as_str();
+        self.store.ensure_loaded(canvas_id).await;
+        let Some(frame) = self.store.frame(canvas_id, &frame_id).await else {
+            return failure(format!(
+                "Frame '{frame_id}' of canvas '{canvas_id}' could not be read."
+            ));
+        };
+        let already = self
+            .store
+            .snapshot(canvas_id)
+            .is_some_and(|current| current.frame_id == frame_id);
+        let (shown, note) = if already {
+            (frame, "It is already the current frame".to_string())
+        } else {
+            let copy =
+                frame_with_source(&frame.content_type, frame.authored(), frame.content.clone());
+            match self.store.render_frame(canvas_id, copy) {
+                Some(shown) => (
+                    shown,
+                    format!("Loaded frame {frame_id} as the current frame"),
+                ),
+                None => {
+                    return failure(format!(
+                        "Maximum canvas count ({MAX_CANVAS_COUNT}) reached. Clear unused canvases first."
+                    ));
+                }
+            }
+        };
+        let authored = shown.authored();
+        let (content, truncated) = snapshot_content(authored);
+        let mut body = json!({
+            "canvas_id": canvas_id,
+            "frame_id": shown.frame_id,
+            "loaded_from": frame_id,
+            "content_type": shown.content_type,
+            "content": content,
+            "timestamp": shown.timestamp,
+            "note": format!("{note}; update now edits it (canvas_id '{canvas_id}')."),
+        });
+        if truncated {
+            body["truncated"] = json!(format!(
+                "showing the first {} of {} bytes",
+                content.len(),
+                authored.len()
+            ));
+        }
+        success(serde_json::to_string_pretty(&body).unwrap_or_else(|_| content.to_string()))
     }
 
     async fn screenshot(&self, canvas_id: &str, region: Option<[f64; 4]>) -> ToolResult {
@@ -1619,7 +1761,9 @@ impl Tool for CanvasTool {
          default, or append/prepend to the current frame), update (change part of the current \
          frame: edits=[{old_text,new_text}], each old_text must occur exactly once in the \
          current source; prefer it over render for small changes), snapshot (current source), \
-         list (all canvases and whether a window shows them), clear, eval (run JavaScript inside \
+         load_frame (frame_id: make an earlier frame of the history current again and get its \
+         source; then update edits it; the whole frame_id or a prefix of it, canvas_id may be \
+         omitted), list (all canvases and whether a window shows them), clear, eval (run JavaScript inside \
          the live html frame and get its JSON result; timeout_secs), screenshot (capture the \
          canvas as rendered in the user's browser and see it as an image; region=[x,y,width,height] \
          in page CSS px captures only that area, enlarged when small: use it to read what the user \
@@ -1632,7 +1776,8 @@ impl Tool for CanvasTool {
          set [canvas] allow_network = true. If a library does not load, put it in the page \
          itself (download it, then render with content_path; up to 10 MB). eval and screenshot \
          need the user's Canvas window open on that canvas. canvas_id defaults to this agent's \
-         own canvas; any other name is another canvas of this agent. Canvases and their \
+         own canvas; any other name is another canvas of this agent. A frame_id (as render and \
+         update report it) is never a canvas_id. Canvases and their \
          history survive restarts."
     }
 
@@ -1643,11 +1788,18 @@ impl Tool for CanvasTool {
                 "action": {
                     "type": "string",
                     "description": "Action to perform on the canvas.",
-                    "enum": ["render", "update", "snapshot", "list", "clear", "eval", "screenshot"]
+                    "enum": ["render", "update", "snapshot", "load_frame", "list", "clear", "eval", "screenshot"]
                 },
                 "canvas_id": {
                     "type": "string",
-                    "description": "Canvas to act on. Omit to use this agent's own canvas."
+                    "description": "Canvas to act on (a canvas name such as 'notes', never a frame id). \
+                        Omit to use this agent's own canvas; for load_frame, omit to search all of \
+                        this agent's canvases."
+                },
+                "frame_id": {
+                    "type": "string",
+                    "description": "For load_frame: the frame to make current again, as render or \
+                        update reported it (the whole id or at least its first 4 characters)."
                 },
                 "content_type": {
                     "type": "string",
@@ -1773,8 +1925,29 @@ impl Tool for CanvasTool {
                         serde_json::to_string_pretty(&body).unwrap_or_else(|_| content.to_string()),
                     )
                 }
-                None => success(format!("Canvas '{canvas_id}' is empty")),
+                None => failure(format!(
+                    "Canvas '{canvas_id}' has no frame. {}",
+                    self.no_frame_hint(canvas_id).await
+                )),
             },
+
+            "load_frame" => {
+                let Some(frame_id) = args
+                    .get("frame_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                else {
+                    return Ok(failure(
+                        "Missing required parameter: frame_id (for load_frame action)",
+                    ));
+                };
+                let named = args
+                    .get("canvas_id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|id| !id.trim().is_empty());
+                self.load_frame(named.then_some(canvas_id), frame_id).await
+            }
 
             "list" => {
                 let infos = self.store.list_all(self.owner.as_deref()).await;
@@ -1972,8 +2145,129 @@ mod tests {
             .execute(json!({"action": "snapshot", "canvas_id": "empty"}))
             .await
             .unwrap();
-        assert!(result.success);
-        assert!(result.output.contains("empty"));
+        assert!(!result.success);
+        let error = result.error.unwrap();
+        assert!(error.contains("has no frame"));
+        assert!(error.contains("load_frame"));
+    }
+
+    #[tokio::test]
+    async fn a_frame_id_given_as_canvas_id_names_the_real_canvases() {
+        let store = CanvasStore::new();
+        let tool = CanvasTool::new(store.clone()).with_agent("zero");
+        let frame = store.render("zero", "html", "<p>one</p>").unwrap();
+        let short = &frame.frame_id[..8];
+        let snapshot = tool
+            .execute(json!({"action": "snapshot", "canvas_id": short}))
+            .await
+            .unwrap();
+        assert!(!snapshot.success);
+        let error = snapshot.error.unwrap();
+        assert!(error.contains(&format!("'zero:{short}' has no frame")));
+        assert!(error.contains("Canvases with content: zero."));
+
+        let update = tool
+            .execute(json!({"action": "update", "canvas_id": short,
+                "edits": [{"old_text": "one", "new_text": "two"}]}))
+            .await
+            .unwrap();
+        assert!(!update.success);
+        assert!(update.error.unwrap().contains("load_frame"));
+    }
+
+    #[tokio::test]
+    async fn load_frame_makes_an_earlier_frame_current_for_update() {
+        let store = CanvasStore::new();
+        let tool = CanvasTool::new(store.clone()).with_agent("zero");
+        let one = store.render("zero", "html", "<p>one</p>").unwrap();
+        store.render("zero", "html", "<p>two</p>").unwrap();
+        store.render("zero:notes", "html", "<p>notes</p>").unwrap();
+
+        // A prefix, no canvas_id: found in the agent's canvases.
+        let loaded = tool
+            .execute(json!({"action": "load_frame", "frame_id": &one.frame_id[..8]}))
+            .await
+            .unwrap();
+        assert!(loaded.success, "{:?}", loaded.error);
+        let body: serde_json::Value = serde_json::from_str(&loaded.output.to_string()).unwrap();
+        assert_eq!(body["canvas_id"], "zero");
+        assert_eq!(body["loaded_from"], one.frame_id.as_str());
+        assert_eq!(body["content"], "<p>one</p>");
+        let current = store.snapshot("zero").unwrap();
+        assert_ne!(current.frame_id, one.frame_id);
+        assert_eq!(body["frame_id"], current.frame_id.as_str());
+        assert_eq!(current.content, "<p>one</p>");
+        // Kept in the history: one, two, the loaded copy.
+        assert_eq!(store.history_meta("zero").await.len(), 3);
+
+        let updated = tool
+            .execute(json!({"action": "update",
+                "edits": [{"old_text": "one", "new_text": "uno"}]}))
+            .await
+            .unwrap();
+        assert!(updated.success, "{:?}", updated.error);
+        assert_eq!(store.snapshot("zero").unwrap().content, "<p>uno</p>");
+
+        // Loading the current frame publishes nothing new.
+        let current = store.snapshot("zero").unwrap();
+        let again = tool
+            .execute(json!({"action": "load_frame", "canvas_id": "zero",
+                "frame_id": current.frame_id}))
+            .await
+            .unwrap();
+        assert!(again.success);
+        assert!(
+            again
+                .output
+                .to_string()
+                .contains("already the current frame")
+        );
+        assert_eq!(store.history_meta("zero").await.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn load_frame_refuses_unknown_short_and_other_agents_frames() {
+        let store = CanvasStore::new();
+        let tool = CanvasTool::new(store.clone()).with_agent("zero");
+        store.render("zero", "html", "<p>mine</p>").unwrap();
+        let theirs = store.render("ivar", "html", "<p>theirs</p>").unwrap();
+
+        let missing = tool.execute(json!({"action": "load_frame"})).await.unwrap();
+        assert!(missing.error.unwrap().contains("frame_id"));
+
+        let other = tool
+            .execute(json!({"action": "load_frame", "frame_id": theirs.frame_id}))
+            .await
+            .unwrap();
+        assert!(!other.success);
+        assert!(other.error.unwrap().contains("No frame"));
+        assert_eq!(store.snapshot("ivar").unwrap().frame_id, theirs.frame_id);
+
+        let short = tool
+            .execute(json!({"action": "load_frame", "frame_id": "ab"}))
+            .await
+            .unwrap();
+        assert!(short.error.unwrap().contains("at least 4 characters"));
+    }
+
+    #[tokio::test]
+    async fn load_frame_reads_a_frame_kept_only_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = archived_store(dir.path());
+        let one = first.render("zero", "html", "<p>one</p>").unwrap();
+        first.render("zero", "html", "<p>two</p>").unwrap();
+        settle(&first);
+
+        // A restarted gateway: nothing in memory yet.
+        let second = archived_store(dir.path());
+        let tool = CanvasTool::new(second.clone()).with_agent("zero");
+        let loaded = tool
+            .execute(json!({"action": "load_frame", "frame_id": one.frame_id}))
+            .await
+            .unwrap();
+        assert!(loaded.success, "{:?}", loaded.error);
+        assert_eq!(second.snapshot("zero").unwrap().content, "<p>one</p>");
+        assert_eq!(second.history_meta("zero").await.len(), 3);
     }
 
     #[tokio::test]
@@ -2755,7 +3049,10 @@ mod tests {
         let tool = CanvasTool::new(CanvasStore::new());
         let result = tool.execute(json!({})).await.unwrap();
         let error = result.error.unwrap();
-        assert!(error.contains("render, update, snapshot, list"), "{error}");
+        assert!(
+            error.contains("render, update, snapshot, load_frame, list"),
+            "{error}"
+        );
     }
 
     #[test]
