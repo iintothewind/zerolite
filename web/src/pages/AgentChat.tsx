@@ -1,5 +1,5 @@
-import { memo, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, useId } from 'react';
-import { Link, Navigate, useParams } from 'react-router-dom';
+import { lazy, memo, Suspense, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, useId } from 'react';
+import { Navigate, useParams } from 'react-router-dom';
 import { ChatSwitcher } from '@/components/ChatSwitcher';
 import { Bot, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, FolderOpen, MoreVertical } from 'lucide-react';
 import ChatMarkdown from '@/components/ChatMarkdown';
@@ -18,6 +18,11 @@ import {
   type CommandSpec,
 } from '@/lib/slashCommands';
 import { Button, Card } from '@/components/ui';
+
+// The Files panel, loaded on first open like the workspace route it shares.
+const AgentWorkspacePanel = lazy(() =>
+  import('@/pages/AgentWorkspaceExplorer').then((m) => ({ default: m.AgentWorkspacePanel })),
+);
 import { NotAvailable } from '@/components/auth/NotAvailable';
 import { stripServerTimestamp } from '@/lib/stripServerTimestamp';
 import {
@@ -175,12 +180,12 @@ export function AgentChatInner({
     sessionId,
     hydrated,
     addLocalMessage,
+    shakeHistory,
     abortSession,
     pendingApproval,
     respondToApproval,
     pendingQuestions,
     respondToQuestion,
-    shakeHistory,
     contextEffectiveWindow,
     contextTrimBudgetTokens,
     contextInputTokens,
@@ -381,6 +386,9 @@ export function AgentChatInner({
   });
   // Drawer / sheet: page memory only, closed by default.
   const [todoOverlayOpen, setTodoOverlayOpen] = useState(false);
+  // Files panel over this pane. Not a route: navigating away would unmount
+  // the chat, close its socket and rebuild the agent's history on return.
+  const [filesOpen, setFilesOpen] = useState(false);
   useEffect(() => {
     if (todoLayout === 'sidebar' || todoItems.length === 0) setTodoOverlayOpen(false);
   }, [todoLayout, todoItems.length]);
@@ -591,14 +599,6 @@ export function AgentChatInner({
         }
         return true;
 
-      case 'upload':
-        if (!operator) {
-          addLocalMessage(t('auth.not_available'));
-          return true;
-        }
-        // Same picker as the attach button — the input click is allowed here
-        // because runCommand fires from the user's Enter keypress, keeping
-        // the browser's user-activation requirement satisfied.
       case 'shake': {
         const outcome = shakeHistory();
         // `sent`: the gateway's `shaken` answer posts the result.
@@ -607,6 +607,14 @@ export function AgentChatInner({
         return true;
       }
 
+      case 'upload':
+        if (!operator) {
+          addLocalMessage(t('auth.not_available'));
+          return true;
+        }
+        // Same picker as the attach button — the input click is allowed here
+        // because runCommand fires from the user's Enter keypress, keeping
+        // the browser's user-activation requirement satisfied.
         fileInputRef.current?.click();
         return true;
 
@@ -935,6 +943,13 @@ export function AgentChatInner({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
+      {filesOpen && (
+        <div className="absolute inset-0 z-40 overflow-y-auto bg-pc-base">
+          <Suspense fallback={null}>
+            <AgentWorkspacePanel alias={agentAlias} onBack={() => setFilesOpen(false)} />
+          </Suspense>
+        </div>
+      )}
       {dragActive && (
         <div
           className="absolute inset-2 z-50 flex items-center justify-center pointer-events-none rounded-[var(--radius-md)]"
@@ -958,15 +973,17 @@ export function AgentChatInner({
         <div className="flex min-w-0 shrink-0 sm:shrink items-center gap-1.5 sm:gap-2">
           <ChatSwitcher alias={agentAlias} />
           {operator && (
-            <Link
-              to={`/agent/${encodeURIComponent(agentAlias)}/workspace`}
+            <button
+              type="button"
+              onClick={() => setFilesOpen(true)}
+              aria-pressed={filesOpen}
               className="inline-flex shrink-0 items-center gap-1 px-1.5 sm:px-2 h-6 rounded-[var(--radius-md)] text-xs font-medium text-pc-text-secondary transition-colors hover:text-pc-text hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
               title={t('agentchat.open_workspace')}
               aria-label={t('agentchat.open_workspace')}
             >
               <FolderOpen className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">{t('agentchat.files')}</span>
-            </Link>
+            </button>
           )}
 
           {/* Desktop: bordered icon group so Compact/Hide/Clear are obvious */}

@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
   ArrowUp,
@@ -159,8 +159,27 @@ function describeError(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+/**
+ * The `/agent/:alias/workspace` route: the same browser as the chat's Files
+ * panel, for links and bookmarks. Back goes to the chat page.
+ */
 export default function AgentWorkspaceExplorer() {
   const { alias = '' } = useParams<{ alias: string }>();
+  const navigate = useNavigate();
+  return (
+    <AgentWorkspacePanel
+      alias={alias}
+      onBack={() => navigate(`/agent/${encodeURIComponent(alias)}`)}
+    />
+  );
+}
+
+/**
+ * Browse and edit `agents/<alias>/workspace/`. The chat shows it as a panel
+ * over its pane instead of navigating, so the chat stays mounted and keeps
+ * its socket (and the agent its live history) while files are open.
+ */
+export function AgentWorkspacePanel({ alias, onBack }: { alias: string; onBack: () => void }) {
   const [cwd, setCwd] = useState('');
   const [entries, setEntries] = useState<BrowseEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -296,12 +315,10 @@ export default function AgentWorkspaceExplorer() {
   return (
     <div className="p-6 space-y-4 animate-fade-in">
       <div className="flex items-center gap-3 flex-wrap">
-        <Link to={`/agent/${encodeURIComponent(alias)}`} className="inline-block">
-          <Button variant="ghost" size="sm">
-            <ArrowLeft className="h-4 w-4" />
-            {t('workspace.back_to_chat_prefix')} ({alias})
-          </Button>
-        </Link>
+        <Button variant="ghost" size="sm" onClick={onBack}>
+          <ArrowLeft className="h-4 w-4" />
+          {t('workspace.back_to_chat_prefix')} ({alias})
+        </Button>
         <h1 className="text-lg font-semibold text-pc-text">
           {t('workspace.title')}
         </h1>

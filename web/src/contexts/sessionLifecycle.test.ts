@@ -2683,8 +2683,9 @@ function chatControls(renderer: ReactTestRenderer) {
   const buttons = renderer.root.findAllByType('button');
   return {
     attach: buttons.some((button) => button.props['aria-label'] === 'Attach file'),
-    workspaceLink: renderer.root.findAll((node) =>
-      typeof node.props.to === 'string' && node.props.to.endsWith('/workspace')).length > 0,
+    // Files opens a panel over the pane (webui R5), so it is a button.
+    workspaceLink: buttons.some((button) =>
+      button.props['aria-label'] === 'Open agent file workspace'),
     modelReadOnly: renderer.root.findAll((node) =>
       node.type === 'span' && node.props['data-model-readonly'] !== undefined),
   };

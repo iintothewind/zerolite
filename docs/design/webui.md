@@ -36,6 +36,13 @@
   dashboard CSP `img-src` therefore admits `http:` beside `https:`; the
   added tracking/exfiltration surface is nil because `https:` already
   admits any host. Local file paths are not rendered (out of scope).
+- **R5 — Files opens over the chat pane, not as a page.** The chat's
+  Files button shows `AgentWorkspacePanel` over its own pane. A route
+  change would unmount the chat, close its socket, and have the gateway
+  rebuild the agent from stored chat rows on return, silently dropping
+  the live tool rounds; that is `/shake`'s job, made explicit
+  (`context-management.md` R10). `/agent/<alias>/workspace` stays as a
+  route for links and bookmarks and renders the same panel.
 
 ## Behaviors
 
