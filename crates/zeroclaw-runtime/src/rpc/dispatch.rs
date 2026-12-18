@@ -9096,7 +9096,11 @@ impl RpcDispatcher {
                 })
             })
             .await?;
-        self.ctx.sessions.remember_context(&req.session_id).await;
+        // The agent, still held, took the message: what is kept for the
+        // session's next incarnation has to hold it too.
+        if let Some(agent) = agent_guard.as_ref() {
+            self.ctx.sessions.remember_context_of(sid, agent);
+        }
         to_result(SessionAppendResult {
             session_id: req.session_id.clone(),
             message_count,

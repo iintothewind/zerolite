@@ -930,9 +930,18 @@ impl SessionStore {
             self.conversation_contexts.drop_snapshot(id);
             return;
         };
-        let snapshot = agent.lock().await.conversation_snapshot();
-        self.conversation_contexts
-            .store_snapshot(id, RESTORED_SESSION_STAMP, snapshot);
+        let agent = agent.lock().await;
+        self.remember_context_of(id, &agent);
+    }
+
+    /// [`Self::remember_context`] for a caller that already holds the
+    /// session's agent.
+    pub(crate) fn remember_context_of(&self, id: &str, agent: &Agent) {
+        self.conversation_contexts.store_snapshot(
+            id,
+            RESTORED_SESSION_STAMP,
+            agent.conversation_snapshot(),
+        );
     }
 
     /// Give a session's new agent what the previous one held beyond the

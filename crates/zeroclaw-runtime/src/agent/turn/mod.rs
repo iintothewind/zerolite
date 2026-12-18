@@ -1958,7 +1958,7 @@ async fn run_tool_call_loop_impl<'a>(
         && let Some(last_user_idx) = turn_state.history.iter().rposition(|m| m.role == "user")
     {
         put_in_front_of_user_message(
-            &mut turn_state.history,
+            turn_state.history,
             injected_memory_preamble,
             last_user_idx,
             note,
@@ -2008,7 +2008,7 @@ async fn run_tool_call_loop_impl<'a>(
             .await;
             if !rendered.text.is_empty() {
                 put_in_front_of_user_message(
-                    &mut turn_state.history,
+                    turn_state.history,
                     injected_memory_preamble,
                     last_user_idx,
                     rendered.text,
