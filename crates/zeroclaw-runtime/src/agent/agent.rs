@@ -682,6 +682,11 @@ pub struct Agent {
     /// [`Agent::set_prefix_tracker`], which it does when it rebuilds the
     /// agent of a conversation that goes on.
     prefix_tracker: Arc<crate::agent::prefix_tracker::PrefixTracker>,
+    /// The recalled-memory preambles this conversation's user messages were
+    /// sent with. `history` holds those messages as the user wrote them;
+    /// every request lays the preambles back over it, so that it repeats the
+    /// previous request byte for byte.
+    memory_overlay: crate::agent::memory_overlay::MemoryOverlay,
     tool_search: Option<Arc<crate::tools::ToolSearchTool>>,
     /// The principal whose private memory plane `memory` is pinned to, set by
     /// `route_memory_to_principal` at session construction. `None` = the
@@ -1485,6 +1490,7 @@ impl AgentBuilder {
             shell_profile: self.shell_profile,
             activated_tools: self.activated_tools,
             prefix_tracker: Arc::new(crate::agent::prefix_tracker::PrefixTracker::new()),
+            memory_overlay: crate::agent::memory_overlay::MemoryOverlay::default(),
             tool_search: None,
             memory_principal: None,
             mcp_pinned: self.mcp_pinned,
@@ -1747,14 +1753,26 @@ impl Agent {
         // schemas alone fill the budget: passing zero would read as "no
         // constraint" and the oversized turn would be sent instead of failing.
         let schema_tokens = self.dispatched_tool_schema_tokens(dispatcher);
+        // The request also carries the recalled-memory preambles, which the
+        // history the cascade prices does not hold. All of them are reserved
+        // up front: the ones on dropped turns leave with them, so this can
+        // only trim a little early, never send a request over the budget.
+        let memory_tokens = |overlay: &crate::agent::memory_overlay::MemoryOverlay| {
+            crate::agent::history::estimate_history_tokens(&overlay.preamble_messages())
+        };
+        let memory_tokens_before = memory_tokens(&self.memory_overlay);
         let history_budget = if budget == 0 {
             0
         } else {
-            budget.saturating_sub(schema_tokens).max(1)
+            budget
+                .saturating_sub(schema_tokens)
+                .saturating_sub(memory_tokens_before)
+                .max(1)
         };
         let estimate = |h: &[zeroclaw_providers::ConversationMessage]| {
             crate::agent::history::estimate_history_tokens(&dispatcher.to_provider_messages(h))
         };
+        let untrimmed_len = self.history.len();
         let taken = std::mem::take(&mut self.history);
         let mut result = crate::agent::history_trim::trim_conversation_to_fit_with_crumb(
             taken,
@@ -1782,6 +1800,9 @@ impl Agent {
                 &result,
             );
             self.history = result.history;
+            self.memory_overlay
+                .realign_to_tail(untrimmed_len, &self.history);
+            let memory_tokens_after = memory_tokens(&self.memory_overlay);
             let notice = HistoryTrimNotice {
                 dropped_messages: result.dropped_messages,
                 dropped_turns: result.dropped_turns,
@@ -1802,14 +1823,14 @@ impl Agent {
                 // describes the trimmed population yet.
                 tokens_before: meter.map(|(trigger, _)| trigger).unwrap_or_else(|| {
                     crate::agent::history_trim::conservative_estimate_tokens(
-                        result.tokens_before + schema_tokens,
+                        result.tokens_before + schema_tokens + memory_tokens_before,
                     )
                 }) as u64,
                 tokens_before_source: meter
                     .map(|(_, source)| source)
                     .unwrap_or(zeroclaw_api::agent::TokenCountSource::Estimated),
                 tokens_after: crate::agent::history_trim::conservative_estimate_tokens(
-                    result.tokens_after + schema_tokens,
+                    result.tokens_after + schema_tokens + memory_tokens_after,
                 ) as u64,
                 token_budget: (budget > 0).then_some(budget as u64),
             };
@@ -1833,6 +1854,8 @@ impl Agent {
             return Ok(Some(notice));
         }
         self.history = result.history;
+        self.memory_overlay
+            .realign_to_tail(untrimmed_len, &self.history);
         if result.exceeds_budget {
             let system_floor = crate::agent::history::estimate_system_floor_tokens(
                 &dispatcher.to_provider_messages(&self.history),
@@ -1878,6 +1901,104 @@ impl Agent {
         tracker: Arc<crate::agent::prefix_tracker::PrefixTracker>,
     ) {
         self.prefix_tracker = tracker;
+    }
+
+    /// The recalled-memory preambles the conversation's user messages were
+    /// sent with, by position in [`Agent::history`].
+    pub fn memory_overlay(&self) -> &crate::agent::memory_overlay::MemoryOverlay {
+        &self.memory_overlay
+    }
+
+    /// Continue a conversation's memory preambles on this agent, after
+    /// seeding it with the history they belong to. An entry that does not
+    /// match the seeded history is dropped when the next request is built.
+    pub fn set_memory_overlay(&mut self, overlay: crate::agent::memory_overlay::MemoryOverlay) {
+        self.memory_overlay = overlay;
+    }
+
+    /// The history as the next request sends it: the provider messages with
+    /// every recalled-memory preamble back in front of its user message, and
+    /// the rows those messages are on.
+    fn provider_messages_with_memory(
+        &mut self,
+        dispatcher: &dyn crate::agent::dispatcher::ToolDispatcher,
+    ) -> (Vec<ChatMessage>, Option<super::turn::MemoryPreamble>) {
+        self.memory_overlay
+            .provider_messages(&self.history, dispatcher)
+    }
+
+    /// Take a loop's history as the new durable history, after the loop
+    /// trimmed it: the preambles come off their rows and the overlay is
+    /// rebuilt from where those rows landed.
+    fn adopt_trimmed_loop_history(
+        &mut self,
+        loop_history: &[ChatMessage],
+        memory: Option<&super::turn::MemoryPreamble>,
+    ) {
+        let rows = memory.map_or(&[][..], |memory| memory.rows.as_slice());
+        let targets: Vec<MemoryPreambleTarget<'_>> = rows
+            .iter()
+            .map(|row| MemoryPreambleTarget {
+                preamble: &row.preamble,
+                index: row.index,
+            })
+            .collect();
+        let (replayed, placed) = Self::replay_loop_messages_tracked(loop_history, &targets);
+        self.history = replayed;
+        self.memory_overlay.replace(
+            &self.history,
+            rows.iter()
+                .zip(placed)
+                .filter_map(|(row, at)| at.map(|at| (at, row.clone()))),
+        );
+    }
+
+    /// After a loop's new messages were appended to the durable history
+    /// untrimmed: record the preambles the loop put on them. `loop_history`
+    /// ends with those messages, starting at `prefix_len`, and the durable
+    /// history ends with their replay.
+    fn record_new_memory_rows(
+        &mut self,
+        loop_history: &[ChatMessage],
+        prefix_len: usize,
+        memory: Option<&super::turn::MemoryPreamble>,
+    ) {
+        let Some(memory) = memory else {
+            return;
+        };
+        for row in memory.rows.iter().filter(|row| row.index >= prefix_len) {
+            let Some(sent) = loop_history
+                .get(row.index)
+                .filter(|message| message.role == "user")
+                .and_then(|message| message.content.strip_prefix(row.preamble.as_str()))
+            else {
+                continue;
+            };
+            // The row's message is as many durable messages from the end as
+            // the rows from it on replay to.
+            let tail = Self::replay_loop_messages(&loop_history[row.index..], None).len();
+            let Some(at) = self.history.len().checked_sub(tail) else {
+                continue;
+            };
+            if self.memory_overlay.covers(at) {
+                continue;
+            }
+            // The preamble is repeated only in front of the very text it
+            // was sent in front of.
+            let confirmed = matches!(
+                self.history.get(at),
+                Some(ConversationMessage::Chat(message))
+                    if message.role == "user" && message.content == sent
+            );
+            if confirmed {
+                self.memory_overlay.record(
+                    &self.history,
+                    at,
+                    row.preamble.clone(),
+                    row.entries.clone(),
+                );
+            }
+        }
     }
 
     /// Set the host-resolved, descriptive interaction context for this live
@@ -2000,7 +2121,14 @@ impl Agent {
         else {
             return 0;
         };
-        crate::agent::turn::media_degrade::degrade_media_in_messages(&mut self.history[start..])
+        let degraded = crate::agent::turn::media_degrade::degrade_media_in_messages(
+            &mut self.history[start..],
+        );
+        // The prompt that opened the turn may have been rewritten in place;
+        // its recalled-memory preamble stays in front of it.
+        self.memory_overlay
+            .accept_rewrite_from(start, &self.history);
+        degraded
     }
 
     /// Replace one completed turn only after confirming that the live history
@@ -2035,6 +2163,7 @@ impl Agent {
             self.context_anchor = None;
         }
         self.history.truncate(start);
+        self.memory_overlay.truncate(start);
         self.history.extend(replacement);
         true
     }
@@ -2247,6 +2376,7 @@ impl Agent {
 
     pub fn clear_history(&mut self) {
         self.history.clear();
+        self.memory_overlay.clear();
         self.history_has_trim_breadcrumb = false;
     }
 
@@ -2259,8 +2389,21 @@ impl Agent {
         let estimate = crate::agent::history_trim::estimate_conversation_tokens;
         let tokens_before = estimate(&self.history);
         let len = self.history.len();
+        let kept: Vec<bool> = self
+            .history
+            .iter()
+            .map(|message| matches!(message, ConversationMessage::Chat(_)))
+            .collect();
         self.history
             .retain(|message| matches!(message, ConversationMessage::Chat(_)));
+        // Every user message stays and keeps its recalled-memory preamble,
+        // at the position the dropped rounds before it leave it in.
+        self.memory_overlay.remap(&self.history, |index| {
+            kept.get(index)
+                .copied()
+                .unwrap_or(false)
+                .then(|| kept[..index].iter().filter(|kept| **kept).count())
+        });
         let removed = len - self.history.len();
         if removed > 0 {
             // The provider measured a history that no longer exists.
@@ -4389,10 +4532,12 @@ impl Agent {
             return Ok(());
         }
         let system_prompt = self.build_system_prompt()?;
+        let len = self.history.len();
         self.history.insert(
             0,
             ConversationMessage::Chat(ChatMessage::system(system_prompt)),
         );
+        self.memory_overlay.realign_to_tail(len, &self.history);
         Ok(())
     }
 
@@ -4665,14 +4810,25 @@ impl Agent {
         loop_messages: &[ChatMessage],
         injected: Option<MemoryPreambleTarget<'_>>,
     ) -> Vec<ConversationMessage> {
+        Self::replay_loop_messages_tracked(loop_messages, injected.as_slice()).0
+    }
+
+    /// [`Self::replay_loop_messages`] for a buffer in which several rows
+    /// carry a preamble: each target is stripped at its own position, and
+    /// the second result says where in the replay each target's message is,
+    /// `None` for one that was not confirmed there and so was left alone.
+    fn replay_loop_messages_tracked(
+        loop_messages: &[ChatMessage],
+        injected: &[MemoryPreambleTarget<'_>],
+    ) -> (Vec<ConversationMessage>, Vec<Option<usize>>) {
         // The turn engine injects the recalled-memory preamble onto the last
         // user message (`turn::mod.rs`'s `memory` handling, which records the
         // exact rendered block) for this turn's provider request only; it
         // must never land in durable/canonical history, which every call
         // site of this function feeds.
         //
-        // The strip is positional, never content-discovered: only
-        // `injected.index` is considered, and only when that message is
+        // The strip is positional, never content-discovered: only a
+        // target's own `index` is considered, and only when that message is
         // still a user-role message starting with the recorded preamble.
         // Inferring the target from text instead — scanning every message
         // for the preamble, even from the end — silently changes genuine
@@ -4690,12 +4846,14 @@ impl Agent {
         // covers the trim dropping the injected message itself (the preamble
         // leaves with it, so there is nothing to clean) without touching an
         // unrelated message that shifted into the recorded position.
-        let strip_at = injected.as_ref().and_then(|target| {
-            loop_messages
-                .get(target.index)
-                .filter(|msg| msg.role == "user" && msg.content.starts_with(target.preamble))
-                .map(|_| target.index)
-        });
+        let strip_target = |index: usize, msg: &ChatMessage| {
+            injected.iter().position(|target| {
+                target.index == index
+                    && msg.role == "user"
+                    && msg.content.starts_with(target.preamble)
+            })
+        };
+        let mut placed: Vec<Option<usize>> = vec![None; injected.len()];
         let mut replayed: Vec<ConversationMessage> = Vec::with_capacity(loop_messages.len());
         let mut tool_names = std::collections::HashMap::<String, String>::new();
         let push_tool_results = |replayed: &mut Vec<ConversationMessage>,
@@ -4801,14 +4959,17 @@ impl Agent {
                     continue;
                 }
             }
-            let stripped = if strip_at == Some(index) {
-                crate::agent::memory_inject::strip_memory_context_preamble(
+            let target = strip_target(index, msg);
+            let stripped = match target {
+                Some(target) => crate::agent::memory_inject::strip_memory_context_preamble(
                     &msg.content,
-                    injected.as_ref().map(|target| target.preamble),
-                )
-            } else {
-                msg.content.as_str()
+                    Some(injected[target].preamble),
+                ),
+                None => msg.content.as_str(),
             };
+            if let Some(target) = target {
+                placed[target] = Some(replayed.len());
+            }
             if stripped.len() == msg.content.len() {
                 replayed.push(ConversationMessage::Chat(msg.clone()));
             } else {
@@ -4817,24 +4978,21 @@ impl Agent {
                 replayed.push(ConversationMessage::Chat(msg));
             }
         }
-        replayed
-    }
-
-    pub(crate) fn replay_loop_messages_for_retention(
-        loop_messages: &[ChatMessage],
-    ) -> Vec<ConversationMessage> {
-        Self::replay_loop_messages(loop_messages, None)
+        (replayed, placed)
     }
 
     pub(crate) fn replay_loop_messages_with_memory(
         loop_messages: &[ChatMessage],
-        preamble: &str,
-        index: usize,
+        rows: &[super::turn::MemoryPreambleRow],
     ) -> Vec<ConversationMessage> {
-        Self::replay_loop_messages(
-            loop_messages,
-            Some(MemoryPreambleTarget { preamble, index }),
-        )
+        let targets: Vec<MemoryPreambleTarget<'_>> = rows
+            .iter()
+            .map(|row| MemoryPreambleTarget {
+                preamble: &row.preamble,
+                index: row.index,
+            })
+            .collect();
+        Self::replay_loop_messages_tracked(loop_messages, &targets).0
     }
 
     pub async fn turn(&mut self, user_message: &str) -> Result<String> {
@@ -4993,7 +5151,7 @@ impl Agent {
         // No `ContextEstimate` is published on this path (no event bus), but
         // the budget must decide on the same number a meter would, not a
         // second, lower number.
-        let provider_messages = active_dispatcher.to_provider_messages(&self.history);
+        let (provider_messages, _) = self.provider_messages_with_memory(active_dispatcher.as_ref());
         let schema_tokens = self.dispatched_tool_schema_tokens(active_dispatcher.as_ref());
         let provider_name = self.model_provider_name.clone();
         let meter = self.calibrated_turn_start_size(
@@ -5005,8 +5163,11 @@ impl Agent {
         self.trim_durable_history_at_budget(active_dispatcher.as_ref(), None, meter)?;
 
         // Rebuild after the trim: a trim rewrites `self.history`, so the
-        // cache key must describe the trimmed request.
-        let provider_messages = active_dispatcher.to_provider_messages(&self.history);
+        // cache key must describe the trimmed request. The messages carry
+        // the recalled-memory preambles of earlier turns on their rows, as
+        // those turns sent them; `carried_memory` names the rows.
+        let (provider_messages, carried_memory) =
+            self.provider_messages_with_memory(active_dispatcher.as_ref());
         let cache_key = self.response_cache_key_for_messages(
             &provider_messages,
             &effective_model,
@@ -5045,7 +5206,7 @@ impl Agent {
         // Seed raw-transcript crumb provenance from the structured history's
         // owner-tracked state (the conversion preserves the crumb position).
         let mut loop_history_crumb_present = self.history_has_trim_breadcrumb;
-        let mut loop_injected_memory_preamble: Option<super::turn::MemoryPreamble> = None;
+        let mut loop_injected_memory_preamble: Option<super::turn::MemoryPreamble> = carried_memory;
         let mut loop_new_messages: Vec<ChatMessage> = provider_messages[split_idx..].to_vec();
         let knobs = crate::agent::loop_::LoopKnobs {
             dedup_enabled: false,
@@ -5246,21 +5407,12 @@ impl Agent {
             // appending `loop_new_messages` a second time — doing so duplicated
             // the current turn (5 messages instead of 3).
             //
-            // This is the mutated history buffer, the only one that can
-            // carry the injected preamble: the current turn's user message
-            // opens the canonical tail, which starts at `new_prefix_len`.
-            // The positional confirmation inside replay still verifies the
-            // message before stripping it.
-            let injected =
-                loop_injected_memory_preamble
-                    .as_ref()
-                    .map(|target| MemoryPreambleTarget {
-                        preamble: &target.preamble,
-                        index: target.index,
-                    });
-            self.history.clear();
-            self.history
-                .extend(Self::replay_loop_messages(&loop_history, injected));
+            // This is the mutated history buffer, the only one that carries
+            // preambles: the earlier turns' on the rows the trim kept, and
+            // this turn's on the user message that opens the canonical tail
+            // at `new_prefix_len`. The positional confirmation inside replay
+            // still verifies each message before stripping it.
+            self.adopt_trimmed_loop_history(&loop_history, loop_injected_memory_preamble.as_ref());
             self.history_has_trim_breadcrumb = loop_history_crumb_present;
             self.history_trim_generation = self.history_trim_generation.wrapping_add(1);
         } else {
@@ -5277,6 +5429,14 @@ impl Agent {
             for replayed in Self::replay_loop_messages(&loop_new_messages, None) {
                 self.history.push(replayed);
             }
+            // The preamble the loop sent this turn's user message with stays
+            // out of the history and goes into the overlay, so the next
+            // request repeats it.
+            self.record_new_memory_rows(
+                &loop_history,
+                new_prefix_len,
+                loop_injected_memory_preamble.as_ref(),
+            );
         }
         // The loop trims its provider-shaped view; if it dropped turns, the
         // durable history the session store and the UI read is re-trimmed so a
@@ -5589,7 +5749,7 @@ impl Agent {
         // this one number, so a user who sees a number past the budget
         // sees the trim fire at that number.
         let schema_tokens = self.dispatched_tool_schema_tokens(active_dispatcher.as_ref());
-        let pre_trim_messages = active_dispatcher.to_provider_messages(&self.history);
+        let (pre_trim_messages, _) = self.provider_messages_with_memory(active_dispatcher.as_ref());
         let meter = self.calibrated_turn_start_size(
             &pre_trim_messages,
             schema_tokens,
@@ -5611,7 +5771,11 @@ impl Agent {
             }
         };
 
-        let provider_messages = active_dispatcher.to_provider_messages(&self.history);
+        // The messages carry the recalled-memory preambles of earlier turns
+        // on their rows, as those turns sent them; `carried_memory` names
+        // the rows.
+        let (provider_messages, carried_memory) =
+            self.provider_messages_with_memory(active_dispatcher.as_ref());
         // After a trim the anchored prefix no longer exists — the trim
         // cleared the anchor — so the meter re-reads the conservative
         // estimate of the trimmed request. The trim notice already carried
@@ -5724,7 +5888,7 @@ impl Agent {
         // Seed raw-transcript crumb provenance from the structured history's
         // owner-tracked state (the conversion preserves the crumb position).
         let mut loop_history_crumb_present = self.history_has_trim_breadcrumb;
-        let mut loop_injected_memory_preamble: Option<super::turn::MemoryPreamble> = None;
+        let mut loop_injected_memory_preamble: Option<super::turn::MemoryPreamble> = carried_memory;
         let user_msg_for_loop: Vec<ChatMessage> = provider_messages[split_idx..].to_vec();
         // Track total canonical ChatMessage length so prefix detection is not
         // confused by `sync_pending` which always grows `loop_history` via the
@@ -6043,22 +6207,26 @@ impl Agent {
                 // The prefix was trimmed (old turns dropped or crumb inserted).
                 // Rebuild durable history from the authoritative loop_history
                 // which already contains the trimmed prefix + canonical. As
-                // above, this is the mutated buffer: the injected message,
-                // when retained, opens the canonical tail at `new_prefix_len`.
-                let injected =
-                    loop_injected_memory_preamble
-                        .as_ref()
-                        .map(|target| MemoryPreambleTarget {
-                            preamble: &target.preamble,
-                            index: target.index,
-                        });
-                self.history.clear();
-                self.history
-                    .extend(Self::replay_loop_messages(&loop_history, injected));
+                // above, this is the mutated buffer: it carries the earlier
+                // turns' preambles on the rows the trim kept and this turn's
+                // on the canonical tail, which opens at `new_prefix_len`.
+                self.adopt_trimmed_loop_history(
+                    &loop_history,
+                    loop_injected_memory_preamble.as_ref(),
+                );
                 self.history_has_trim_breadcrumb = loop_history_crumb_present;
                 self.history_trim_generation = self.history_trim_generation.wrapping_add(1);
                 streamed_original_loop_history_len = new_prefix_len;
                 streamed_original_crumb = loop_history_crumb_present;
+            } else {
+                // Untrimmed: the preamble the loop sent this round's user
+                // message with stays out of the history and goes into the
+                // overlay, so the next request repeats it.
+                self.record_new_memory_rows(
+                    &loop_history,
+                    new_prefix_len,
+                    loop_injected_memory_preamble.as_ref(),
+                );
             }
 
             match loop_result {
@@ -6547,6 +6715,12 @@ mod safety_net;
 #[cfg(test)]
 #[path = "parity.rs"]
 mod parity;
+
+// Prefix stability across turns (child module so it can read the agent's
+// history and overlay).
+#[cfg(test)]
+#[path = "prefix_stability_tests.rs"]
+mod prefix_stability_tests;
 
 // Live-config plugin regression (child module so it can read the constructed
 // Agent's tool registry the same way `mod tests` does). Needs a WASM compiler

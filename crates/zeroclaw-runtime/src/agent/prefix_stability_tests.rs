@@ -1,0 +1,826 @@
+//! Each provider request of a conversation extends the one before it.
+//!
+//! A provider's prompt cache is a prefix cache: a request is served from it
+//! only as far as it repeats the previous request byte for byte. These tests
+//! drive whole turns and compare what the provider was sent, request by
+//! request, in the cases that used to rewrite an earlier message: memory
+//! recalled onto the user message of a turn.
+//!
+//! They also pin the other half of the contract: the recalled-memory
+//! preamble is request context only. It never reaches the agent's history,
+//! which is what every store persists.
+
+use super::*;
+use async_trait::async_trait;
+use parking_lot::Mutex as PlMutex;
+use zeroclaw_memory::{MEMORY_CONTEXT_OPEN, MemoryEntry};
+
+type Requests = Arc<PlMutex<Vec<Vec<ChatMessage>>>>;
+
+/// Answers from a script and records every request's messages.
+struct RecordingProvider {
+    responses: PlMutex<Vec<zeroclaw_providers::ChatResponse>>,
+    requests: Requests,
+}
+
+#[async_trait]
+impl ModelProvider for RecordingProvider {
+    fn has_stable_request_identity(&self, _model: &str) -> bool {
+        true
+    }
+
+    async fn chat_with_system(
+        &self,
+        _system_prompt: Option<&str>,
+        _message: &str,
+        _model: &str,
+        _temperature: Option<f64>,
+    ) -> Result<String> {
+        Ok("ok".into())
+    }
+
+    async fn chat(
+        &self,
+        request: ChatRequest<'_>,
+        _model: &str,
+        _temperature: Option<f64>,
+    ) -> Result<zeroclaw_providers::ChatResponse> {
+        self.requests.lock().push(request.messages.to_vec());
+        let mut responses = self.responses.lock();
+        if responses.is_empty() {
+            return Ok(text("done"));
+        }
+        Ok(responses.remove(0))
+    }
+}
+
+impl ::zeroclaw_api::attribution::Attributable for RecordingProvider {
+    fn role(&self) -> ::zeroclaw_api::attribution::Role {
+        ::zeroclaw_api::attribution::Role::Provider(
+            ::zeroclaw_api::attribution::ProviderKind::Model(
+                ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+            ),
+        )
+    }
+    fn alias(&self) -> &str {
+        "RecordingProvider"
+    }
+}
+
+fn text(reply: &str) -> zeroclaw_providers::ChatResponse {
+    zeroclaw_providers::ChatResponse {
+        text: Some(reply.into()),
+        tool_calls: vec![],
+        usage: None,
+        reasoning_content: None,
+    }
+}
+
+fn tool_call(id: &str) -> zeroclaw_providers::ChatResponse {
+    zeroclaw_providers::ChatResponse {
+        text: Some(String::new()),
+        tool_calls: vec![zeroclaw_providers::ToolCall {
+            id: id.into(),
+            name: "probe".into(),
+            arguments: "{}".into(),
+            extra_content: None,
+        }],
+        usage: None,
+        reasoning_content: None,
+    }
+}
+
+/// A tool the scripted tool calls can run.
+struct ProbeTool;
+
+#[async_trait]
+impl Tool for ProbeTool {
+    fn name(&self) -> &str {
+        "probe"
+    }
+    fn description(&self) -> &str {
+        "returns a fixed line"
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+    async fn execute(&self, _args: serde_json::Value) -> Result<crate::tools::ToolResult> {
+        Ok(crate::tools::ToolResult {
+            success: true,
+            output: "probe output".into(),
+            error: None,
+        })
+    }
+}
+zeroclaw_api::mock_tool_attribution!(ProbeTool);
+
+/// Recalls every stored fact whose trigger word the query contains.
+#[derive(Default)]
+struct KeywordMemory {
+    /// (trigger, key, content)
+    facts: PlMutex<Vec<(String, String, String)>>,
+}
+
+impl KeywordMemory {
+    fn with(facts: &[(&str, &str, &str)]) -> Arc<Self> {
+        let memory = Self::default();
+        for (trigger, key, content) in facts {
+            memory.learn(trigger, key, content);
+        }
+        Arc::new(memory)
+    }
+
+    fn learn(&self, trigger: &str, key: &str, content: &str) {
+        let mut facts = self.facts.lock();
+        facts.retain(|(_, known, _)| known != key);
+        facts.push((trigger.into(), key.into(), content.into()));
+    }
+}
+
+#[async_trait]
+impl Memory for KeywordMemory {
+    fn name(&self) -> &str {
+        "keyword-fixture"
+    }
+    async fn store(
+        &self,
+        _: &str,
+        _: &str,
+        _: MemoryCategory,
+        _: Option<&str>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn recall(
+        &self,
+        query: &str,
+        _: usize,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        Ok(self
+            .facts
+            .lock()
+            .iter()
+            .filter(|(trigger, _, _)| query.contains(trigger.as_str()))
+            .map(|(_, key, content)| MemoryEntry {
+                principal_id: None,
+                id: key.clone(),
+                key: key.clone(),
+                content: content.clone(),
+                category: MemoryCategory::Core,
+                timestamp: "2026-01-02T03:04:05Z".into(),
+                session_id: None,
+                score: None,
+                namespace: "default".into(),
+                importance: None,
+                superseded_by: None,
+                kind: None,
+                pinned: false,
+                tenant_id: None,
+                agent_alias: None,
+                agent_id: None,
+            })
+            .collect())
+    }
+    async fn get(&self, _: &str) -> anyhow::Result<Option<MemoryEntry>> {
+        Ok(None)
+    }
+    async fn list(
+        &self,
+        _: Option<&MemoryCategory>,
+        _: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        Ok(vec![])
+    }
+    async fn forget(&self, _: &str) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+    async fn forget_for_agent(&self, _: &str, _: &str) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+    async fn count(&self) -> anyhow::Result<usize> {
+        Ok(self.facts.lock().len())
+    }
+    async fn health_check(&self) -> bool {
+        true
+    }
+    async fn store_with_agent(
+        &self,
+        _: &str,
+        _: &str,
+        _: MemoryCategory,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: Option<f64>,
+        _: Option<&str>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn recall_for_agents(
+        &self,
+        _: &[&str],
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.recall(query, limit, session_id, since, until).await
+    }
+}
+
+impl ::zeroclaw_api::attribution::Attributable for KeywordMemory {
+    fn role(&self) -> ::zeroclaw_api::attribution::Role {
+        ::zeroclaw_api::attribution::Role::Memory(::zeroclaw_api::attribution::MemoryKind::InMemory)
+    }
+    fn alias(&self) -> &str {
+        "KeywordMemory"
+    }
+}
+
+struct Fixture {
+    agent: Agent,
+    requests: Requests,
+}
+
+/// How the fixture's agent speaks tools: the provider's own tool calls, or
+/// the prompt-mode protocol in message text.
+#[derive(Clone, Copy)]
+enum Tools {
+    Native,
+    Prompt,
+}
+
+fn fixture_with(
+    memory: Arc<KeywordMemory>,
+    responses: Vec<zeroclaw_providers::ChatResponse>,
+    tools: Tools,
+    mut resolved: zeroclaw_config::schema::ResolvedRuntime,
+) -> Fixture {
+    // The agent picks its dispatcher per turn from this setting, so it is
+    // what decides how the history is rendered into a request.
+    let dispatcher: Box<dyn ToolDispatcher> = match tools {
+        Tools::Native => {
+            resolved.tool_dispatcher = "native".into();
+            Box::new(NativeToolDispatcher)
+        }
+        Tools::Prompt => {
+            resolved.tool_dispatcher = "xml".into();
+            Box::new(XmlToolDispatcher)
+        }
+    };
+    let requests: Requests = Arc::default();
+    let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
+    let agent = Agent::builder()
+        .model_provider(Box::new(RecordingProvider {
+            responses: PlMutex::new(responses),
+            requests: requests.clone(),
+        }))
+        .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+            vec![Box::new(ProbeTool)],
+        ))
+        .memory(memory)
+        .observer(observer)
+        .tool_dispatcher(dispatcher)
+        .workspace_dir(std::path::PathBuf::from("/tmp"))
+        .model_name("test-model".into())
+        .temperature(Some(0.0))
+        .config(zeroclaw_config::schema::AliasedAgentConfig {
+            resolved,
+            ..zeroclaw_config::schema::AliasedAgentConfig::default()
+        })
+        .build()
+        .expect("agent builder should succeed");
+    Fixture { agent, requests }
+}
+
+fn fixture(
+    memory: Arc<KeywordMemory>,
+    responses: Vec<zeroclaw_providers::ChatResponse>,
+) -> Fixture {
+    fixture_with(
+        memory,
+        responses,
+        Tools::Native,
+        zeroclaw_config::schema::ResolvedRuntime::default(),
+    )
+}
+
+/// The three facts the tests recall, by trigger word.
+fn facts() -> Arc<KeywordMemory> {
+    KeywordMemory::with(&[
+        ("deploy", "deploy_target", "production runs on host alpha"),
+        (
+            "backup",
+            "backup_window",
+            "backups run at three in the morning",
+        ),
+        (
+            "alpha",
+            "alpha_owner",
+            "host alpha belongs to the platform team",
+        ),
+    ])
+}
+
+async fn streamed(agent: &mut Agent, message: &str) {
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<TurnEvent>(1024);
+    agent
+        .turn_streamed(message, event_tx, None)
+        .await
+        .expect("streamed turn should succeed");
+    while event_rx.try_recv().is_ok() {}
+}
+
+/// `next` repeats `previous` message for message and goes on with the reply
+/// `previous` got.
+#[track_caller]
+fn assert_extends(previous: &[ChatMessage], next: &[ChatMessage]) {
+    assert!(
+        next.len() > previous.len(),
+        "the next request must be longer: {} then {}",
+        previous.len(),
+        next.len()
+    );
+    for (index, (before, after)) in previous.iter().zip(next).enumerate() {
+        assert_eq!(
+            (before.role.as_str(), before.content.as_str()),
+            (after.role.as_str(), after.content.as_str()),
+            "message {index} of the previous request was rewritten"
+        );
+    }
+    assert_eq!(
+        next[previous.len()].role,
+        "assistant",
+        "the previous request's reply comes next"
+    );
+}
+
+#[track_caller]
+fn assert_every_request_extends_the_one_before(requests: &Requests) {
+    let requests = requests.lock();
+    assert!(requests.len() > 1, "more than one request is needed");
+    for pair in requests.windows(2) {
+        assert_extends(&pair[0], &pair[1]);
+    }
+}
+
+/// The user messages of a request that carry a memory preamble, as
+/// (text after the preamble, preamble).
+fn preambled(request: &[ChatMessage]) -> Vec<(String, String)> {
+    request
+        .iter()
+        .filter(|message| message.role == "user")
+        .filter_map(|message| {
+            let close = zeroclaw_memory::MEMORY_CONTEXT_CLOSE;
+            let end = message
+                .content
+                .starts_with(MEMORY_CONTEXT_OPEN)
+                .then(|| message.content.find(close))
+                .flatten()?
+                + close.len();
+            let text = message.content[end..].trim_start_matches('\n');
+            Some((text.to_string(), message.content[..end].to_string()))
+        })
+        .collect()
+}
+
+fn holds_a_preamble(message: &ConversationMessage) -> bool {
+    match message {
+        ConversationMessage::Chat(chat) => chat.content.contains(MEMORY_CONTEXT_OPEN),
+        ConversationMessage::AssistantToolCalls { text, .. } => text
+            .as_deref()
+            .is_some_and(|text| text.contains(MEMORY_CONTEXT_OPEN)),
+        ConversationMessage::ToolResults(results) => results
+            .iter()
+            .any(|result| result.content.contains(MEMORY_CONTEXT_OPEN)),
+    }
+}
+
+#[track_caller]
+fn assert_history_holds_no_preamble(agent: &Agent) {
+    for (index, message) in agent.history.iter().enumerate() {
+        assert!(
+            !holds_a_preamble(message),
+            "history message {index} holds a memory preamble"
+        );
+    }
+    // What the stores read: the chat projection and the retained snapshot.
+    for message in zeroclaw_api::model_provider::durable_chat_messages(&agent.history) {
+        assert!(!message.content.contains(MEMORY_CONTEXT_OPEN));
+    }
+    assert!(
+        !agent
+            .retained_context_snapshot()
+            .retained_messages
+            .iter()
+            .any(holds_a_preamble),
+        "the retained snapshot holds a memory preamble"
+    );
+}
+
+#[tokio::test]
+async fn every_request_extends_the_previous_one_across_turns_that_recall_memory() {
+    let mut fx = fixture(
+        facts(),
+        vec![
+            text("one"),
+            // Turn two runs a tool round before it answers.
+            tool_call("call-1"),
+            text("two"),
+            text("three"),
+            text("four"),
+        ],
+    );
+
+    fx.agent.turn("where do we deploy").await.unwrap();
+    fx.agent.turn("when is the backup").await.unwrap();
+    fx.agent.turn("nothing to recall here").await.unwrap();
+    fx.agent.turn("who owns alpha").await.unwrap();
+
+    assert_every_request_extends_the_one_before(&fx.requests);
+    let requests = fx.requests.lock();
+    assert_eq!(requests.len(), 5, "four turns, one with a tool round");
+    // The last request still carries all three preambles, each in front of
+    // the message it was recalled for.
+    let carried = preambled(requests.last().unwrap());
+    assert_eq!(
+        carried
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["where do we deploy", "when is the backup", "who owns alpha"]
+    );
+    assert!(carried[0].1.contains("deploy_target"));
+    assert!(carried[1].1.contains("backup_window"));
+    assert!(carried[2].1.contains("alpha_owner"));
+    drop(requests);
+
+    assert_history_holds_no_preamble(&fx.agent);
+    assert_eq!(fx.agent.memory_overlay().len(), 3);
+}
+
+#[tokio::test]
+async fn every_request_extends_the_previous_one_on_the_streamed_path() {
+    let mut fx = fixture(
+        facts(),
+        vec![
+            text("one"),
+            tool_call("call-1"),
+            text("two"),
+            text("three"),
+            text("four"),
+        ],
+    );
+
+    streamed(&mut fx.agent, "where do we deploy").await;
+    streamed(&mut fx.agent, "when is the backup").await;
+    streamed(&mut fx.agent, "nothing to recall here").await;
+    streamed(&mut fx.agent, "who owns alpha").await;
+
+    assert_every_request_extends_the_one_before(&fx.requests);
+    let requests = fx.requests.lock();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(preambled(requests.last().unwrap()).len(), 3);
+    drop(requests);
+
+    assert_history_holds_no_preamble(&fx.agent);
+    assert_eq!(fx.agent.memory_overlay().len(), 3);
+}
+
+#[tokio::test]
+async fn every_request_extends_the_previous_one_with_prompt_mode_tools() {
+    let xml_call = zeroclaw_providers::ChatResponse {
+        text: Some("<tool_call>{\"name\": \"probe\", \"arguments\": {}}</tool_call>".to_string()),
+        tool_calls: vec![],
+        usage: None,
+        reasoning_content: None,
+    };
+    let mut fx = fixture_with(
+        facts(),
+        vec![text("one"), xml_call, text("two"), text("three")],
+        Tools::Prompt,
+        zeroclaw_config::schema::ResolvedRuntime::default(),
+    );
+
+    fx.agent.turn("where do we deploy").await.unwrap();
+    fx.agent.turn("when is the backup").await.unwrap();
+    fx.agent.turn("who owns alpha").await.unwrap();
+
+    assert_every_request_extends_the_one_before(&fx.requests);
+    let requests = fx.requests.lock();
+    assert_eq!(requests.len(), 4, "three turns, one with a tool round");
+    // The tool-result carrier is a user message too; it takes no preamble.
+    assert_eq!(preambled(requests.last().unwrap()).len(), 3);
+    drop(requests);
+    assert_history_holds_no_preamble(&fx.agent);
+}
+
+#[tokio::test]
+async fn a_memory_the_conversation_already_carries_is_not_recalled_again() {
+    let memory = facts();
+    let mut fx = fixture(memory.clone(), vec![]);
+
+    fx.agent.turn("where do we deploy").await.unwrap();
+    fx.agent.turn("is the deploy done").await.unwrap();
+    // A turn that recalls the carried fact and a new one renders the new one.
+    fx.agent.turn("deploy and backup status").await.unwrap();
+
+    assert_every_request_extends_the_one_before(&fx.requests);
+    {
+        let requests = fx.requests.lock();
+        let carried = preambled(requests.last().unwrap());
+        assert_eq!(
+            carried
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["where do we deploy", "deploy and backup status"],
+            "the second turn recalled only what the first already carries"
+        );
+        assert!(carried[0].1.contains("deploy_target"));
+        assert!(carried[1].1.contains("backup_window"));
+        assert!(
+            !carried[1].1.contains("deploy_target"),
+            "the carried fact is not rendered a second time"
+        );
+    }
+
+    // A fact rewritten since it was sent is new again.
+    memory.learn("deploy", "deploy_target", "production moved to host beta");
+    fx.agent.turn("deploy once more").await.unwrap();
+    assert_every_request_extends_the_one_before(&fx.requests);
+    let requests = fx.requests.lock();
+    let carried = preambled(requests.last().unwrap());
+    assert_eq!(carried.len(), 3);
+    assert!(carried[2].1.contains("host beta"));
+    drop(requests);
+    assert_history_holds_no_preamble(&fx.agent);
+}
+
+#[tokio::test]
+async fn dropping_the_tool_rounds_keeps_every_preamble_on_its_message() {
+    let mut fx = fixture(
+        facts(),
+        vec![text("one"), tool_call("call-1"), text("two"), text("three")],
+    );
+    fx.agent.turn("where do we deploy").await.unwrap();
+    fx.agent.turn("when is the backup").await.unwrap();
+
+    let report = fx.agent.shake_history();
+    assert_eq!(report.removed, 2, "one tool round: the call and its result");
+    fx.agent.turn("who owns alpha").await.unwrap();
+
+    let requests = fx.requests.lock();
+    let last = requests.last().unwrap();
+    assert!(
+        last.iter().all(|message| message.role != "tool"),
+        "the tool round is gone from the request"
+    );
+    assert_eq!(
+        preambled(last)
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["where do we deploy", "when is the backup", "who owns alpha"]
+    );
+    // Up to the dropped round, the request still repeats the previous one.
+    let before = &requests[requests.len() - 2];
+    let shared = before
+        .iter()
+        .zip(last)
+        .take_while(|(a, b)| a.role == b.role && a.content == b.content)
+        .count();
+    assert_eq!(
+        before[shared].role, "assistant",
+        "the first difference is the dropped tool call, not a user message"
+    );
+    drop(requests);
+    assert_history_holds_no_preamble(&fx.agent);
+}
+
+#[tokio::test]
+async fn clearing_the_history_clears_what_the_conversation_carries() {
+    let mut fx = fixture(facts(), vec![]);
+    fx.agent.turn("where do we deploy").await.unwrap();
+    assert_eq!(fx.agent.memory_overlay().len(), 1);
+
+    fx.agent.clear_history();
+    assert!(fx.agent.memory_overlay().is_empty());
+
+    // A new conversation recalls the fact afresh.
+    fx.agent.turn("where do we deploy").await.unwrap();
+    let requests = fx.requests.lock();
+    let last = requests.last().unwrap();
+    assert_eq!(
+        last.iter().filter(|message| message.role == "user").count(),
+        1
+    );
+    assert_eq!(preambled(last).len(), 1);
+}
+
+/// A trim before the request drops the oldest turns. The turns that stay
+/// keep their preambles on their messages, the dropped turns' preambles go
+/// with them, the request after the trim extends it again, and nothing
+/// reaches the history.
+#[tokio::test]
+async fn a_trim_keeps_the_preambles_of_the_turns_that_stay() {
+    const WINDOW: usize = 40_000;
+    let mut resolved = zeroclaw_config::schema::ResolvedRuntime {
+        model_context_window: WINDOW,
+        ..Default::default()
+    };
+    // 30%: the budget sits at 12k. A trim keeps the newest three turns,
+    // the one being sent among them.
+    resolved.context.trim_threshold_percent = 30;
+    resolved.context.keep_recent_turns = Some(3);
+
+    // Every turn is ~2k tokens and recalls a fact of its own, so whichever
+    // turn the budget fires on, the turns kept before it carry a preamble.
+    let padding = "x".repeat(4_000);
+    let memory = Arc::new(KeywordMemory::default());
+    let prompt = |turn: usize| format!("topic-{turn:02}- question {padding}");
+    for turn in 0..30 {
+        memory.learn(
+            &format!("topic-{turn:02}-"),
+            &format!("fact_{turn:02}"),
+            &format!("the answer to question {turn:02}"),
+        );
+    }
+    let replies = (0..40)
+        .map(|index| text(&format!("reply {index} {padding}")))
+        .collect::<Vec<_>>();
+    let mut fx = fixture_with(memory, replies, Tools::Native, resolved);
+
+    let mut turn = 0usize;
+    while !fx.agent.history_has_trim_breadcrumb {
+        assert!(turn < 30, "the budget must be crossed within thirty turns");
+        fx.agent.turn(&prompt(turn)).await.unwrap();
+        turn += 1;
+    }
+    let trimming = turn - 1;
+    assert!(trimming >= 3, "at least one turn was dropped");
+    assert_every_request_extends_the_one_before(&Arc::new(PlMutex::new(
+        fx.requests.lock()[..trimming].to_vec(),
+    )));
+
+    // The turns the trim kept, oldest first, by their number.
+    let kept: Vec<usize> = fx
+        .agent
+        .history
+        .iter()
+        .filter_map(|message| match message {
+            ConversationMessage::Chat(chat) if chat.role == "user" => chat
+                .content
+                .strip_prefix("topic-")
+                .and_then(|rest| rest[..2].parse().ok()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        kept.len() >= 2 && kept.last() == Some(&trimming),
+        "the trim kept the turn being sent and at least one before it: {kept:?}"
+    );
+    assert!(kept[0] > 0, "and dropped the oldest");
+
+    // The request the trim was made for carries, in front of each kept
+    // turn's message, the preamble that turn was sent with, and no other.
+    let trimmed_request = fx.requests.lock()[trimming].clone();
+    let carried = preambled(&trimmed_request);
+    assert_eq!(
+        carried
+            .iter()
+            .map(|(text, _)| text.clone())
+            .collect::<Vec<_>>(),
+        kept.iter().map(|turn| prompt(*turn)).collect::<Vec<_>>()
+    );
+    for (turn, (_, preamble)) in kept.iter().zip(&carried) {
+        let expected = format!("fact_{turn:02}");
+        assert!(preamble.contains(&expected), "{preamble} lacks {expected}");
+    }
+    assert!(
+        !trimmed_request
+            .iter()
+            .any(|message| message.content.contains("fact_00")),
+        "a dropped turn's preamble went with it"
+    );
+    assert_eq!(fx.agent.memory_overlay().len(), kept.len());
+    assert_history_holds_no_preamble(&fx.agent);
+
+    // From the trimmed request on, each request extends the last again.
+    fx.agent.turn("anything else").await.unwrap();
+    assert_extends(&trimmed_request, fx.requests.lock().last().unwrap());
+    assert_history_holds_no_preamble(&fx.agent);
+}
+
+/// The loop's own trim, inside a turn: the loop works on rows that carry the
+/// earlier turns' preambles, drops whole turns, and hands back what is left.
+/// The history taken from it holds no preamble, and the preambles of the
+/// turns that stayed are still carried.
+#[tokio::test]
+async fn a_trim_inside_the_loop_hands_back_a_history_without_preambles() {
+    const WINDOW: usize = 40_000;
+    let mut resolved = zeroclaw_config::schema::ResolvedRuntime {
+        model_context_window: WINDOW,
+        ..Default::default()
+    };
+    // The budget sits at the window: only the loop's own cascade can fire.
+    resolved.context.trim_threshold_percent = 100;
+
+    let padding = "x".repeat(20_000);
+    let mut fx = fixture_with(
+        facts(),
+        vec![
+            text(&format!("one {padding}")),
+            text(&format!("two {padding}")),
+            text(&format!("three {padding}")),
+        ],
+        Tools::Native,
+        resolved,
+    );
+    fx.agent.turn("where do we deploy").await.unwrap();
+    fx.agent.turn("when is the backup").await.unwrap();
+    fx.agent.turn("who owns alpha").await.unwrap();
+    assert!(!fx.agent.history_has_trim_breadcrumb);
+    assert_eq!(fx.agent.memory_overlay().len(), 3);
+
+    let before = crate::agent::history::estimate_history_tokens(
+        &fx.agent
+            .tool_dispatcher
+            .to_provider_messages(&fx.agent.history),
+    );
+    assert!(before < WINDOW, "the fixture starts under the window");
+    // One tool round whose reply alone pushes the next request past the
+    // window, so the loop has to drop a turn before it dispatches again.
+    let reply = "y".repeat(4 * (WINDOW + 3_000 - before));
+    fx.agent.model_provider = Box::new(RecordingProvider {
+        responses: PlMutex::new(vec![
+            zeroclaw_providers::ChatResponse {
+                text: Some(reply),
+                ..tool_call("trim-loop-call")
+            },
+            text("four"),
+        ]),
+        requests: fx.requests.clone(),
+    });
+    fx.agent.turn("a turn that overflows").await.unwrap();
+
+    assert!(fx.agent.history_has_trim_breadcrumb, "the loop trimmed");
+    assert_history_holds_no_preamble(&fx.agent);
+    let kept_users: Vec<String> = fx
+        .agent
+        .history
+        .iter()
+        .filter_map(|message| match message {
+            ConversationMessage::Chat(chat) if chat.role == "user" => Some(chat.content.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !kept_users.iter().any(|text| text == "where do we deploy"),
+        "the oldest turn was dropped"
+    );
+
+    // The next request carries a preamble exactly for the recalling turns
+    // that are still in the history.
+    fx.agent.turn("and now").await.unwrap();
+    let requests = fx.requests.lock();
+    let carried: Vec<String> = preambled(requests.last().unwrap())
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
+    let expected: Vec<String> = kept_users
+        .iter()
+        .filter(|text| ["when is the backup", "who owns alpha"].contains(&text.as_str()))
+        .cloned()
+        .collect();
+    assert!(
+        !expected.is_empty(),
+        "the loop's trim kept a recalling turn: {kept_users:?}"
+    );
+    assert_eq!(carried, expected);
+    assert_eq!(fx.agent.memory_overlay().len(), expected.len());
+}
+
+/// What a conversation carries can be handed to the next agent that serves
+/// it: seeded with the same history and overlay, that agent's first request
+/// extends the last request of the agent before it.
+#[tokio::test]
+async fn an_agent_seeded_with_the_history_and_the_overlay_continues_the_prefix() {
+    let mut fx = fixture(facts(), vec![text("one"), tool_call("call-1"), text("two")]);
+    fx.agent.turn("where do we deploy").await.unwrap();
+    fx.agent.turn("when is the backup").await.unwrap();
+
+    let mut next = fixture(facts(), vec![text("three")]);
+    next.agent
+        .seed_conversation_history(fx.agent.history.clone());
+    next.agent
+        .set_memory_overlay(fx.agent.memory_overlay().clone());
+    next.agent.turn("who owns alpha").await.unwrap();
+
+    let before = fx.requests.lock();
+    let after = next.requests.lock();
+    assert_extends(before.last().unwrap(), after.first().unwrap());
+}

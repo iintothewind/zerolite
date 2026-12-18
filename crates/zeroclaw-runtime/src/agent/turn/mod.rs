@@ -112,31 +112,55 @@ use zeroclaw_api::ingress::{IngressContext, IngressDecision};
 use zeroclaw_providers::multimodal::ImagePreparationPolicy;
 use zeroclaw_providers::{ChatMessage, ModelProvider};
 
-/// The injector's exact raw-history position, carried through prefix trims.
-#[derive(Clone)]
+/// The rows of the raw history that carry a recalled-memory preamble, each at
+/// its exact position, carried through prefix trims. Never empty: a history
+/// with no such row is `None`.
+///
+/// A caller that serves a conversation over several turns hands in the rows
+/// earlier turns injected, already rendered onto their messages, so that each
+/// request repeats them byte for byte; the injector adds this turn's row.
+/// What the caller persists is these rows' messages with the preamble
+/// stripped: a preamble is request context, never transcript.
+#[derive(Clone, Default)]
 pub struct MemoryPreamble {
-    pub preamble: String,
-    pub index: usize,
+    /// Ascending by `index`.
+    pub rows: Vec<MemoryPreambleRow>,
 }
 
-/// Carry the memory preamble's raw-history position through one trim step:
-/// cleared when its row was removed, otherwise shifted down by the removed
-/// rows before it and up by a breadcrumb inserted at or before it.
+/// One row's preamble: the exact rendered block at the front of the message.
+#[derive(Clone)]
+pub struct MemoryPreambleRow {
+    pub preamble: String,
+    pub index: usize,
+    /// `memory_inject::memory_entry_fingerprint` of each entry the block was
+    /// rendered from. The injector leaves these out of a later recall.
+    pub entries: Vec<u64>,
+}
+
+/// Carry the memory preambles' raw-history positions through one trim step:
+/// a row that was removed takes its preamble with it, every other one is
+/// shifted down by the removed rows before it and up by a breadcrumb inserted
+/// at or before it.
 fn remap_memory_after_step(
     injected: &mut Option<MemoryPreamble>,
     removed: &[usize],
     crumb_inserted_at: Option<usize>,
 ) {
-    let Some(target) = injected else {
+    let Some(memory) = injected else {
         return;
     };
-    if removed.binary_search(&target.index).is_ok() {
+    memory.rows.retain_mut(|row| {
+        if removed.binary_search(&row.index).is_ok() {
+            return false;
+        }
+        row.index -= removed.partition_point(|&r| r < row.index);
+        if crumb_inserted_at.is_some_and(|at| at <= row.index) {
+            row.index += 1;
+        }
+        true
+    });
+    if memory.rows.is_empty() {
         *injected = None;
-        return;
-    }
-    target.index -= removed.partition_point(|&r| r < target.index);
-    if crumb_inserted_at.is_some_and(|at| at <= target.index) {
-        target.index += 1;
     }
 }
 
@@ -159,26 +183,20 @@ pub(crate) fn retained_context_snapshot(
         breadcrumb,
         injected
             .as_ref()
-            .map(|target| (target.preamble.as_str(), target.index)),
+            .map_or(&[], |memory| memory.rows.as_slice()),
     )
 }
 
 pub(crate) fn retained_context_snapshot_with_memory(
     history: &[ChatMessage],
     breadcrumb: bool,
-    injected: Option<(&str, usize)>,
+    injected: &[MemoryPreambleRow],
 ) -> zeroclaw_api::agent::RetainedContextSnapshot {
     zeroclaw_api::agent::RetainedContextSnapshot {
         // Reuse the Agent's canonical replay path so native tool calls/results
         // stay typed and the owner-tracked memory provenance is honored by the
         // caller that has it. This is deliberately not a role-only projection.
-        retained_messages: injected
-            .map_or_else(
-                || crate::agent::Agent::replay_loop_messages_for_retention(history),
-                |(preamble, index)| {
-                    crate::agent::Agent::replay_loop_messages_with_memory(history, preamble, index)
-                },
-            )
+        retained_messages: crate::agent::Agent::replay_loop_messages_with_memory(history, injected)
             .into_iter()
             .filter(|message| {
                 !matches!(
@@ -888,9 +906,13 @@ pub struct ToolLoop<'a> {
     /// `keep_recent_turns` on every single turn no matter how small the
     /// history is.
     pub history_was_trimmed: Option<&'a mut bool>,
-    /// Out-param the loop writes through when it injects a recalled-memory
-    /// preamble onto the last user message for this turn's provider request
-    /// only: the exact rendered block. Write-back strips that block solely
+    /// In-out param for the recalled-memory preambles on rows of `history`.
+    /// In: the rows earlier turns of the conversation injected, already
+    /// rendered onto their messages by the caller (`None` when it carries
+    /// none), which the loop follows through its trims and whose entries it
+    /// leaves out of this turn's recall. Out: those rows, plus the one the
+    /// loop writes when it injects a preamble onto the last user message:
+    /// the exact rendered block. Write-back strips that block solely
     /// from the injected message's position in the mutated history buffer —
     /// pre-injection canonical clones are replayed with no strip target, so
     /// a genuine user text starting with the same block survives
@@ -1913,7 +1935,14 @@ async fn run_tool_call_loop_impl<'a>(
         {
             let scopes: Vec<Option<&str>> =
                 turn_memory.sessions.iter().map(|s| s.as_deref()).collect();
-            let context = crate::agent::memory_inject::render_memory_context(
+            // What the conversation already carries is not recalled again:
+            // a second copy would only grow every later request.
+            let already_injected: HashSet<u64> = injected_memory_preamble
+                .iter()
+                .flat_map(|memory| &memory.rows)
+                .flat_map(|row| row.entries.iter().copied())
+                .collect();
+            let rendered = crate::agent::memory_inject::render_memory_context_excluding(
                 turn_memory.handle,
                 observer,
                 &turn_memory.query,
@@ -1926,15 +1955,22 @@ async fn run_tool_call_loop_impl<'a>(
                     turn_id,
                     channel_name,
                 },
+                &already_injected,
             )
             .await;
-            if !context.is_empty() {
+            if !rendered.text.is_empty() {
                 let existing = &turn_state.history[last_user_idx].content;
-                turn_state.history[last_user_idx].content = format!("{context}{existing}");
-                *injected_memory_preamble = Some(MemoryPreamble {
-                    preamble: context,
-                    index: last_user_idx,
-                });
+                turn_state.history[last_user_idx].content = format!("{}{existing}", rendered.text);
+                // Every earlier row sits before the last user message, so
+                // the rows stay ascending.
+                injected_memory_preamble
+                    .get_or_insert_with(MemoryPreamble::default)
+                    .rows
+                    .push(MemoryPreambleRow {
+                        preamble: rendered.text,
+                        index: last_user_idx,
+                        entries: rendered.entries,
+                    });
             }
         }
     }
@@ -6569,8 +6605,11 @@ mod trim_budget_tests {
             ChatMessage::user("t2"),
         ];
         let mut memory = Some(MemoryPreamble {
-            preamble: "memory".into(),
-            index: 5,
+            rows: vec![MemoryPreambleRow {
+                preamble: "memory".into(),
+                index: 5,
+                entries: Vec::new(),
+            }],
         });
         let mut crumb_present = false;
         let result = trim_whole_turns_for_dispatch(
@@ -6586,9 +6625,43 @@ mod trim_budget_tests {
         assert_eq!(result.dropped_messages, 2);
         assert_eq!(result.removed_rows, vec![2, 3]);
         assert_eq!(result.crumb_inserted_at, Some(1));
-        assert_eq!(memory.as_ref().map(|m| m.index), Some(4));
+        assert_eq!(
+            memory
+                .as_ref()
+                .map(|m| m.rows.iter().map(|row| row.index).collect::<Vec<_>>()),
+            Some(vec![4])
+        );
         assert_eq!(history[4].content, "t2");
         assert!(crumb_present);
+    }
+
+    /// Every preambled row is followed through a trim step on its own: the
+    /// one whose row is removed leaves, the ones after it shift by what was
+    /// removed before them and by the breadcrumb, and a history left with no
+    /// such row reports none.
+    #[test]
+    fn a_trim_step_remaps_each_memory_row_separately() {
+        let row = |index: usize| MemoryPreambleRow {
+            preamble: format!("memory {index}"),
+            index,
+            entries: vec![index as u64],
+        };
+        let mut memory = Some(MemoryPreamble {
+            rows: vec![row(1), row(3), row(7)],
+        });
+        // Rows 1 and 2 (the first turn) are removed; a breadcrumb goes in at 1.
+        remap_memory_after_step(&mut memory, &[1, 2], Some(1));
+        let rows = &memory.as_ref().expect("two rows survive").rows;
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.index, row.preamble.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(2, "memory 3"), (6, "memory 7")]
+        );
+        assert_eq!(rows[0].entries, vec![3]);
+
+        remap_memory_after_step(&mut memory, &[2, 6], None);
+        assert!(memory.is_none(), "no row left carries a preamble");
     }
 
     /// The reported miss: the accepted call billed 105,706 for rows the

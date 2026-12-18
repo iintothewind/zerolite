@@ -267,6 +267,31 @@ fn stored_on(timestamp: &str) -> Option<&str> {
     ok.then_some(date)
 }
 
+/// A rendered recall block and the entries it was rendered from.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RenderedMemoryContext {
+    /// The block as [`render_memory_context`] returns it; empty when nothing
+    /// was rendered.
+    pub text: String,
+    /// One [`memory_entry_fingerprint`] per rendered entry, in render order.
+    pub entries: Vec<u64>,
+}
+
+/// Identifies one stored memory at one content: an entry whose content was
+/// rewritten since has a different fingerprint, so it reads as new.
+#[must_use]
+pub fn memory_entry_fingerprint(key: &str, content: &str) -> u64 {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update((key.len() as u64).to_le_bytes());
+    hasher.update(key.as_bytes());
+    hasher.update(content.as_bytes());
+    let digest = hasher.finalize();
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    u64::from_le_bytes(head)
+}
+
 pub async fn render_memory_context(
     mem: &dyn Memory,
     observer: &dyn Observer,
@@ -276,10 +301,40 @@ pub async fn render_memory_context(
     exclude_conversation: bool,
     turn: TurnMeta<'_>,
 ) -> String {
+    render_memory_context_excluding(
+        mem,
+        observer,
+        user_msg,
+        sessions,
+        cfg,
+        exclude_conversation,
+        turn,
+        &HashSet::new(),
+    )
+    .await
+    .text
+}
+
+/// [`render_memory_context`] for a conversation that already carries some
+/// recalled entries: one whose fingerprint is in `already_injected` is left
+/// out before the entry and character limits apply, so it takes no slot from
+/// an entry the conversation has not seen. The result names what it rendered,
+/// for the caller to carry into the next turn's `already_injected`.
+#[allow(clippy::too_many_arguments)]
+pub async fn render_memory_context_excluding(
+    mem: &dyn Memory,
+    observer: &dyn Observer,
+    user_msg: &str,
+    sessions: &[Option<&str>],
+    cfg: &MemoryInjectConfig,
+    exclude_conversation: bool,
+    turn: TurnMeta<'_>,
+    already_injected: &HashSet<u64>,
+) -> RenderedMemoryContext {
     // A message with no term of two or more characters ("好", "的", "a")
     // recalls nothing: skip the backend, and report no recall.
     if zeroclaw_memory::is_too_short_recall_query(user_msg) {
-        return String::new();
+        return RenderedMemoryContext::default();
     }
 
     let backend = mem.name().to_string();
@@ -351,6 +406,9 @@ pub async fn render_memory_context(
             if exclude_conversation && matches!(entry.category, MemoryCategory::Conversation) {
                 return false;
             }
+            if already_injected.contains(&memory_entry_fingerprint(&entry.key, &entry.content)) {
+                return false;
+            }
             !should_skip_entry(&entry.key, &entry.content)
         });
     } else {
@@ -359,6 +417,7 @@ pub async fn render_memory_context(
     }
 
     let mut context = String::new();
+    let mut rendered_entries = Vec::new();
     let mut included = 0usize;
     let mut used_chars = 0usize;
 
@@ -373,6 +432,10 @@ pub async fn render_memory_context(
             continue;
         }
         if should_skip_entry(&entry.key, &entry.content) {
+            continue;
+        }
+        let fingerprint = memory_entry_fingerprint(&entry.key, &entry.content);
+        if already_injected.contains(&fingerprint) {
             continue;
         }
 
@@ -404,6 +467,7 @@ pub async fn render_memory_context(
             context.push('\n');
         }
         context.push_str(&line);
+        rendered_entries.push(fingerprint);
         used_chars += line_chars;
         included += 1;
     }
@@ -413,7 +477,10 @@ pub async fn render_memory_context(
         context.push_str("\n\n");
     }
 
-    context
+    RenderedMemoryContext {
+        text: context,
+        entries: rendered_entries,
+    }
 }
 
 /// Strip a `render_memory_context` preamble off the front of `content`.
