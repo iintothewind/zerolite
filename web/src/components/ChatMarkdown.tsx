@@ -1,4 +1,4 @@
-import { Children, isValidElement, type ReactElement, type ReactNode } from 'react';
+import { Children, isValidElement, useMemo, type ReactElement, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import rehypeHighlight from 'rehype-highlight';
 import rehypeKatex from 'rehype-katex';
@@ -8,6 +8,7 @@ import 'katex/dist/katex.min.css';
 import ChatImage from '@/components/ChatImage';
 import MermaidBlock from '@/components/MermaidBlock';
 import { chatHighlightAliases, chatHighlightLanguages, chatHighlightPlainText } from '@/lib/chatHighlight';
+import { escapeNonMathDollars } from '@/lib/mathDollars';
 import remarkNoHtml from '@/lib/remarkNoHtml';
 
 // Open chat links in a new tab so navigation never replaces the live chat
@@ -45,7 +46,9 @@ export const chatMarkdownComponents: Components = {
 const remarkPlugins = [remarkNoHtml, remarkGfm, remarkMath];
 const rehypePlugins: React.ComponentProps<typeof ReactMarkdown>['rehypePlugins'] = [
   // `throwOnError: false` shows a bad or half-streamed formula as its source.
-  [rehypeKatex, { throwOnError: false, strict: 'ignore' }],
+  // `maxSize` (em) caps `\rule` and spacing, so a formula cannot blow up the
+  // bubble; `trust` stays false, so `\href`, `\url` and `\html*` never run.
+  [rehypeKatex, { throwOnError: false, strict: 'ignore', maxSize: 20, trust: false }],
   [
     rehypeHighlight,
     {
@@ -63,9 +66,11 @@ const rehypePlugins: React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']
  * behave the same everywhere.
  */
 export default function ChatMarkdown({ children }: { children: string }) {
+  // Prices and shell variables (`$5`, `$HOME`) stay text, not math.
+  const source = useMemo(() => escapeNonMathDollars(children), [children]);
   return (
     <ReactMarkdown remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={chatMarkdownComponents}>
-      {children}
+      {source}
     </ReactMarkdown>
   );
 }

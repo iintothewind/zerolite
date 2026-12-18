@@ -922,5 +922,7 @@ code, kbd, pre {
   color: var(--pc-text-muted); opacity: 0; transition: opacity 120ms;
 }
 .chat-mermaid:hover .chat-mermaid-toggle, .chat-mermaid-toggle:focus-visible { opacity: 1; }
+/* Touch screens have no hover: keep the toggle visible there. */
+@media (hover: none) { .chat-mermaid-toggle { opacity: 1; } }
 .chat-markdown .katex { font-size: 1.05em; }
 .chat-markdown .katex-display { overflow-x: auto; overflow-y: hidden; padding: 0.25em 0; }

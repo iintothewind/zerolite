@@ -38,11 +38,34 @@ export function mermaidThemeVariables(scheme: MermaidScheme): Record<string, str
   };
 }
 
+/**
+ * Config keys a diagram's own `%%{init}%%` directive or frontmatter may not
+ * change. Mermaid's default list protects `securityLevel` and the size limits;
+ * the theme keys are added because `themeCSS` (and `url()` in theme values)
+ * would let diagram text from a fetched page inject CSS that loads external
+ * URLs, and because chat diagrams keep the dashboard palette.
+ */
+export const MERMAID_SECURE_KEYS = [
+  'secure',
+  'securityLevel',
+  'startOnLoad',
+  'maxTextSize',
+  'suppressErrorRendering',
+  'maxEdges',
+  'theme',
+  'themeVariables',
+  'themeCSS',
+  'fontFamily',
+  'altFontFamily',
+  'darkMode',
+];
+
 export function mermaidInitConfig(scheme: MermaidScheme) {
   return {
     startOnLoad: false,
     theme: 'base' as const,
     securityLevel: 'strict' as const,
+    secure: MERMAID_SECURE_KEYS,
     themeVariables: mermaidThemeVariables(scheme),
   };
 }

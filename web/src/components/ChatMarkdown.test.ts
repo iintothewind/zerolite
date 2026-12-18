@@ -54,6 +54,15 @@ test('math renders with katex and a bad formula does not throw', () => {
   assert.doesNotThrow(() => render('$\\frac{1}{$ and $$\\badmacro$$'));
 });
 
+test('prices and shell variables stay text; real inline math still renders', () => {
+  for (const s of ['It costs $5 and the other one $10.', 'Set $HOME and $PATH before running.']) {
+    const html = render(s);
+    assert.doesNotMatch(html, /katex/, s);
+    assert.ok(html.includes('$'), s);
+  }
+  assert.match(render('so $a^2+b^2=c^2$ holds'), /class="katex"/);
+});
+
 test('a mermaid fence starts as a plain code block until the diagram is drawn', () => {
   const html = render('```mermaid\ngraph TD; A-->B;\n```');
   assert.match(html, /language-mermaid/);

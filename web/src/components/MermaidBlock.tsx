@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useTheme } from '@/hooks/useTheme';
 import { t } from '@/lib/i18n';
 import { mermaidInitConfig } from '@/lib/mermaidTheme';
@@ -12,16 +12,45 @@ function loadMermaid(): Promise<MermaidApi> {
   return mermaidPromise;
 }
 
-// While a reply streams, the fence is usually half written. Wait for the text
-// to settle before parsing so a diagram is drawn once, not on every token.
+// Tool-step text updates while a turn runs (the live answer itself is plain
+// text until it is committed). Wait for the text to settle before parsing so
+// a diagram is drawn once, not on every update.
 const SETTLE_MS = 350;
 // A parse error is shown only when the text has stopped changing this long:
-// while a reply streams, every half-written diagram is an error.
+// a half-written diagram is always an error.
 const ERROR_MS = 1500;
+// Start drawing a little before the diagram scrolls into view, so a long chat
+// with many diagrams does not lay them all out on open.
+const NEAR_VIEWPORT = '600px 0px';
+
+/** True once the element has come near the viewport; stays true after that. */
+function useNearViewport(ref: React.RefObject<HTMLElement | null>): boolean {
+  const [near, setNear] = useState(false);
+  useEffect(() => {
+    if (near) return;
+    const el = ref.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setNear(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setNear(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: NEAR_VIEWPORT },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [near, ref]);
+  return near;
+}
 
 function CodeFallback({ source, error }: { source: string; error?: string | null }) {
   return (
-    <div className="chat-mermaid">
+    <>
       {error ? (
         <div className="chat-mermaid-error" role="alert">
           {t('chat.mermaid_error')}: {error}
@@ -30,7 +59,7 @@ function CodeFallback({ source, error }: { source: string; error?: string | null
       <pre>
         <code className="language-mermaid">{source}</code>
       </pre>
-    </div>
+    </>
   );
 }
 
@@ -52,8 +81,11 @@ export default function MermaidBlock({ source }: { source: string }) {
   const [svg, setSvg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showSource, setShowSource] = useState(false);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const near = useNearViewport(boxRef);
 
   useEffect(() => {
+    if (!near) return;
     let cancelled = false;
     let errorTimer: number | undefined;
     const fail = (message: string) => {
@@ -86,18 +118,23 @@ export default function MermaidBlock({ source }: { source: string }) {
       window.clearTimeout(timer);
       window.clearTimeout(errorTimer);
     };
-  }, [source, scheme, id]);
+  }, [near, source, scheme, id]);
 
-  if (svg === null) return <CodeFallback source={source} error={error} />;
   return (
-    <div className="chat-mermaid">
-      <button type="button" className="chat-mermaid-toggle" onClick={() => setShowSource((v) => !v)}>
-        {showSource ? t('chat.mermaid_show_diagram') : t('chat.mermaid_show_source')}
-      </button>
-      {showSource ? (
-        <CodeFallback source={source} />
+    <div className="chat-mermaid" ref={boxRef}>
+      {svg === null ? (
+        <CodeFallback source={source} error={error} />
       ) : (
-        <div className="chat-mermaid-svg" dangerouslySetInnerHTML={{ __html: svg }} />
+        <>
+          <button type="button" className="chat-mermaid-toggle" onClick={() => setShowSource((v) => !v)}>
+            {showSource ? t('chat.mermaid_show_diagram') : t('chat.mermaid_show_source')}
+          </button>
+          {showSource ? (
+            <CodeFallback source={source} />
+          ) : (
+            <div className="chat-mermaid-svg" dangerouslySetInnerHTML={{ __html: svg }} />
+          )}
+        </>
       )}
     </div>
   );

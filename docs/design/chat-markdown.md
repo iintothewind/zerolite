@@ -22,16 +22,30 @@
   `detect: false`. Colors are `--hl-*` variables with a dark and a light set,
   chosen by `data-scheme` on `<html>` (`ThemeContext.applyAll`); no fixed
   highlight.js theme, because the dashboard has light color themes.
-- **R5: Math is `remark-math` + `rehype-katex`** with `throwOnError: false`.
+- **R5: Math is `remark-math` + `rehype-katex`** with `throwOnError: false`,
+  `trust: false` (no `\href`, `\url`, `\html*`) and `maxSize: 20` em, so a
+  `\rule` cannot blow up the bubble.
   `vite.config.ts` strips the woff and ttf sources from KaTeX's stylesheet, so
   only woff2 is emitted (about 1.1 MB less in the embedded dashboard).
 - **R6: Mermaid is lazy, strict and themed.** `MermaidBlock` imports `mermaid`
   on first use, `securityLevel: 'strict'`, `theme: 'base'` with the `ocean`
   (light) and `midnight` (dark) palettes copied from the rasp-config
-  `mermaid_ink` skill (`lib/mermaidTheme.ts`; keep in step). Text is parsed
-  350 ms after it stops changing; until it parses, and when it does not, the
-  fence stays a code block. A parse error is shown above it only after 1.5 s of
-  no change, because a streaming diagram is invalid at every token.
+  `mermaid_ink` skill (`lib/mermaidTheme.ts`; keep in step). The `secure` list
+  adds the theme keys (`theme`, `themeVariables`, `themeCSS`, `fontFamily`,
+  `altFontFamily`, `darkMode`) to mermaid's defaults, so a diagram's own
+  `%%{init}%%` or frontmatter cannot inject CSS that loads external URLs.
+  A diagram is drawn only once it comes near the viewport
+  (`IntersectionObserver`, 600 px margin), so opening a long chat does not lay
+  out every diagram. The live answer is plain text until it is committed; only
+  tool-step text changes under a diagram, so text is parsed 350 ms after it
+  stops changing and a parse error is shown after 1.5 s of no change. Until it
+  parses, and when it does not, the fence stays a code block.
 - **R7: A render error reaches the user, not the agent.** Sending it back to
   the agent needs a gateway uplink and touches every chat message; it was left
   out on purpose.
+- **R8: A single `$` must look like math to be math.** `remark-math` pairs any
+  two single dollars, so "costs $5 and $10" and "$HOME and $PATH" became
+  formulas. `lib/mathDollars.ts` escapes, before parsing, every single `$` that
+  fails Pandoc's rule: a non-space after the opener, and a closer that is the
+  next `$` on the same line with a non-space before it and no digit after it.
+  Fenced and indented code, code spans, autolinks and `$$` are untouched.
