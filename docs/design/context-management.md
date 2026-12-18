@@ -64,9 +64,13 @@ upstream's. Nine reasons; a change that cannot answer them has not made its case
   operator asked, not because a budget fired (divergence #10 is about
   automatic stripping). It costs one prompt-cache miss on the next
   request. The session store is not touched: its context never held tool
-  rounds (a reconnect already restores chat rows only), so the 1:1 mapping
-  of the agent's chat messages onto stored chat rows holds, and the tool
-  rows stay readable through the session tools. Chat messages are never
+  rounds, so the 1:1 mapping of the agent's chat messages onto stored chat
+  rows holds, and the tool rows stay readable through the session tools.
+  The shaken history is the conversation's from then on: the socket that
+  opens next starts from it (`prompt-cache-prefix.md` R5), and a history
+  rebuilt because another writer moved the transcript is shaken again. Only
+  a process restart brings nothing back but the stored chat rows, which is
+  the same history. Chat messages are never
   removed: dropping one would break that mapping, so prompt-mode tool
   rounds (`native_tools = false`, carried as `[Tool results]` chat
   messages) are left in place.

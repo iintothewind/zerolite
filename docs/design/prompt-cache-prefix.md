@@ -18,8 +18,43 @@
   name; skills by name; deferred stubs by prefixed name) and frozen for
   the session, so the catalog text is a stable cacheable prefix.
 - **R3 — The prefix is fingerprinted, not assumed.** The system and tools
-  prefix is fingerprinted on `llm_request` events, so a prefix change is
-  observable instead of silently paid for.
+  prefix is fingerprinted on `llm_request` events (`system_sha256`,
+  `tools_sha256`), and so is the message list: `prefix_kept` is the number
+  of leading messages identical to the conversation's previous request and
+  `prev_messages_count` is how many that request carried. The prefix is
+  intact when `prefix_kept >= prev_messages_count`; anything less names the
+  message where the cache ends. Both are absent on a conversation's first
+  request. The record belongs to the conversation, not to the agent, so a
+  prefix lost when a surface rebuilds its agent is seen too.
+- **R4 — A request extends the previous one.** Every message a request
+  carried is in the next request, unchanged and in place. This is a rule
+  about what is *sent*, and it outranks keeping the sent form equal to the
+  stored form. Its one standing case is recalled memory: a turn that
+  recalls memory sends its user message with a `[Memory context]` preamble
+  in front, and every later request repeats that preamble in front of that
+  message. The preamble lives beside the history, never in it
+  (`MemoryOverlay`): the history, every session store and every client
+  replay hold the message as the user wrote it. A memory entry is rendered
+  into a conversation once; a later turn that recalls it again does not
+  repeat it. Measured before this rule: every turn after a recall fell back
+  to the provider's earliest checkpoint, because the preamble was sent with
+  the turn and stripped from the next request.
+- **R5 — The conversation's context outlives the agent that built it.** A
+  surface may rebuild its agent while the conversation goes on (the gateway
+  builds one per chat socket; the core retires idle sessions). What no
+  store keeps — tool rounds on the gateway path, recalled-memory preambles,
+  the breadcrumb's wording, the loaded deferred tools, the usage anchor —
+  is kept in memory per conversation (`ConversationContexts`) and the next
+  agent starts from it, so a page reload, a client restart or a retired
+  session costs no cache miss. The store stays the authority on what the
+  conversation is: the gateway stamps the kept context with the
+  transcript's watermark and uses it only at that watermark; the core
+  restores from its store first and takes the kept context only when the
+  restored history is, message for message, the one it was taken from. A
+  context that does not fit is dropped and logged, at the cost of one miss.
+  Nothing of it is written to disk: a process restart costs each
+  conversation one miss, by decision (owner, 2026-12-18), because the
+  recalled-memory preambles must not enter a persisted history.
 
 ## Where upstream conflicts
 
@@ -27,7 +62,8 @@
 |---|---|---|---|
 | 1 | Tool specs, skills, and catalogs in discovery/insertion order | Sorted and session-frozen: tool specs sorted, skills name-sorted, deferred MCP stubs sorted by `prefixed_name` | R2 |
 | 2 | No prefix fingerprint on request events | System + tools prefix fingerprinted on `llm_request` events | R3 |
-| 3 | Provider sends rebuild the message list from scratch | Provider send path reconciles through an append-only log preserving the longest byte-stable prefix; pruning rewrites only the tail past the first divergent message | R1 (see also `context-management.md` § cache-economics feedback) |
+| 3 | A recalled-memory preamble is sent with its turn and stripped from the history afterwards | The preamble stays in front of its message in every later request, held beside the history and out of every store | R4 |
+| 4 | A new agent for a conversation is restored from the session store | It starts from the conversation's in-memory context when that still fits the store | R5 |
 
 ## Merge notes
 
@@ -45,8 +81,43 @@
   `tool_specs_follow_name_order_not_registration_order`); skill name sort —
   `crates/zeroclaw-runtime/src/skills/mod.rs`; prefix fingerprint
   (`system_sha256`, `tools_sha256` on `llm_request`) —
-  `crates/zeroclaw-runtime/src/agent/turn/provider_call.rs`; append-only send
-  log — `crates/zeroclaw-context/src/log.rs` (`AppendOnlyLog`).
+  `crates/zeroclaw-runtime/src/agent/turn/provider_call.rs`; message-prefix
+  record (`prefix_kept`) — `agent/prefix_tracker.rs`; preambles —
+  `agent/memory_overlay.rs`, `Agent::provider_messages_with_memory`; kept
+  context — `agent/conversation_context.rs`,
+  `Agent::conversation_snapshot` / `resume_conversation` /
+  `adopt_conversation_context`, gateway `restore_conversation` /
+  `remember_conversation` (`crates/zeroclaw-gateway/src/ws.rs`), core
+  `SessionStore::remember_context` / `resume_context`
+  (`crates/zeroclaw-runtime/src/rpc/session.rs`).
+- **No send-path log.** `crates/zeroclaw-context/src/log.rs`
+  (`AppendOnlyLog`) exists but no crate depends on `zeroclaw-context`: the
+  provider send path does not go through it, and earlier text here that
+  said it did was wrong. R4 and R5 hold by construction of the history and
+  are pinned by the tests below, not by a reconciling log.
+- **Kept-context bounds:** `[gateway] conversation_context_idle_hours`
+  (default 24; `0` keeps none) and `conversation_context_max_mb` (default
+  128, least recently used first). The gateway and the core each keep their
+  own contexts under these limits. Read at start.
+- **Tests that pin R4/R5:** `agent/prefix_stability_tests.rs` (a request
+  extends the previous one through recall, trim, `/shake`, prompt-mode
+  tools and a resumed agent); gateway `a_new_socket_on_the_conversation_extends_the_last_request`,
+  `a_new_socket_restores_from_the_store_once_the_transcript_moved`,
+  `a_detached_turn_leaves_its_context_to_the_sockets_after_it`,
+  `a_shake_holds_for_the_socket_that_opens_next`,
+  `with_no_idle_time_nothing_is_kept_between_sockets`; core
+  `a_rehydrated_session_takes_back_what_its_last_agent_held`.
+- **Verify on a live server:** every `llm_request` of a conversation after
+  its first has `prefix_kept >= prev_messages_count`, across a page reload
+  too; the provider-reported cached input follows the previous request's
+  size. To see the messages themselves, set
+  `observability.log_llm_request_payload = "full"` for the test and remove
+  it afterwards.
+- **Placement:** this lives in `zeroclaw-runtime` (the overlay and the kept
+  context are agent state), which upstream reserves for existing
+  functionality. The fork keeps its context features there (`/shake`, the
+  fingerprint); an upstream move of agent state out of the crate moves
+  these with it.
 - **Merge 2026-12 (upstream `8a44ee787`):**
   - #12056 (identity sections first in direct-path prompts) not taken (owner
     decision O2): the fork prompt layout and `lean_bootstrap` order stay.
@@ -68,7 +139,13 @@
 
 - Fork commits `c978692be` (sort tool specs so the prompt-cache prefix is
   stable), `ec124f5f7` (fingerprint system and tools prefix on
-  `llm_request`), `a4029fe3e` (provider sends through AppendOnlyLog).
+  `llm_request`), `a4029fe3e` (added `AppendOnlyLog`; never wired into the
+  send path, see Merge notes).
+- Live measurement 2026-12-18 on a hybrid-model checkpoint cache: with the
+  preamble stripped from the next request, every turn after a recall reused
+  only the system-prompt checkpoint (9627 of ~10000 prompt tokens came from
+  it, turn after turn); the turn after one with no recall reused the whole
+  previous prompt.
 - Locked decisions in `context-management.md` (no wall-clock injection,
   session-frozen name-sorted catalogs, compact skills).
 - Upstream #12177 (MCP tool names sorted on listing) — consistent with R2
