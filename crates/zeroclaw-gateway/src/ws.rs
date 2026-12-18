@@ -1106,6 +1106,10 @@ async fn handle_socket(
                         }
                     }
                 }
+            } else if parsed["type"].as_str() == Some("shake") {
+                // The web client sends no connect frame, so `/shake` typed
+                // first on a new socket arrives here, before the loop.
+                answer_shake(&mut agent, &session_key, &mut sender).await;
             } else {
                 let unknown_type = parsed["type"].as_str().unwrap_or("unknown");
                 let err = serde_json::json!({
@@ -1246,25 +1250,9 @@ async fn handle_socket(
 
                 // ── shake (drop tool rounds before the next turn) ──
                 // Turns run inline in this loop, so no turn of this
-                // connection is running while the frame is handled. The
-                // session store is not touched: its context never held the
-                // tool rounds, and they stay readable as history.
+                // connection is running while the frame is handled.
                 if msg_type == "shake" {
-                    let report = agent.shake_history();
-                    ::zeroclaw_log::record!(
-                        INFO,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_attrs(::serde_json::json!({
-                                "session_key": session_key,
-                                "removed": report.removed,
-                                "tokens_before": report.tokens_before,
-                                "tokens_after": report.tokens_after,
-                            })),
-                        "WS history shaken"
-                    );
-                    let _ = sender
-                        .send(Message::Text(shaken_ws_frame(report).to_string().into()))
-                        .await;
+                    answer_shake(&mut agent, &session_key, &mut sender).await;
                     continue;
                 }
 
@@ -1848,6 +1836,33 @@ fn refresh_history_if_advanced(
     restore_agent_history(backend, agent, session_key, &context)?;
     *persisted_watermark = current;
     Ok(())
+}
+
+/// Handle a `shake` frame between turns: drop the tool rounds from the
+/// agent's live history and answer with what was dropped. The session store
+/// is not touched: its context never held the tool rounds, and they stay
+/// readable as history.
+async fn answer_shake(
+    agent: &mut zeroclaw_runtime::agent::Agent,
+    session_key: &str,
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+) {
+    let report = agent.shake_history();
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+            ::serde_json::json!({
+                "session_key": session_key,
+                "removed": report.removed,
+                "tokens_before": report.tokens_before,
+                "tokens_after": report.tokens_after,
+            })
+        ),
+        "WS history shaken"
+    );
+    let _ = sender
+        .send(Message::Text(shaken_ws_frame(report).to_string().into()))
+        .await;
 }
 
 /// The answer to a `shake` frame: what was dropped from the history.
