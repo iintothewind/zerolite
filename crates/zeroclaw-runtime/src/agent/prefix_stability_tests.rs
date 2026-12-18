@@ -805,22 +805,80 @@ async fn a_trim_inside_the_loop_hands_back_a_history_without_preambles() {
 }
 
 /// What a conversation carries can be handed to the next agent that serves
-/// it: seeded with the same history and overlay, that agent's first request
-/// extends the last request of the agent before it.
+/// it: resumed from the snapshot of the agent before it, that agent's first
+/// request extends the last request the conversation sent, tool round and
+/// recalled memory included.
 #[tokio::test]
-async fn an_agent_seeded_with_the_history_and_the_overlay_continues_the_prefix() {
+async fn an_agent_that_resumes_the_conversation_extends_its_last_request() {
     let mut fx = fixture(facts(), vec![text("one"), tool_call("call-1"), text("two")]);
     fx.agent.turn("where do we deploy").await.unwrap();
     fx.agent.turn("when is the backup").await.unwrap();
+    let snapshot = fx.agent.conversation_snapshot();
+    assert_eq!(snapshot.len(), fx.agent.history.len());
+    assert!(snapshot.size_bytes() > 0);
 
     let mut next = fixture(facts(), vec![text("three")]);
-    next.agent
-        .seed_conversation_history(fx.agent.history.clone());
-    next.agent
-        .set_memory_overlay(fx.agent.memory_overlay().clone());
+    next.agent.resume_conversation(&snapshot);
+    assert_eq!(
+        next.agent.memory_overlay().len(),
+        fx.agent.memory_overlay().len()
+    );
+    assert_history_holds_no_preamble(&next.agent);
     next.agent.turn("who owns alpha").await.unwrap();
 
     let before = fx.requests.lock();
     let after = next.requests.lock();
-    assert_extends(before.last().unwrap(), after.first().unwrap());
+    let last = before.last().unwrap();
+    assert!(
+        last.iter().any(|message| message.role == "tool"),
+        "the conversation's last request carried a tool round: {last:#?}"
+    );
+    assert_eq!(preambled(last).len(), 2);
+    assert_extends(last, after.first().unwrap());
+}
+
+/// Resuming replaces what the agent held, and the system prompt is the
+/// resuming agent's own: a snapshot's system message is never taken over,
+/// and a snapshot without one resumes the same way.
+#[tokio::test]
+async fn resuming_replaces_the_history_and_keeps_the_agents_own_system_prompt() {
+    let mut fx = fixture(facts(), vec![text("one"), text("two")]);
+    fx.agent.turn("where do we deploy").await.unwrap();
+    fx.agent.set_history_has_trim_breadcrumb(true);
+    let snapshot = fx.agent.conversation_snapshot();
+    let conversation: Vec<ConversationMessage> = fx.agent.history[1..].to_vec();
+
+    let mut with_other_prompt = snapshot.clone();
+    with_other_prompt.history[0] =
+        ConversationMessage::Chat(ChatMessage::system("another agent's prompt"));
+    let mut without_prompt = snapshot.clone();
+    without_prompt.history.remove(0);
+    // The overlay's positions are the snapshot's own.
+    let mut shifted = fx.agent.memory_overlay().clone();
+    shifted.remap(&without_prompt.history, |index| index.checked_sub(1));
+    without_prompt.memory_overlay = shifted;
+
+    for snapshot in [&snapshot, &with_other_prompt, &without_prompt] {
+        let mut next = fixture(facts(), vec![text("three"), text("four")]);
+        // Something to replace.
+        next.agent.turn("unrelated").await.unwrap();
+        next.agent.resume_conversation(snapshot);
+
+        assert!(next.agent.history_has_trim_breadcrumb());
+        let system = match &next.agent.history[0] {
+            ConversationMessage::Chat(chat) if chat.role == "system" => chat.content.clone(),
+            other => panic!("no system prompt in front: {other:?}"),
+        };
+        assert_ne!(system, "another agent's prompt");
+        assert_eq!(
+            serde_json::to_value(&next.agent.history[1..]).unwrap(),
+            serde_json::to_value(&conversation).unwrap()
+        );
+        assert_eq!(next.agent.memory_overlay().len(), 1);
+
+        next.agent.turn("when is the backup").await.unwrap();
+        let before = fx.requests.lock();
+        let after = next.requests.lock();
+        assert_extends(before.last().unwrap(), after.last().unwrap());
+    }
 }

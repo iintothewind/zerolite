@@ -8490,6 +8490,23 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub session_ttl_hours: u32,
 
+    /// How long the gateway keeps a chat conversation's request context in
+    /// memory after its last use, in hours. A new connection to the
+    /// conversation (a page reload, a client restart) starts from it, so
+    /// its first request repeats the previous one and the provider's prompt
+    /// cache still applies; without it the connection is restored from the
+    /// stored transcript, which costs that conversation one cache miss.
+    /// `0` keeps none. Never written to disk. Read when the gateway starts.
+    /// Default: 24.
+    #[serde(default = "default_gateway_conversation_context_idle_hours")]
+    pub conversation_context_idle_hours: u32,
+
+    /// Upper bound, in MiB, on the request contexts kept in memory for all
+    /// conversations together. Over it, the least recently used are
+    /// dropped first. Read when the gateway starts. Default: 128.
+    #[serde(default = "default_gateway_conversation_context_max_mb")]
+    pub conversation_context_max_mb: u32,
+
     /// Send WebSocket ping frames every N seconds to keep dashboard chat
     /// connections alive. Range:
     /// `0..=GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS`. 0 = disabled. Default: 30.
@@ -8584,6 +8601,14 @@ fn default_gateway_websocket_ping_interval_secs() -> u64 {
     30
 }
 
+fn default_gateway_conversation_context_idle_hours() -> u32 {
+    24
+}
+
+fn default_gateway_conversation_context_max_mb() -> u32 {
+    128
+}
+
 fn default_gateway_host() -> String {
     "127.0.0.1".into()
 }
@@ -8644,6 +8669,8 @@ impl Default for GatewayConfig {
             idempotency_max_keys: default_gateway_idempotency_max_keys(),
             session_persistence: true,
             session_ttl_hours: 0,
+            conversation_context_idle_hours: default_gateway_conversation_context_idle_hours(),
+            conversation_context_max_mb: default_gateway_conversation_context_max_mb(),
             websocket_ping_interval_secs: default_gateway_websocket_ping_interval_secs(),
             voice_silence_timeout_secs: default_voice_silence_timeout_secs(),
             pairing_code: PairingCodePolicy::default(),
@@ -40249,6 +40276,8 @@ allowed_numbers = ["+1", "+2"]
             idempotency_max_keys: 4096,
             session_persistence: true,
             session_ttl_hours: 0,
+            conversation_context_idle_hours: 6,
+            conversation_context_max_mb: 32,
             websocket_ping_interval_secs: 30,
             voice_silence_timeout_secs: 15,
             pairing_code: PairingCodePolicy::default(),
@@ -40266,6 +40295,8 @@ allowed_numbers = ["+1", "+2"]
         assert!(parsed.require_pairing);
         assert!(parsed.session_persistence);
         assert_eq!(parsed.session_ttl_hours, 0);
+        assert_eq!(parsed.conversation_context_idle_hours, 6);
+        assert_eq!(parsed.conversation_context_max_mb, 32);
         assert!(!parsed.allow_public_bind);
         assert_eq!(parsed.paired_tokens, vec!["zc_test_token"]);
         assert_eq!(parsed.pair_rate_limit_per_minute, 12);
@@ -43461,6 +43492,8 @@ api_token = "tok"
         assert_eq!(g.rate_limit_max_keys, 10_000);
         assert_eq!(g.idempotency_max_keys, 10_000);
         assert_eq!(g.websocket_ping_interval_secs, 30);
+        assert_eq!(g.conversation_context_idle_hours, 24);
+        assert_eq!(g.conversation_context_max_mb, 128);
     }
 
     // ── Peripherals config ───────────────────────────────────────

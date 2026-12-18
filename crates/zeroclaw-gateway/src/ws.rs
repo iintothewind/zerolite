@@ -963,9 +963,21 @@ async fn handle_socket(
     // record goes on, so the first request from here is compared with the
     // last one the conversation's previous socket sent.
     agent.set_prefix_tracker(state.conversation_contexts.prefix_tracker(&session_key));
+    let mut persisted_watermark = PersistedWatermark {
+        generation: connect_generation,
+        last_id: connect_last_id,
+        shaken: false,
+    };
     if let Some(backend) = &state.session_backend
-        && restore_agent_history(backend.as_ref(), &mut agent, &session_key, &stored_context)
-            .is_err()
+        && restore_conversation(
+            backend.as_ref(),
+            &state.conversation_contexts,
+            &mut agent,
+            &session_key,
+            &persisted_watermark,
+            &stored_context,
+        )
+        .is_err()
     {
         let err = serde_json::json!({
             "type": "error",
@@ -975,10 +987,6 @@ async fn handle_socket(
         let _ = sender.send(Message::Text(err.to_string().into())).await;
         return;
     }
-    let mut persisted_watermark = PersistedWatermark {
-        generation: connect_generation,
-        last_id: connect_last_id,
-    };
 
     let (approval_event_tx, mut approval_event_rx) =
         tokio::sync::mpsc::channel::<zeroclaw_api::agent::TurnEvent>(8);
@@ -1113,7 +1121,14 @@ async fn handle_socket(
             } else if parsed["type"].as_str() == Some("shake") {
                 // The web client sends no connect frame, so `/shake` typed
                 // first on a new socket arrives here, before the loop.
-                answer_shake(&mut agent, &session_key, &mut sender).await;
+                answer_shake(
+                    &state,
+                    &mut agent,
+                    &session_key,
+                    &mut persisted_watermark,
+                    &mut sender,
+                )
+                .await;
             } else {
                 let unknown_type = parsed["type"].as_str().unwrap_or("unknown");
                 let err = serde_json::json!({
@@ -1256,7 +1271,14 @@ async fn handle_socket(
                 // Turns run inline in this loop, so no turn of this
                 // connection is running while the frame is handled.
                 if msg_type == "shake" {
-                    answer_shake(&mut agent, &session_key, &mut sender).await;
+                    answer_shake(
+                        &state,
+                        &mut agent,
+                        &session_key,
+                        &mut persisted_watermark,
+                        &mut sender,
+                    )
+                    .await;
                     continue;
                 }
 
@@ -1661,6 +1683,50 @@ fn retained_chat_rows(
 struct PersistedWatermark {
     generation: u64,
     last_id: Option<i64>,
+    /// The connection dropped its tool rounds (`/shake`) and has run no turn
+    /// since. If its history is rebuilt from what another writer left, they
+    /// are dropped again.
+    shaken: bool,
+}
+
+impl PersistedWatermark {
+    /// The transcript state as the name a conversation's in-memory context
+    /// is kept under.
+    fn stamp(&self) -> String {
+        match self.last_id {
+            Some(id) => format!("{}:{id}", self.generation),
+            None => format!("{}:-", self.generation),
+        }
+    }
+
+    /// Where the session's transcript stands now.
+    fn current(
+        backend: &dyn SessionBackend,
+        queue: &crate::session_queue::SessionActorQueue,
+        session_key: &str,
+    ) -> Self {
+        Self {
+            generation: queue.generation(session_key),
+            last_id: backend.last_message_id(session_key),
+            shaken: false,
+        }
+    }
+}
+
+/// Keep the agent's state as the conversation's in-memory context for the
+/// transcript state `watermark`, so the conversation's next agent can start
+/// from it (`restore_conversation`).
+fn remember_conversation(
+    state: &AppState,
+    agent: &zeroclaw_runtime::agent::Agent,
+    session_key: &str,
+    watermark: &PersistedWatermark,
+) {
+    state.conversation_contexts.store_snapshot(
+        session_key,
+        &watermark.stamp(),
+        agent.conversation_snapshot(),
+    );
 }
 
 /// Append a finished turn and record where the agent's context now starts.
@@ -1719,6 +1785,7 @@ fn persist_turn(
     *watermark = PersistedWatermark {
         generation: queue.advance_generation(session_key),
         last_id: appended.last_message_id,
+        shaken: false,
     };
     Some(appended)
 }
@@ -1786,6 +1853,58 @@ fn restore_agent_history(
     Ok(())
 }
 
+/// Give `agent` the conversation's history at the transcript state
+/// `watermark`.
+///
+/// From the conversation's in-memory context when one is kept for exactly
+/// that state: the history its previous agent held, tool rounds, recalled
+/// memory and loaded tools included, so the first request from here extends
+/// the last one sent and the provider's prompt cache still applies. Else
+/// from `context`, the stored transcript's chat rows, as before.
+///
+/// The store stays the authority: an in-memory context whose chat messages
+/// do not line up with `context` is dropped and the store is used.
+fn restore_conversation(
+    backend: &dyn SessionBackend,
+    contexts: &zeroclaw_runtime::agent::conversation_context::ConversationContexts,
+    agent: &mut zeroclaw_runtime::agent::Agent,
+    session_key: &str,
+    watermark: &PersistedWatermark,
+    context: &[zeroclaw_providers::ChatMessage],
+) -> Result<(), ()> {
+    if let Some(snapshot) = contexts.snapshot_at(session_key, &watermark.stamp()) {
+        agent.resume_conversation(&snapshot);
+        let held = retained_chat_rows(agent.history(), agent.history_has_trim_breadcrumb());
+        if held == context.len() {
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({
+                        "session_key": session_key,
+                        "messages": agent.history().len(),
+                        "chat_rows": held,
+                    })),
+                "conversation resumed from its in-memory context"
+            );
+            return Ok(());
+        }
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({
+                    "session_key": session_key,
+                    "held_chat_rows": held,
+                    "stored_chat_rows": context.len(),
+                })),
+            "in-memory conversation context disagrees with the stored transcript; restoring from the store"
+        );
+        contexts.drop_snapshot(session_key);
+        agent.clear_history();
+    }
+    restore_agent_history(backend, agent, session_key, context)
+}
+
 /// Rebuild a connection's execution history from the persisted context when
 /// another writer advanced the transcript since this connection last synced:
 /// typically the detached turn a reconnecting socket queued behind, or a
@@ -1793,17 +1912,22 @@ fn restore_agent_history(
 /// permit, which every gateway transcript writer takes, so the transcript
 /// cannot move again before the turn that follows. Clears before re-seeding
 /// so nothing is duplicated.
+///
+/// The writer that moved the transcript may have left the conversation's
+/// in-memory context with it (the detached turn does); the rebuild then
+/// starts from that, like a new connection.
 fn refresh_history_if_advanced(
     backend: &dyn SessionBackend,
     queue: &crate::session_queue::SessionActorQueue,
+    contexts: &zeroclaw_runtime::agent::conversation_context::ConversationContexts,
     agent: &mut zeroclaw_runtime::agent::Agent,
     session_key: &str,
     persisted_watermark: &mut PersistedWatermark,
 ) -> Result<(), ()> {
-    let current = PersistedWatermark {
-        generation: queue.generation(session_key),
-        last_id: backend.last_message_id(session_key),
-    };
+    let current = PersistedWatermark::current(backend, queue, session_key);
+    // A `/shake` on this connection holds for the turn about to run and is
+    // then spent: the rounds a later turn adds were never asked to go.
+    let shaken = std::mem::take(&mut persisted_watermark.shaken);
     if current == *persisted_watermark {
         return Ok(());
     }
@@ -1837,7 +1961,11 @@ fn refresh_history_if_advanced(
         }
     };
     agent.clear_history();
-    restore_agent_history(backend, agent, session_key, &context)?;
+    restore_conversation(backend, contexts, agent, session_key, &current, &context)?;
+    if shaken {
+        // The rebuilt history is another writer's, tool rounds included.
+        agent.shake_history();
+    }
     *persisted_watermark = current;
     Ok(())
 }
@@ -1847,11 +1975,24 @@ fn refresh_history_if_advanced(
 /// is not touched: its context never held the tool rounds, and they stay
 /// readable as history.
 async fn answer_shake(
+    state: &AppState,
     agent: &mut zeroclaw_runtime::agent::Agent,
     session_key: &str,
+    persisted_watermark: &mut PersistedWatermark,
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
 ) {
     let report = agent.shake_history();
+    persisted_watermark.shaken = true;
+    // A connection that opens next continues from the shaken history, not
+    // from the one before it. Only while this connection is in step with
+    // the transcript: past that, its history is not the conversation's.
+    if let Some(backend) = &state.session_backend {
+        let current =
+            PersistedWatermark::current(backend.as_ref(), &state.session_queue, session_key);
+        if current.stamp() == persisted_watermark.stamp() {
+            remember_conversation(state, agent, session_key, &current);
+        }
+    }
     ::zeroclaw_log::record!(
         INFO,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
@@ -2563,6 +2704,7 @@ async fn process_chat_message(
         && refresh_history_if_advanced(
             backend.as_ref(),
             &state.session_queue,
+            &state.conversation_contexts,
             agent,
             session_key,
             persisted_watermark,
@@ -3098,6 +3240,11 @@ async fn process_chat_message(
                 // re-seeds from it and the agent holds the marker too; the
                 // agent's chat messages and the context rows then agree again.
                 persisted_watermark.last_id = None;
+                // For the same reason no agent may start from this one's
+                // history: it lacks the marker row.
+                state.conversation_contexts.drop_snapshot(session_key);
+            } else if appended.is_some() {
+                remember_conversation(state, agent, session_key, persisted_watermark);
             }
             row_ids = turn_row_ids(&rows, appended);
         }
@@ -3164,6 +3311,11 @@ async fn process_chat_message(
                     persisted_watermark,
                 )
             });
+            if appended.is_some() {
+                // The conversation's next agent starts from where this one
+                // stands, also when this turn outlived its socket.
+                remember_conversation(state, agent, session_key, persisted_watermark);
+            }
 
             // Fire-and-forget memory consolidation so facts from WS sessions
             // are extracted to long-term memory (Daily + Core categories).
@@ -3364,6 +3516,11 @@ async fn process_chat_message(
                     persisted_watermark,
                 )
             });
+            if appended.is_some() {
+                // The conversation's next agent starts from where this one
+                // stands, also when this turn outlived its socket.
+                remember_conversation(state, agent, session_key, persisted_watermark);
+            }
 
             // Set session state to error
             if let Some(ref backend) = state.session_backend {
@@ -6686,6 +6843,326 @@ data: {\"type\":\"message_stop\"}\n\n",
     fn no_safeguard_notice_yields_no_frame() {
         // No notice drained this turn → no `safeguard_fallback` frame is sent.
         assert!(safeguard_fallback_ws_frame(None).is_none());
+    }
+
+    // ── A conversation outlives its socket: the request prefix goes on ──
+    //
+    // A provider's prompt cache serves a request only as far as it repeats
+    // the previous one. Each test below runs a turn with a tool round,
+    // replaces the socket, and compares what the provider is sent next with
+    // what it was sent last.
+
+    const NOTE_TEXT: &str = "the note says: staged releases only";
+
+    /// A gateway whose first provider reply reads `note.txt`, so the first
+    /// turn leaves a tool round in the agent's history.
+    async fn tool_round_fixture() -> ParkedTurnFixture {
+        let fixture = ParkedTurnFixture::spawn_with(None, |config| {
+            std::fs::write(config.data_dir.join("note.txt"), NOTE_TEXT).expect("fixture file");
+        })
+        .await;
+        fixture.script_tool_call(1, "file_read", serde_json::json!({"path": "note.txt"}));
+        fixture
+    }
+
+    /// Run the fixture's first turn to its end on `client` and return the
+    /// turn's last provider request: the one that carried the tool round.
+    async fn run_tool_round_turn(
+        fixture: &mut ParkedTurnFixture,
+        client: &mut WsClient,
+    ) -> serde_json::Value {
+        fixture.start_parked_turn(client, "read the note").await;
+        fixture.release_next();
+        let with_tool_round = fixture.next_provider_request().await;
+        fixture.release_next();
+        next_frame_of(client, "done").await;
+        assert!(
+            carries_tool_round(&with_tool_round),
+            "the turn's second request carries the tool round: {with_tool_round}"
+        );
+        with_tool_round
+    }
+
+    /// Run one plain turn to its end and return its provider request.
+    async fn run_plain_turn(
+        fixture: &mut ParkedTurnFixture,
+        client: &mut WsClient,
+        content: &str,
+    ) -> serde_json::Value {
+        let request = fixture.start_parked_turn(client, content).await;
+        fixture.release_next();
+        next_frame_of(client, "done").await;
+        request
+    }
+
+    /// The request as the prompt cache keys it: without the cache
+    /// breakpoints, which move to the end of every request.
+    fn without_cache_marks(value: &serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.iter()
+                    .filter(|(key, _)| key.as_str() != "cache_control")
+                    .map(|(key, value)| (key.clone(), without_cache_marks(value)))
+                    .collect(),
+            ),
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(without_cache_marks).collect())
+            }
+            other => other.clone(),
+        }
+    }
+
+    fn carries_tool_round(request: &serde_json::Value) -> bool {
+        let body = request["messages"].to_string();
+        body.contains("\"tool_use\"")
+            && body.contains("\"tool_result\"")
+            && body.contains(NOTE_TEXT)
+    }
+
+    /// `next` repeats `previous` and goes on from it: same system prompt and
+    /// tools, and `previous`'s messages, unchanged, in front of its own.
+    fn assert_request_extends(previous: &serde_json::Value, next: &serde_json::Value) {
+        let previous = without_cache_marks(previous);
+        let next = without_cache_marks(next);
+        assert_eq!(previous["system"], next["system"], "system prompt changed");
+        assert_eq!(previous["tools"], next["tools"], "tool catalog changed");
+        let before = previous["messages"].as_array().expect("messages");
+        let after = next["messages"].as_array().expect("messages");
+        assert!(
+            after.len() > before.len(),
+            "the next request is no longer: {} then {} messages",
+            before.len(),
+            after.len()
+        );
+        for (index, (was, is)) in before.iter().zip(after).enumerate() {
+            assert_eq!(
+                was, is,
+                "message {index} of the previous request was rewritten in the next"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_socket_on_the_conversation_extends_the_last_request() {
+        run_ws_regression("ws-reconnect-prefix", || async {
+            let mut fixture = tool_round_fixture().await;
+            let session_id = "reconnect-prefix";
+            let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+            let (mut client, _) = fixture.connect(session_id).await;
+            let last = run_tool_round_turn(&mut fixture, &mut client).await;
+            disconnect_viewer(client).await;
+            fixture.wait_for_turn_to_settle(&session_key).await;
+
+            // A page reload: a new socket, a new agent, the same conversation.
+            let (mut client, session_start) = fixture.connect(session_id).await;
+            assert_eq!(session_start["resumed"], true);
+            let next = run_plain_turn(&mut fixture, &mut client, "and what follows").await;
+            assert_request_extends(&last, &next);
+
+            // And again, from the socket that itself started from the
+            // conversation's kept context.
+            disconnect_viewer(client).await;
+            fixture.wait_for_turn_to_settle(&session_key).await;
+            let (mut client, _) = fixture.connect(session_id).await;
+            let third = run_plain_turn(&mut fixture, &mut client, "one more").await;
+            assert_request_extends(&next, &third);
+            fixture.shutdown();
+        });
+    }
+
+    /// The stored transcript is the authority. Once it has moved without the
+    /// kept context (here as any other writer moves it), a new socket is
+    /// restored from the store, as it was before the context was kept; the
+    /// turn it then runs leaves a context the socket after it starts from.
+    #[test]
+    fn a_new_socket_restores_from_the_store_once_the_transcript_moved() {
+        run_ws_regression("ws-reconnect-store-fallback", || async {
+            let mut fixture = tool_round_fixture().await;
+            let session_id = "reconnect-fallback";
+            let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+            let (mut client, _) = fixture.connect(session_id).await;
+            run_tool_round_turn(&mut fixture, &mut client).await;
+            disconnect_viewer(client).await;
+            fixture.wait_for_turn_to_settle(&session_key).await;
+
+            fixture.state.session_queue.advance_generation(&session_key);
+
+            let (mut client, session_start) = fixture.connect(session_id).await;
+            assert_eq!(session_start["resumed"], true);
+            let restored = run_plain_turn(&mut fixture, &mut client, "and what follows").await;
+            assert!(
+                !carries_tool_round(&restored),
+                "a store restore holds the chat rows only: {restored}"
+            );
+            let chat = provider_messages(&restored);
+            assert!(
+                matches!(
+                    chat.as_slice(),
+                    [(user, first), (assistant, reply), (again, second)]
+                        if user == "user" && first.ends_with("read the note")
+                            && assistant == "assistant" && reply == PARKED_TURN_RESPONSE
+                            && again == "user" && second.ends_with("and what follows")
+                ),
+                "the restored request is the stored conversation: {chat:?}"
+            );
+
+            disconnect_viewer(client).await;
+            fixture.wait_for_turn_to_settle(&session_key).await;
+            let (mut client, _) = fixture.connect(session_id).await;
+            let next = run_plain_turn(&mut fixture, &mut client, "one more").await;
+            assert_request_extends(&restored, &next);
+            fixture.shutdown();
+        });
+    }
+
+    /// `gateway.conversation_context_idle_hours = 0` keeps no context: every
+    /// new socket is restored from the store.
+    #[test]
+    fn with_no_idle_time_nothing_is_kept_between_sockets() {
+        run_ws_regression("ws-reconnect-context-off", || async {
+            let mut fixture = tool_round_fixture().await;
+            fixture.state.conversation_contexts = Arc::new(
+                zeroclaw_runtime::agent::conversation_context::ConversationContexts::new(
+                    Duration::ZERO,
+                    usize::MAX,
+                ),
+            );
+            let gateway_app = Router::new()
+                .route("/ws/chat", get(handle_ws_chat))
+                .with_state(fixture.state.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local WebSocket gateway");
+            fixture.gateway_addr = listener.local_addr().expect("gateway address");
+            fixture.servers.push(zeroclaw_spawn::spawn!(async move {
+                axum::serve(listener, gateway_app)
+                    .await
+                    .expect("local WebSocket gateway serves");
+            }));
+
+            let session_id = "reconnect-off";
+            let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+            let (mut client, _) = fixture.connect(session_id).await;
+            run_tool_round_turn(&mut fixture, &mut client).await;
+            disconnect_viewer(client).await;
+            fixture.wait_for_turn_to_settle(&session_key).await;
+
+            let (mut client, _) = fixture.connect(session_id).await;
+            let restored = run_plain_turn(&mut fixture, &mut client, "and what follows").await;
+            assert!(!carries_tool_round(&restored), "{restored}");
+            fixture.shutdown();
+        });
+    }
+
+    /// A turn that outlives its socket leaves the conversation's context
+    /// like any other: both the socket that opens after it finished and the
+    /// one that opened while it ran go on from its last request.
+    #[test]
+    fn a_detached_turn_leaves_its_context_to_the_sockets_after_it() {
+        run_ws_regression("ws-detach-prefix", || async {
+            let mut fixture = tool_round_fixture().await;
+            let session_id = "detach-prefix";
+            let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+            let (mut client, _) = fixture.connect(session_id).await;
+            fixture
+                .start_parked_turn(&mut client, "read the note")
+                .await;
+            disconnect_viewer(client).await;
+            assert!(fixture.has_live_turn(&session_key));
+
+            // Opened while the turn still runs: its history is the stored
+            // one, which the turn has not reached yet.
+            let (mut early, _) = fixture.connect(session_id).await;
+
+            fixture.release_next();
+            let last = fixture.next_provider_request().await;
+            assert!(carries_tool_round(&last), "{last}");
+            fixture.release_next();
+            fixture.wait_for_turn_to_settle(&session_key).await;
+
+            let next = run_plain_turn(&mut fixture, &mut early, "and what follows").await;
+            assert_request_extends(&last, &next);
+
+            disconnect_viewer(early).await;
+            fixture.wait_for_turn_to_settle(&session_key).await;
+            let (mut late, _) = fixture.connect(session_id).await;
+            let third = run_plain_turn(&mut fixture, &mut late, "one more").await;
+            assert_request_extends(&next, &third);
+            fixture.shutdown();
+        });
+    }
+
+    /// `/shake` drops the tool rounds for the conversation, not for one
+    /// socket: the socket that opens next starts without them too.
+    #[test]
+    fn a_shake_holds_for_the_socket_that_opens_next() {
+        run_ws_regression("ws-shake-reconnect", || async {
+            let mut fixture = tool_round_fixture().await;
+            let session_id = "shake-reconnect";
+            let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+            let (mut client, _) = fixture.connect(session_id).await;
+            run_tool_round_turn(&mut fixture, &mut client).await;
+            send_raw(&mut client, serde_json::json!({"type": "shake"})).await;
+            let shaken = next_frame_of(&mut client, "shaken").await;
+            assert_eq!(shaken["removed"], 2, "one call row, one result row");
+            disconnect_viewer(client).await;
+            fixture.wait_for_turn_to_settle(&session_key).await;
+
+            let (mut client, _) = fixture.connect(session_id).await;
+            let next = run_plain_turn(&mut fixture, &mut client, "and what follows").await;
+            assert!(!carries_tool_round(&next), "{next}");
+            assert_eq!(provider_messages(&next).len(), 3, "{next}");
+
+            // The shaken history is the conversation's from here on.
+            disconnect_viewer(client).await;
+            fixture.wait_for_turn_to_settle(&session_key).await;
+            let (mut client, _) = fixture.connect(session_id).await;
+            let third = run_plain_turn(&mut fixture, &mut client, "one more").await;
+            assert_request_extends(&next, &third);
+            fixture.shutdown();
+        });
+    }
+
+    /// A `/shake` sent while another socket's turn still runs is not undone
+    /// by that turn's context: the history rebuilt from it is shaken again.
+    #[test]
+    fn a_shake_survives_the_rebuild_from_a_detached_turns_context() {
+        run_ws_regression("ws-shake-detached", || async {
+            let mut fixture = tool_round_fixture().await;
+            let session_id = "shake-detached";
+            let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+            let (mut client, _) = fixture.connect(session_id).await;
+            fixture
+                .start_parked_turn(&mut client, "read the note")
+                .await;
+            disconnect_viewer(client).await;
+
+            let (mut early, _) = fixture.connect(session_id).await;
+            send_raw(&mut early, serde_json::json!({"type": "shake"})).await;
+            let shaken = next_frame_of(&mut early, "shaken").await;
+            assert_eq!(shaken["removed"], 0, "nothing of the turn is stored yet");
+
+            fixture.release_next();
+            fixture.next_provider_request().await;
+            fixture.release_next();
+            fixture.wait_for_turn_to_settle(&session_key).await;
+
+            let next = run_plain_turn(&mut fixture, &mut early, "and what follows").await;
+            assert!(!carries_tool_round(&next), "{next}");
+            assert_eq!(provider_messages(&next).len(), 3, "{next}");
+
+            // The shake was for that turn. The rounds a later turn adds stay.
+            fixture.script_tool_call(4, "file_read", serde_json::json!({"path": "note.txt"}));
+            fixture.start_parked_turn(&mut early, "read it again").await;
+            fixture.release_next();
+            let with_round = fixture.next_provider_request().await;
+            fixture.release_next();
+            next_frame_of(&mut early, "done").await;
+            assert!(carries_tool_round(&with_round), "{with_round}");
+            let later = run_plain_turn(&mut fixture, &mut early, "one more").await;
+            assert_request_extends(&with_round, &later);
+            fixture.shutdown();
+        });
     }
 
     #[test]

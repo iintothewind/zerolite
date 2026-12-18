@@ -115,6 +115,45 @@ impl ToolSearchTool {
         self
     }
 
+    /// Every tool this session has loaded through `tool_search`: the
+    /// built-ins whose schemas were selected and the MCP tools that were
+    /// activated, sorted by name. These are what the session's requests
+    /// carry beyond the eager set.
+    pub fn loaded_names(&self) -> Vec<String> {
+        let activated = self.activated.lock().unwrap_or_else(|e| e.into_inner());
+        let mut names: Vec<String> = activated
+            .selected_builtin_names()
+            .chain(activated.tool_names())
+            .map(str::to_string)
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Load again what an earlier session of the same conversation had
+    /// loaded, so that this session's requests carry the same tools. Goes
+    /// through exact selection: a name that is no longer offered, or that
+    /// the access policy no longer admits, is skipped.
+    pub fn reload(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        if let Err(error) = self.select_tools(&names) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "requested_names": names,
+                        "error": format!("{error}"),
+                    })),
+                "tool_search could not reload the tools a conversation had loaded"
+            );
+        }
+    }
+
     /// Remove revoked schemas and activated tools together. Recovering a
     /// poisoned guard is safe here because every surviving entry is checked
     /// against the current ceiling before execution can resume.
@@ -705,6 +744,72 @@ mod tests {
         assert_eq!(returned_schemas(&result)[0]["name"], "weather");
         assert_eq!(seen.lock().unwrap().as_slice(), ["remote__calendar"]);
         assert_eq!(tool.deferred_prompt_section(), prompt);
+    }
+
+    /// A conversation that goes on in a new session loads what its previous
+    /// session had loaded, so both sessions' requests carry the same tools.
+    #[tokio::test]
+    async fn a_new_session_reloads_what_the_previous_one_had_loaded() {
+        async fn session() -> (
+            ToolSearchTool,
+            Arc<Mutex<ActivatedToolSet>>,
+            Arc<Mutex<Vec<String>>>,
+        ) {
+            let activated = Arc::new(Mutex::new(ActivatedToolSet::new()));
+            activated.lock().unwrap().set_deferred_builtin_specs(vec![
+                builtin_spec("calendar", "Calendar events search"),
+                builtin_spec("weather", "Weather search"),
+            ]);
+            let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+            let seen_hook = Arc::clone(&seen);
+            let tool = ToolSearchTool::new(
+                make_deferred_set(vec![make_stub("remote__calendar", "Calendar search")]).await,
+                Arc::clone(&activated),
+            )
+            .with_activation_hook(Arc::new(move |tool| {
+                seen_hook.lock().unwrap().push(tool.name().to_string());
+            }));
+            (tool, activated, seen)
+        }
+
+        let (first, first_set, _) = session().await;
+        assert!(first.loaded_names().is_empty());
+        first
+            .execute(serde_json::json!({"query": "select:weather,remote__calendar"}))
+            .await
+            .unwrap();
+        let loaded = first.loaded_names();
+        assert_eq!(loaded, ["remote__calendar", "weather"]);
+
+        let (second, second_set, seen) = session().await;
+        let prompt = second.deferred_prompt_section();
+        // A name the new session no longer offers is skipped.
+        let mut requested = loaded.clone();
+        requested.push("retired_tool".into());
+        second.reload(&requested);
+
+        assert_eq!(second.loaded_names(), loaded);
+        let specs = |set: &Arc<Mutex<ActivatedToolSet>>| {
+            let guard = set.lock().unwrap();
+            (
+                guard
+                    .tool_specs()
+                    .into_iter()
+                    .map(|spec| spec.name)
+                    .collect::<Vec<_>>(),
+                guard.is_builtin_schema_exposed("weather"),
+                guard.is_builtin_schema_exposed("calendar"),
+            )
+        };
+        assert_eq!(specs(&second_set), specs(&first_set));
+        assert_eq!(seen.lock().unwrap().as_slice(), ["remote__calendar"]);
+        assert_eq!(second.deferred_prompt_section(), prompt);
+
+        // Nothing to reload is not a selection.
+        let (third, _, seen) = session().await;
+        third.reload(&[]);
+        assert!(third.loaded_names().is_empty());
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

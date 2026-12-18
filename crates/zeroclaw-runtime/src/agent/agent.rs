@@ -1909,11 +1909,73 @@ impl Agent {
         &self.memory_overlay
     }
 
-    /// Continue a conversation's memory preambles on this agent, after
-    /// seeding it with the history they belong to. An entry that does not
-    /// match the seeded history is dropped when the next request is built.
-    pub fn set_memory_overlay(&mut self, overlay: crate::agent::memory_overlay::MemoryOverlay) {
+    /// The state the conversation's next agent needs to go on where this
+    /// one stands: taken between turns, kept by the surface, and given to
+    /// [`Agent::resume_conversation`].
+    pub fn conversation_snapshot(
+        &self,
+    ) -> crate::agent::conversation_context::ConversationSnapshot {
+        crate::agent::conversation_context::ConversationSnapshot {
+            history: self.history.clone(),
+            memory_overlay: self.memory_overlay.clone(),
+            breadcrumb: self.history_has_trim_breadcrumb,
+            context_anchor: self.context_anchor.clone(),
+            loaded_tools: self
+                .tool_search
+                .as_ref()
+                .map(|search| search.loaded_names())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Start this agent where the conversation's previous agent stood, so
+    /// that its first request extends the last one that agent sent: the
+    /// tool rounds, the recalled-memory preambles, the trim breadcrumb and
+    /// the loaded tools are the ones that request carried. Replaces whatever
+    /// history the agent holds.
+    ///
+    /// The system prompt is this agent's own, and so is what it may load: a
+    /// tool the snapshot names that this agent is no longer offered is
+    /// skipped. A preamble whose message is not where the snapshot says is
+    /// dropped when the next request is built.
+    pub fn resume_conversation(
+        &mut self,
+        snapshot: &crate::agent::conversation_context::ConversationSnapshot,
+    ) {
+        self.clear_history();
+        if let Some(search) = &self.tool_search {
+            search.reload(&snapshot.loaded_tools);
+        }
+        let is_system = |message: &ConversationMessage| matches!(message, ConversationMessage::Chat(chat) if chat.role == "system");
+        // Where each of the snapshot's messages lands here: its system
+        // messages are left out and this agent's own prompt goes in front.
+        let seeded: Vec<Option<usize>> = snapshot
+            .history
+            .iter()
+            .scan(0usize, |kept, message| {
+                Some(if is_system(message) {
+                    None
+                } else {
+                    *kept += 1;
+                    Some(*kept - 1)
+                })
+            })
+            .collect();
+        self.seed_conversation_history(snapshot.history.clone());
+        let own_prompt = usize::from(self.history.first().is_some_and(is_system));
+        let mut overlay = snapshot.memory_overlay.clone();
+        overlay.remap(&self.history, |index| {
+            seeded
+                .get(index)
+                .copied()
+                .flatten()
+                .map(|position| position + own_prompt)
+        });
         self.memory_overlay = overlay;
+        self.history_has_trim_breadcrumb = snapshot.breadcrumb;
+        // Describes a prefix of the snapshot's request; checked against the
+        // route, the catalog and that prefix before it is used.
+        self.context_anchor = snapshot.context_anchor.clone();
     }
 
     /// The history as the next request sends it: the provider messages with
@@ -13642,6 +13704,153 @@ mod tests {
         async fn native_agent_requests_expose_builtin_schema_only_after_selection() {
             prove_deferred_builtin_provider_requests(true, DeferredBuiltinRequestFlow::SearchFirst)
                 .await;
+        }
+
+        /// A conversation that goes on with a new agent keeps the tools it
+        /// had loaded: resumed from the snapshot of the agent before it, the
+        /// new agent's first request carries the same tool schemas, behind
+        /// the same messages.
+        #[tokio::test]
+        async fn an_agent_that_resumes_the_conversation_sends_the_tools_it_had_loaded() {
+            use crate::tools::scoped::{ScopedAssembly, ScopedToolRegistry};
+            use zeroclaw_config::schema::{AliasedAgentConfig, RuntimeProfileConfig};
+
+            type CapturedSpecs = Arc<Mutex<Vec<Vec<crate::tools::ToolSpec>>>>;
+
+            /// One agent of the conversation, with its own tool assembly.
+            async fn agent_with(
+                responses: Vec<zeroclaw_providers::ChatResponse>,
+                workspace: &std::path::Path,
+            ) -> (Agent, CapturedTranscripts, CapturedSpecs) {
+                let mut raw_tools: Vec<Box<dyn Tool>> = [
+                    "shell",
+                    "file_read",
+                    "file_write",
+                    "file_edit",
+                    "memory_recall",
+                    "memory_store",
+                ]
+                .iter()
+                .map(|name| Box::new(NamedMockTool::new(name)) as Box<dyn Tool>)
+                .collect();
+                raw_tools.push(Box::new(DeferredSchemaProbeTool {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                }));
+                raw_tools.push(Box::new(NamedMockTool::new("unselected_builtin")));
+
+                let mut config = Config::default();
+                config.runtime_profiles.insert(
+                    "deferred-test".into(),
+                    RuntimeProfileConfig {
+                        deferred_builtin_tools: true,
+                        ..RuntimeProfileConfig::default()
+                    },
+                );
+                config.agents.insert(
+                    "default".into(),
+                    AliasedAgentConfig {
+                        runtime_profile: "deferred-test".into(),
+                        ..AliasedAgentConfig::default()
+                    },
+                );
+                let security = Arc::new(crate::security::SecurityPolicy::default());
+                let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+                    config: &config,
+                    agent_alias: "default",
+                    security: &security,
+                    built: crate::tools::AllToolsResult::from_prebuilt_tools(raw_tools),
+                    skills: &[],
+                    runtime: Arc::new(crate::platform::NativeRuntime::new()),
+                    caller_allowed: None,
+                    connect_mcp: false,
+                    connect_peripherals: false,
+                    exclude_memory: false,
+                    acp_delivery: false,
+                    list_deferred_mcp_specs: false,
+                    emit_assembly_logs: false,
+                    mcp_registry: None,
+                })
+                .await;
+                let captured: CapturedTranscripts = Arc::new(Mutex::new(Vec::new()));
+                let captured_specs: CapturedSpecs = Arc::new(Mutex::new(Vec::new()));
+                let mut agent = blank_input_agent(Box::new(CapturingModelProvider {
+                    responses: Mutex::new(responses),
+                    supports_native: true,
+                    captured_messages: Arc::clone(&captured),
+                    captured_tool_specs: Some(Arc::clone(&captured_specs)),
+                }));
+                agent.workspace_dir = workspace.to_path_buf();
+                agent.agent_workspace_dir = workspace.to_path_buf();
+                agent.activated_tools = assembled.activated_handle.clone();
+                agent.tool_search = assembled.tool_search_handle.clone();
+                agent.tools = assembled.registry;
+                (agent, captured, captured_specs)
+            }
+
+            let workspace = tempfile::TempDir::new().expect("temp workspace");
+            let search = zeroclaw_providers::ChatResponse {
+                text: None,
+                tool_calls: vec![zeroclaw_providers::ToolCall {
+                    id: "call-search".into(),
+                    name: "tool_search".into(),
+                    arguments: serde_json::json!({"query": "select:builtin_probe"}).to_string(),
+                    extra_content: None,
+                }],
+                usage: None,
+                reasoning_content: None,
+            };
+            let (mut first, first_requests, first_specs) =
+                agent_with(vec![search], workspace.path()).await;
+            first.turn("find the probe").await.unwrap();
+            let snapshot = first.conversation_snapshot();
+
+            let (mut second, second_requests, second_specs) =
+                agent_with(vec![], workspace.path()).await;
+            assert!(
+                second
+                    .tools
+                    .hidden_builtin_names()
+                    .contains("builtin_probe")
+            );
+            second.resume_conversation(&snapshot);
+            assert!(
+                !second
+                    .tools
+                    .hidden_builtin_names()
+                    .contains("builtin_probe")
+            );
+            second.turn("and now").await.unwrap();
+
+            let schemas = |specs: &[crate::tools::ToolSpec]| {
+                specs
+                    .iter()
+                    .map(|spec| {
+                        (
+                            spec.name.clone(),
+                            spec.description.clone(),
+                            spec.parameters.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let last_specs = first_specs.lock().last().cloned().expect("a request");
+            let next_specs = second_specs.lock().first().cloned().expect("a request");
+            assert!(
+                last_specs.iter().any(|spec| spec.name == "builtin_probe"),
+                "the conversation's last request carried the loaded tool"
+            );
+            assert_eq!(schemas(&last_specs), schemas(&next_specs));
+
+            let last = first_requests.lock().last().cloned().expect("a request");
+            let next = second_requests.lock().first().cloned().expect("a request");
+            assert!(next.len() > last.len());
+            for (index, (was, is)) in last.iter().zip(&next).enumerate() {
+                assert_eq!(
+                    (&was.role, &was.content),
+                    (&is.role, &is.content),
+                    "message {index} was rewritten"
+                );
+            }
         }
 
         #[tokio::test]

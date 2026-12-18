@@ -279,6 +279,11 @@ impl ActivatedToolSet {
         self.deferred_builtin_specs.values()
     }
 
+    /// The deferred built-ins whose schemas have been selected.
+    pub(crate) fn selected_builtin_names(&self) -> impl Iterator<Item = &str> {
+        self.selected_builtin_names.iter().map(String::as_str)
+    }
+
     pub(crate) fn select_builtin_schema(&mut self, name: &str) -> Option<ToolSpec> {
         let spec = self.deferred_builtin_specs.get(name)?.clone();
         self.selected_builtin_names.insert(name.to_string());

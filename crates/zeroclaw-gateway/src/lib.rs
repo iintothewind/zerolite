@@ -2652,7 +2652,16 @@ pub async fn run_gateway_with_plugin_webhooks(
         node_registry,
         mdns_peer_registry,
         session_backend,
-        conversation_contexts: Default::default(),
+        conversation_contexts: Arc::new(
+            zeroclaw_runtime::agent::conversation_context::ConversationContexts::new(
+                Duration::from_secs(
+                    u64::from(config.gateway.conversation_context_idle_hours) * 3600,
+                ),
+                usize::try_from(config.gateway.conversation_context_max_mb)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(1024 * 1024),
+            ),
+        ),
         session_queue: Arc::new(session_queue::SessionActorQueue::new(8, 30, 600)),
         device_registry,
         path_prefix: path_prefix.unwrap_or("").to_string(),
