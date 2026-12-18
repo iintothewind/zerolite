@@ -62,6 +62,8 @@ pub struct ConversationSnapshot {
     pub(crate) context_anchor: Option<ContextAnchor>,
     /// The tools the conversation loaded through `tool_search`.
     pub(crate) loaded_tools: Vec<String>,
+    /// Whether a `/shake` note is still owed to the next user message.
+    pub(crate) shake_note_pending: bool,
 }
 
 impl ConversationSnapshot {
@@ -301,6 +303,7 @@ mod tests {
             breadcrumb: false,
             context_anchor: None,
             loaded_tools: Vec::new(),
+            shake_note_pending: false,
         }
     }
 

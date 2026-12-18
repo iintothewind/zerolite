@@ -70,7 +70,20 @@ upstream's. Nine reasons; a change that cannot answer them has not made its case
   opens next starts from it (`prompt-cache-prefix.md` R5), and a history
   rebuilt because another writer moved the transcript is shaken again. Only
   a process restart brings nothing back but the stored chat rows, which is
-  the same history. Chat messages are never
+  the same history. The model is told: a shake that removed anything owes
+  the next turn's user message a note (`history-shake-note`, or the
+  `-recoverable` wording where the session tools can read the dropped
+  rounds), sent in front of that message and behind what the turn recalls.
+  The answers that stay cite tool output that is gone, and without the
+  note the model reads them as claims with nothing behind them, or assumes
+  it never ran the tools. The note is request context, held with the
+  recalled-memory preambles (`prompt-cache-prefix.md` R4): it stays in
+  front of that one message in every later request, moves with it through
+  a trim, and is never in the history or a store (owner decision
+  2026-12-18: in memory only). So it does not survive a process restart,
+  and a history restored from the store after one carries no note although
+  its tool rounds are gone as well. A shake that removed nothing owes
+  nothing. Chat messages are never
   removed: dropping one would break that mapping, so prompt-mode tool
   rounds (`native_tools = false`, carried as `[Tool results]` chat
   messages) are left in place.

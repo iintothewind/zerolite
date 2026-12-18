@@ -125,6 +125,38 @@ use zeroclaw_providers::{ChatMessage, ModelProvider};
 pub struct MemoryPreamble {
     /// Ascending by `index`.
     pub rows: Vec<MemoryPreambleRow>,
+    /// A note the caller owes this turn's user message, which the injector
+    /// takes and puts in front of it, in the same row as what it recalls:
+    /// request context like a recalled memory, repeated with the message
+    /// from then on and never transcript. `None` once taken.
+    pub pending_note: Option<String>,
+}
+
+/// Put `text` in front of the user message at `index` and record it in
+/// that message's row, in front of what the row already holds: one row per
+/// message, its preamble the exact prefix the message is sent with.
+fn put_in_front_of_user_message(
+    history: &mut [ChatMessage],
+    injected: &mut Option<MemoryPreamble>,
+    index: usize,
+    text: String,
+    entries: Vec<u64>,
+) {
+    history[index].content = format!("{text}{}", history[index].content);
+    let rows = &mut injected.get_or_insert_with(MemoryPreamble::default).rows;
+    match rows.iter_mut().find(|row| row.index == index) {
+        Some(row) => {
+            row.preamble = format!("{text}{}", row.preamble);
+            row.entries.extend(entries);
+        }
+        // Every earlier row sits before the last user message, so the rows
+        // stay ascending.
+        None => rows.push(MemoryPreambleRow {
+            preamble: text,
+            index,
+            entries,
+        }),
+    }
 }
 
 /// One row's preamble: the exact rendered block at the front of the message.
@@ -159,7 +191,7 @@ fn remap_memory_after_step(
         }
         true
     });
-    if memory.rows.is_empty() {
+    if memory.rows.is_empty() && memory.pending_note.is_none() {
         *injected = None;
     }
 }
@@ -1918,6 +1950,22 @@ async fn run_tool_call_loop_impl<'a>(
         hinted_tool = Some(tool_name);
     }
 
+    // Taken, so a model-switch retry that re-enters with the same history
+    // does not stack it. Recalled memory, below, goes in front of it.
+    if let Some(note) = injected_memory_preamble
+        .as_mut()
+        .and_then(|memory| memory.pending_note.take())
+        && let Some(last_user_idx) = turn_state.history.iter().rposition(|m| m.role == "user")
+    {
+        put_in_front_of_user_message(
+            &mut turn_state.history,
+            injected_memory_preamble,
+            last_user_idx,
+            note,
+            Vec::new(),
+        );
+    }
+
     if let Some(turn_memory) = &memory {
         let has_session = turn_memory.sessions.iter().any(Option::is_some);
         if let crate::agent::memory_inject::InjectPolicy::Inject {
@@ -1959,18 +2007,13 @@ async fn run_tool_call_loop_impl<'a>(
             )
             .await;
             if !rendered.text.is_empty() {
-                let existing = &turn_state.history[last_user_idx].content;
-                turn_state.history[last_user_idx].content = format!("{}{existing}", rendered.text);
-                // Every earlier row sits before the last user message, so
-                // the rows stay ascending.
-                injected_memory_preamble
-                    .get_or_insert_with(MemoryPreamble::default)
-                    .rows
-                    .push(MemoryPreambleRow {
-                        preamble: rendered.text,
-                        index: last_user_idx,
-                        entries: rendered.entries,
-                    });
+                put_in_front_of_user_message(
+                    &mut turn_state.history,
+                    injected_memory_preamble,
+                    last_user_idx,
+                    rendered.text,
+                    rendered.entries,
+                );
             }
         }
     }
@@ -6605,6 +6648,7 @@ mod trim_budget_tests {
             ChatMessage::user("t2"),
         ];
         let mut memory = Some(MemoryPreamble {
+            pending_note: None,
             rows: vec![MemoryPreambleRow {
                 preamble: "memory".into(),
                 index: 5,
@@ -6647,6 +6691,7 @@ mod trim_budget_tests {
             entries: vec![index as u64],
         };
         let mut memory = Some(MemoryPreamble {
+            pending_note: None,
             rows: vec![row(1), row(3), row(7)],
         });
         // Rows 1 and 2 (the first turn) are removed; a breadcrumb goes in at 1.

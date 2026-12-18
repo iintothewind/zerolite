@@ -1838,11 +1838,17 @@ fn refresh_history_if_advanced(
             return Err(());
         }
     };
+    // The note a `/shake` owes the next message is this connection's to
+    // deliver, whatever the history is rebuilt from.
+    let note_owed = agent.shake_note_pending();
     agent.clear_history();
     restore_conversation(backend, contexts, agent, session_key, &current, &context)?;
     if shaken {
         // The rebuilt history is another writer's, tool rounds included.
         agent.shake_history();
+    }
+    if note_owed {
+        agent.owe_shake_note();
     }
     *persisted_watermark = current;
     Ok(())
@@ -6781,6 +6787,9 @@ data: {\"type\":\"message_stop\"}\n\n",
         }
     }
 
+    /// Words of the note a `/shake` puts in front of the next message.
+    const SHAKE_NOTE_MARK: &str = "the operator removed the tool calls and tool results above";
+
     fn carries_tool_round(request: &serde_json::Value) -> bool {
         let body = request["messages"].to_string();
         body.contains("\"tool_use\"")
@@ -6981,6 +6990,11 @@ data: {\"type\":\"message_stop\"}\n\n",
             let next = run_plain_turn(&mut fixture, &mut client, "and what follows").await;
             assert!(!carries_tool_round(&next), "{next}");
             assert_eq!(provider_messages(&next).len(), 3, "{next}");
+            // The model is told, in front of the message it gets next.
+            assert!(
+                next["messages"].to_string().contains(SHAKE_NOTE_MARK),
+                "{next}"
+            );
 
             // The shaken history is the conversation's from here on.
             disconnect_viewer(client).await;
@@ -7098,6 +7112,10 @@ data: {\"type\":\"message_stop\"}\n\n",
             let next = run_plain_turn(&mut fixture, &mut early, "and what follows").await;
             assert!(!carries_tool_round(&next), "{next}");
             assert_eq!(provider_messages(&next).len(), 3, "{next}");
+            assert!(
+                next["messages"].to_string().contains(SHAKE_NOTE_MARK),
+                "{next}"
+            );
 
             // The shake was for that turn. The rounds a later turn adds stay.
             fixture.script_tool_call(4, "file_read", serde_json::json!({"path": "note.txt"}));

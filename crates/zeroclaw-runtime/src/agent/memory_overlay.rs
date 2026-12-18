@@ -106,6 +106,15 @@ impl MemoryOverlay {
         true
     }
 
+    /// The preamble the message at `index` is sent with, if it has one.
+    #[must_use]
+    pub fn preamble_at(&self, index: usize) -> Option<&str> {
+        self.entries
+            .binary_search_by_key(&index, |entry| entry.index)
+            .ok()
+            .map(|at| self.entries[at].preamble.as_str())
+    }
+
     /// Whether the message at `index` has an entry.
     #[must_use]
     pub fn covers(&self, index: usize) -> bool {
@@ -242,7 +251,10 @@ impl MemoryOverlay {
                 "memory preambles dropped: their messages are no longer where they were sent"
             );
         }
-        let memory = (!rows.is_empty()).then_some(MemoryPreamble { rows });
+        let memory = (!rows.is_empty()).then_some(MemoryPreamble {
+            rows,
+            pending_note: None,
+        });
         (messages, memory)
     }
 }

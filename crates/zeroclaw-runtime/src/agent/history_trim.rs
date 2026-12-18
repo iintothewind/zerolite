@@ -127,6 +127,20 @@ fn breadcrumb_text_for(recoverable: bool) -> String {
     })
 }
 
+/// What the model is told after a `/shake`, in front of the next user
+/// message: the tool rounds above it are gone, by the operator's hand. The
+/// wording follows the surface like the breadcrumb's: where the session
+/// tools can still read the dropped rounds, it says so. Ends with the blank
+/// line that separates it from the message.
+pub fn shake_note_text() -> String {
+    let note = crate::i18n::get_required_cli_string(if archive_recoverable() {
+        "history-shake-note-recoverable"
+    } else {
+        "history-shake-note"
+    });
+    format!("{note}\n\n")
+}
+
 /// Whether `content` is exactly one of the trim breadcrumb texts.
 pub fn is_trim_breadcrumb(content: &str) -> bool {
     content == breadcrumb_text_for(false) || content == breadcrumb_text_for(true)

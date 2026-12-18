@@ -584,7 +584,15 @@ async fn dropping_the_tool_rounds_keeps_every_preamble_on_its_message() {
             .iter()
             .map(|(text, _)| text.as_str())
             .collect::<Vec<_>>(),
-        vec!["where do we deploy", "when is the backup", "who owns alpha"]
+        vec![
+            "where do we deploy".to_string(),
+            "when is the backup".to_string(),
+            // The first message after the shake says what was dropped.
+            format!(
+                "{}who owns alpha",
+                crate::agent::history_trim::shake_note_text()
+            ),
+        ]
     );
     // Up to the dropped round, the request still repeats the previous one.
     let before = &requests[requests.len() - 2];
@@ -599,6 +607,101 @@ async fn dropping_the_tool_rounds_keeps_every_preamble_on_its_message() {
     );
     drop(requests);
     assert_history_holds_no_preamble(&fx.agent);
+}
+
+/// After a `/shake` the model is told what was dropped, once, in front of
+/// the next message it gets, behind what that turn recalls. The message is
+/// sent that way from then on, and the note reaches no history and no
+/// store. A shake that drops nothing owes nothing.
+#[tokio::test]
+async fn a_shake_is_told_in_front_of_the_next_message_and_stays_there() {
+    let note = crate::agent::history_trim::shake_note_text();
+    let mut fx = fixture(
+        facts(),
+        vec![
+            tool_call("call-1"),
+            text("one"),
+            text("two"),
+            text("three"),
+            text("four"),
+        ],
+    );
+    fx.agent.turn("where do we deploy").await.unwrap();
+    assert!(!fx.agent.shake_note_pending());
+    assert_eq!(fx.agent.shake_history().removed, 2);
+    assert!(fx.agent.shake_note_pending());
+    fx.agent.turn("when is the backup").await.unwrap();
+    assert!(!fx.agent.shake_note_pending(), "told once");
+    fx.agent.turn("anything else").await.unwrap();
+    assert_eq!(fx.agent.shake_history().removed, 0);
+    assert!(
+        !fx.agent.shake_note_pending(),
+        "nothing dropped, nothing told"
+    );
+    fx.agent.turn("and now").await.unwrap();
+
+    let requests = fx.requests.lock();
+    let [.., told, second, third] = requests.as_slice() else {
+        panic!("five requests expected, got {}", requests.len());
+    };
+    let asked = told.iter().rev().find(|m| m.role == "user").unwrap();
+    assert!(
+        asked.content.starts_with(MEMORY_CONTEXT_OPEN)
+            && asked
+                .content
+                .ends_with(&format!("{note}when is the backup")),
+        "recalled memory, then the note, then the message: {}",
+        asked.content
+    );
+    assert_extends(told, second);
+    assert_extends(second, third);
+    assert_eq!(
+        third
+            .iter()
+            .filter(|message| message.content.contains(note.trim_end()))
+            .count(),
+        1,
+        "one message carries the note"
+    );
+    drop(requests);
+
+    let in_history = |message: &ConversationMessage| match message {
+        ConversationMessage::Chat(chat) => chat.content.contains(note.trim_end()),
+        _ => false,
+    };
+    assert!(!fx.agent.history.iter().any(in_history));
+    assert!(
+        !fx.agent
+            .retained_context_snapshot()
+            .retained_messages
+            .iter()
+            .any(in_history),
+        "the retained snapshot holds the note"
+    );
+    assert_history_holds_no_preamble(&fx.agent);
+}
+
+/// The note a shake owes is the conversation's: the agent that resumes it
+/// delivers it.
+#[tokio::test]
+async fn a_resumed_agent_delivers_the_note_the_last_one_owed() {
+    let note = crate::agent::history_trim::shake_note_text();
+    let mut fx = fixture(facts(), vec![tool_call("call-1"), text("one")]);
+    fx.agent.turn("where do we deploy").await.unwrap();
+    fx.agent.shake_history();
+    let snapshot = fx.agent.conversation_snapshot();
+
+    let mut next = fixture(facts(), vec![text("two"), text("three")]);
+    next.agent.resume_conversation(&snapshot);
+    assert!(next.agent.shake_note_pending());
+    next.agent.turn("anything else").await.unwrap();
+    assert!(!next.agent.shake_note_pending());
+    next.agent.turn("and now").await.unwrap();
+
+    let requests = next.requests.lock();
+    let asked = requests[0].iter().rev().find(|m| m.role == "user").unwrap();
+    assert_eq!(asked.content, format!("{note}anything else"));
+    assert_extends(&requests[0], &requests[1]);
 }
 
 #[tokio::test]

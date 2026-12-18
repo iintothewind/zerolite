@@ -687,6 +687,11 @@ pub struct Agent {
     /// every request lays the preambles back over it, so that it repeats the
     /// previous request byte for byte.
     memory_overlay: crate::agent::memory_overlay::MemoryOverlay,
+    /// A `/shake` dropped tool rounds and the model has not been told yet:
+    /// the next turn's user message is sent with the note in front, which
+    /// then stays with that message in [`Self::memory_overlay`]. In memory
+    /// only, like the overlay.
+    shake_note_pending: bool,
     tool_search: Option<Arc<crate::tools::ToolSearchTool>>,
     /// The principal whose private memory plane `memory` is pinned to, set by
     /// `route_memory_to_principal` at session construction. `None` = the
@@ -1491,6 +1496,7 @@ impl AgentBuilder {
             activated_tools: self.activated_tools,
             prefix_tracker: Arc::new(crate::agent::prefix_tracker::PrefixTracker::new()),
             memory_overlay: crate::agent::memory_overlay::MemoryOverlay::default(),
+            shake_note_pending: false,
             tool_search: None,
             memory_principal: None,
             mcp_pinned: self.mcp_pinned,
@@ -1926,6 +1932,7 @@ impl Agent {
         crate::agent::conversation_context::ConversationSnapshot {
             history: self.history.clone(),
             memory_overlay: self.memory_overlay.clone(),
+            shake_note_pending: self.shake_note_pending,
             breadcrumb: self.history_has_trim_breadcrumb,
             context_anchor: self.context_anchor.clone(),
             loaded_tools: self
@@ -2002,6 +2009,7 @@ impl Agent {
                 .map(|position| ours[position])
         });
         self.memory_overlay = overlay;
+        self.shake_note_pending = snapshot.shake_note_pending;
         // Describes a prefix of the snapshot's request; checked against the
         // route, the catalog and that prefix before it is used.
         self.context_anchor = snapshot.context_anchor.clone();
@@ -2469,14 +2477,56 @@ impl Agent {
     pub fn clear_history(&mut self) {
         self.history.clear();
         self.memory_overlay.clear();
+        self.shake_note_pending = false;
         self.history_has_trim_breadcrumb = false;
+    }
+
+    /// Whether a `/shake` note is owed to the next turn's user message.
+    pub fn shake_note_pending(&self) -> bool {
+        self.shake_note_pending
+    }
+
+    /// Owe the next turn's user message the `/shake` note: for a surface
+    /// that rebuilt this agent's history from a source that never saw the
+    /// shake.
+    pub fn owe_shake_note(&mut self) {
+        self.shake_note_pending = true;
+    }
+
+    /// Hand the loop the note it owes this turn's user message, if any.
+    fn offer_shake_note(&self, memory: &mut Option<super::turn::MemoryPreamble>) {
+        if self.shake_note_pending {
+            memory
+                .get_or_insert_with(super::turn::MemoryPreamble::default)
+                .pending_note = Some(crate::agent::history_trim::shake_note_text());
+        }
+    }
+
+    /// The note is no longer owed once the turn's user message holds it:
+    /// the loop took it and its row is recorded. A loop that ended without
+    /// the message staying in the history leaves it owed.
+    fn settle_shake_note(&mut self) {
+        if !self.shake_note_pending {
+            return;
+        }
+        let note = crate::agent::history_trim::shake_note_text();
+        let asked = self.history.iter().rposition(
+            |message| matches!(message, ConversationMessage::Chat(chat) if chat.role == "user"),
+        );
+        if asked
+            .and_then(|at| self.memory_overlay.preamble_at(at))
+            .is_some_and(|preamble| preamble.ends_with(&note))
+        {
+            self.shake_note_pending = false;
+        }
     }
 
     /// Drop the tool rounds (assistant tool calls and their results) from the
     /// history, keeping the system prompt and every chat message: the next
     /// request carries the conversation only. Chat messages are left as they
     /// are, so they still map 1:1 onto a session's stored chat rows, which
-    /// never held the tool rounds as context.
+    /// never held the tool rounds as context. When anything was dropped, the
+    /// next turn's user message is sent with a note that says so.
     pub fn shake_history(&mut self) -> ShakeReport {
         let estimate = crate::agent::history_trim::estimate_conversation_tokens;
         let tokens_before = estimate(&self.history);
@@ -2500,6 +2550,9 @@ impl Agent {
         if removed > 0 {
             // The provider measured a history that no longer exists.
             self.context_anchor = None;
+            // The answers that stay refer to tool output that is gone: the
+            // model is told with the next message it gets.
+            self.shake_note_pending = true;
         }
         ShakeReport {
             removed,
@@ -5299,6 +5352,7 @@ impl Agent {
         // owner-tracked state (the conversion preserves the crumb position).
         let mut loop_history_crumb_present = self.history_has_trim_breadcrumb;
         let mut loop_injected_memory_preamble: Option<super::turn::MemoryPreamble> = carried_memory;
+        self.offer_shake_note(&mut loop_injected_memory_preamble);
         let mut loop_new_messages: Vec<ChatMessage> = provider_messages[split_idx..].to_vec();
         let knobs = crate::agent::loop_::LoopKnobs {
             dedup_enabled: false,
@@ -5530,6 +5584,7 @@ impl Agent {
                 loop_injected_memory_preamble.as_ref(),
             );
         }
+        self.settle_shake_note();
         // The loop trims its provider-shaped view; if it dropped turns, the
         // durable history the session store and the UI read is re-trimmed so a
         // restart cannot resurrect them. The flag is the gate: the action is
@@ -5981,6 +6036,7 @@ impl Agent {
         // owner-tracked state (the conversion preserves the crumb position).
         let mut loop_history_crumb_present = self.history_has_trim_breadcrumb;
         let mut loop_injected_memory_preamble: Option<super::turn::MemoryPreamble> = carried_memory;
+        self.offer_shake_note(&mut loop_injected_memory_preamble);
         let user_msg_for_loop: Vec<ChatMessage> = provider_messages[split_idx..].to_vec();
         // Track total canonical ChatMessage length so prefix detection is not
         // confused by `sync_pending` which always grows `loop_history` via the
@@ -6320,6 +6376,7 @@ impl Agent {
                     loop_injected_memory_preamble.as_ref(),
                 );
             }
+            self.settle_shake_note();
 
             match loop_result {
                 Ok(response) => {

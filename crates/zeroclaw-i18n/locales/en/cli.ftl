@@ -1410,6 +1410,8 @@ turn-context-window-exceeded-error = This request exceeds the selected model's c
 # context budget; user-visible across channels, WS, RPC, ACP.
 history-trim-breadcrumb = [earlier turns omitted to fit the context window]
 history-trim-breadcrumb-recoverable = [earlier turns omitted to fit the context window; they are archived, not lost: find them with session_search, then read around a hit with sessions_history (around_message_id)]
+history-shake-note = [the operator removed the tool calls and tool results above from this conversation's context to save space; your answers are kept, their tool output is not. Run a tool again if you need its output]
+history-shake-note-recoverable = [the operator removed the tool calls and tool results above from this conversation's context to save space; your answers are kept, their tool output is not. It is archived, not lost: find it with session_search, then read around a hit with sessions_history (around_message_id, include_tools), or run the tool again]
 # Reason carried on every history_trimmed event (WS, SSE, ACP).
 history-trim-reason-budget = context token budget exceeded
 history-trim-reason-recovery = context window overflow recovery
