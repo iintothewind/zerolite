@@ -1026,8 +1026,17 @@ async fn handle_socket(
     // Subscribe to the shared broadcast channel so cron/heartbeat events
     // are forwarded to this WebSocket client.
     let mut broadcast_rx = state.event_tx.subscribe();
+    // Set while the frame read during setup is being handled.
+    let mut first_frame_handled = false;
 
     loop {
+        // What was broadcast while the first frame was handled is not
+        // forwarded: a socket has always subscribed after that frame, and a
+        // turn it ran was already streamed to it.
+        if std::mem::take(&mut first_frame_handled) {
+            broadcast_rx = state.event_tx.subscribe();
+        }
+        let handling_first_frame = first_frame.is_some();
         tokio::select! {
             // Polled in order: a client frame that has already arrived is
             // answered before the stop arm can close the socket. One still on
@@ -1052,6 +1061,7 @@ async fn handle_socket(
             // It is dispatched here like every later one, so whatever a
             // client may send on an open socket it may also send first.
             client_msg = next_client_frame(&mut first_frame, &mut receiver) => {
+                first_frame_handled = handling_first_frame;
                 let Some(msg) = client_msg else { break };
                 let msg = match msg {
                     Ok(Message::Text(text)) => text,
@@ -5967,7 +5977,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         send_chat(&mut client, "hello").await;
 
         let refusal = next_text_frame(&mut client).await;
-        assert_eq!(refusal["code"], "AGENT_LIFECYCLE_UNAVAILABLE");
+        assert_eq!(refusal["code"], "AGENT_LIFECYCLE_UNAVAILABLE", "{refusal}");
         let (code, reason) = next_close_frame(&mut client).await;
         assert_eq!(code, WS_CLOSE_GOING_AWAY);
         assert_eq!(reason, "agent lifecycle changed");
@@ -6059,7 +6069,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         send_chat(&mut client, "are you still there").await;
 
         let refusal = next_text_frame(&mut client).await;
-        assert_eq!(refusal["code"], "AGENT_LIFECYCLE_UNAVAILABLE");
+        assert_eq!(refusal["code"], "AGENT_LIFECYCLE_UNAVAILABLE", "{refusal}");
         let (code, reason) = next_close_frame(&mut client).await;
         assert_eq!(code, WS_CLOSE_GOING_AWAY);
         assert_eq!(reason, "agent lifecycle changed");
@@ -6086,7 +6096,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             .expect("an idle socket does not block a delete");
         send_chat(&mut client, "during the delete").await;
         let refusal = next_text_frame(&mut client).await;
-        assert_eq!(refusal["code"], "AGENT_LIFECYCLE_UNAVAILABLE");
+        assert_eq!(refusal["code"], "AGENT_LIFECYCLE_UNAVAILABLE", "{refusal}");
 
         // The delete was not committed, so the same socket runs the next turn.
         drop(deleting);
