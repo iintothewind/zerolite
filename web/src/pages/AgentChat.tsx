@@ -2,8 +2,7 @@ import { memo, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallbac
 import { Link, Navigate, useParams } from 'react-router-dom';
 import { ChatSwitcher } from '@/components/ChatSwitcher';
 import { Bot, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, FolderOpen, MoreVertical } from 'lucide-react';
-import ReactMarkdown, { type Components } from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import ChatMarkdown from '@/components/ChatMarkdown';
 import { useAgent, type ChatMessage } from '@/contexts/AgentContext';
 import { ApiError, uploadChatFile } from '@/lib/api';
 import { useDraft } from '@/hooks/useDraft';
@@ -34,7 +33,6 @@ import ChatWorkspace from '@/pages/ChatWorkspace';
 import ToolCallCard from '@/components/ToolCallCard';
 import ToolCallGroup from '@/components/ToolCallGroup';
 import ToolCallPreviewCard from '@/components/ToolCallPreviewCard';
-import ChatImage from '@/components/ChatImage';
 import { hasChatImage, stepsHaveChatImage } from '@/components/chatImage.logic';
 import { formatMessageId, formatMsgTime, messageTooltip } from '@/lib/messageMeta.logic';
 import { copyText } from '@/lib/clipboard';
@@ -55,18 +53,6 @@ import type { TurnSegments } from '@/lib/turnSegments';
 import { composerEnterAction } from '@/pages/composerEnter.logic';
 
 const DRAFT_KEY_PREFIX = 'agent-chat';
-
-// Open chat links in a new tab so navigation never replaces the live chat
-// page. In-page anchors (e.g. GFM footnote refs) keep default navigation.
-const markdownComponents: Components = {
-  a: ({ node: _node, href, ...props }) =>
-    href?.startsWith('#') ? (
-      <a {...props} href={href} />
-    ) : (
-      <a {...props} href={href} target="_blank" rel="noopener noreferrer" />
-    ),
-  img: ChatImage,
-};
 
 /**
  * Route entry point for `/agent/:alias`. Reads the alias from the URL and
@@ -1531,7 +1517,7 @@ const MessageItem = memo(function MessageItem({
           {msg.toolCall ? (
             <ToolCallCard toolCall={msg.toolCall} />
           ) : msg.markdown ? (
-            <div className={`${compact ? 'text-xs' : 'text-sm'} break-words leading-snug chat-markdown chat-markdown-dense`}><ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>{cleanContent}</ReactMarkdown></div>
+            <div className={`${compact ? 'text-xs' : 'text-sm'} break-words leading-snug chat-markdown chat-markdown-dense`}><ChatMarkdown>{cleanContent}</ChatMarkdown></div>
           ) : (
             <p className={`${compact ? 'text-xs' : 'text-sm'} whitespace-pre-wrap break-words leading-snug`}>{cleanContent}</p>
           )}

@@ -19,6 +19,20 @@ export default defineConfig(({ command }) => ({
   plugins: [
     react(),
     tailwindcss(),
+    // KaTeX's stylesheet lists woff2, woff and ttf for every font. Every browser
+    // in `browserslist` reads woff2, so drop the other two: Vite then emits
+    // only the woff2 files (about 1.1 MB less in the embedded dashboard).
+    {
+      name: "zeroclaw-katex-woff2-only",
+      enforce: "pre",
+      transform(code, id) {
+        if (!/[\\/]katex[\\/]dist[\\/]katex(\.min)?\.css(\?|$)/.test(id)) return null;
+        return code.replace(
+          /,url\([^)]*\.woff\) format\("woff"\),url\([^)]*\.ttf\) format\("truetype"\)/g,
+          "",
+        );
+      },
+    },
     // Dev-only: the production gateway serves static assets under `/_app/*` by
     // stripping that prefix and reading from `web/dist/` (see
     // crates/zeroclaw-gateway/src/static_files.rs). Vite dev doesn't know about

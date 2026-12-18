@@ -1,10 +1,9 @@
 @import "tailwindcss";
 @plugin "@tailwindcss/typography";
 
-/* GitHub Dark theme for highlight.js — matches the dashboard's dark
-   palette and is what `rehype-highlight` outputs `hljs-*` classes for
-   in the personality editor's Markdown preview. */
-@import "highlight.js/styles/github-dark.css";
+/* Code highlighting (`hljs-*` classes from `rehype-highlight`) is styled
+   below from `--hl-*` variables, with a dark and a light palette chosen by
+   `data-scheme` on <html> (set by ThemeContext.applyAll). */
 
 @theme {
   /* Theme-aware colors mapped to CSS custom properties */
@@ -878,3 +877,50 @@ code, kbd, pre {
   color: var(--pc-text-muted);
   margin-top: 0.25rem;
 }
+
+
+/* ---- Code highlighting palette ------------------------------------------ */
+:root, :root[data-scheme="dark"], :root[data-scheme="oled"] {
+  --hl-keyword: #ff7b72; --hl-string: #a5d6ff; --hl-comment: #8b949e;
+  --hl-number: #79c0ff; --hl-title: #d2a8ff; --hl-type: #ffa657;
+  --hl-attr: #7ee787; --hl-meta: #8b949e; --hl-add: #7ee787; --hl-del: #ffa198;
+}
+:root[data-scheme="light"] {
+  --hl-keyword: #cf222e; --hl-string: #0a3069; --hl-comment: #6e7781;
+  --hl-number: #0550ae; --hl-title: #8250df; --hl-type: #953800;
+  --hl-attr: #116329; --hl-meta: #6e7781; --hl-add: #116329; --hl-del: #82071e;
+}
+.hljs-keyword, .hljs-doctag, .hljs-template-tag, .hljs-template-variable,
+.hljs-type, .hljs-variable.language_ { color: var(--hl-keyword); }
+.hljs-title, .hljs-title.class_, .hljs-title.function_, .hljs-section { color: var(--hl-title); }
+.hljs-attr, .hljs-attribute, .hljs-literal, .hljs-operator, .hljs-variable,
+.hljs-selector-attr, .hljs-selector-class, .hljs-selector-id { color: var(--hl-attr); }
+.hljs-number, .hljs-meta .hljs-keyword { color: var(--hl-number); }
+.hljs-string, .hljs-regexp, .hljs-meta .hljs-string { color: var(--hl-string); }
+.hljs-built_in, .hljs-symbol, .hljs-name, .hljs-tag, .hljs-selector-tag,
+.hljs-bullet { color: var(--hl-type); }
+.hljs-comment, .hljs-quote, .hljs-meta, .hljs-formula { color: var(--hl-comment); }
+.hljs-addition { color: var(--hl-add); }
+.hljs-deletion { color: var(--hl-del); }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 700; }
+
+/* ---- Mermaid diagrams and KaTeX in chat -------------------------------- */
+.chat-mermaid { position: relative; margin: 0.5em 0; }
+.chat-mermaid-error {
+  font-size: 0.8em; padding: 0.4em 0.6em; border-radius: 0.375em; margin-bottom: 0.25em;
+  white-space: pre-wrap; border: 1px solid var(--color-status-error);
+  background: color-mix(in srgb, var(--color-status-error) 10%, transparent);
+  color: var(--color-status-error);
+}
+.chat-mermaid-svg { overflow-x: auto; }
+.chat-mermaid-svg svg { max-width: 100%; height: auto; }
+.chat-mermaid-toggle {
+  position: absolute; top: 0.25em; right: 0.25em; z-index: 1;
+  font-size: 0.7em; padding: 0.1em 0.5em; border-radius: 0.375em;
+  border: 1px solid var(--pc-border); background: var(--pc-bg-surface);
+  color: var(--pc-text-muted); opacity: 0; transition: opacity 120ms;
+}
+.chat-mermaid:hover .chat-mermaid-toggle, .chat-mermaid-toggle:focus-visible { opacity: 1; }
+.chat-markdown .katex { font-size: 1.05em; }
+.chat-markdown .katex-display { overflow-x: auto; overflow-y: hidden; padding: 0.25em 0; }

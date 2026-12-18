@@ -243,6 +243,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     const resolvedId = resolveColorTheme(s.theme, s.colorTheme);
     const ct = colorThemeMap[resolvedId];
     const themeVars = ct?.vars ?? colorThemeMap[DEFAULT_DARK_THEME].vars;
+    // Lets plain CSS (code highlighting) pick a light or dark palette.
+    document.documentElement.dataset.scheme = ct?.scheme ?? 'dark';
     applyVars({
       ...themeVars,
       ...accents[s.accent],
