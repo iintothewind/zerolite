@@ -1019,7 +1019,18 @@ pub async fn run_with_authority(
         use zeroclaw_infra::session_queue::SessionActorQueue;
 
         let session_queue = std::sync::Arc::new(SessionActorQueue::new(32, 30, 600));
-        let sessions = std::sync::Arc::new(SessionStore::new(64, session_queue.clone()));
+        // Sessions the core serves are bounded like the gateway's own: the
+        // two keep separate contexts under the same limits.
+        let sessions = std::sync::Arc::new(
+            SessionStore::new(64, session_queue.clone()).with_conversation_contexts(
+                std::sync::Arc::new(
+                    crate::agent::conversation_context::ConversationContexts::configured(
+                        config.gateway.conversation_context_idle_hours,
+                        config.gateway.conversation_context_max_mb,
+                    ),
+                ),
+            ),
+        );
 
         {
             let reaper_queue = std::sync::Arc::clone(&session_queue);

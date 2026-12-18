@@ -149,6 +149,17 @@ impl ConversationContexts {
         }
     }
 
+    /// The bounds as the `[gateway]` section gives them:
+    /// `conversation_context_idle_hours` and `conversation_context_max_mb`.
+    pub fn configured(idle_hours: u32, max_mb: u32) -> Self {
+        Self::new(
+            Duration::from_secs(u64::from(idle_hours) * 3600),
+            usize::try_from(max_mb)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(1024 * 1024),
+        )
+    }
+
     /// The conversation's request record, created on first use. Every agent
     /// built for `conversation` gets the same one.
     pub fn prefix_tracker(&self, conversation: &str) -> Arc<PrefixTracker> {

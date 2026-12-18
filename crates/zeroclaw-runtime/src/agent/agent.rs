@@ -1909,6 +1909,14 @@ impl Agent {
         &self.memory_overlay
     }
 
+    /// Record, as a turn would, that the user message at `index` was sent
+    /// with `preamble` in front.
+    #[cfg(test)]
+    pub(crate) fn record_memory_preamble_for_test(&mut self, index: usize, preamble: &str) -> bool {
+        self.memory_overlay
+            .record(&self.history, index, preamble.to_string(), Vec::new())
+    }
+
     /// The state the conversation's next agent needs to go on where this
     /// one stands: taken between turns, kept by the surface, and given to
     /// [`Agent::resume_conversation`].
@@ -1936,46 +1944,68 @@ impl Agent {
     ///
     /// The system prompt is this agent's own, and so is what it may load: a
     /// tool the snapshot names that this agent is no longer offered is
-    /// skipped. A preamble whose message is not where the snapshot says is
-    /// dropped when the next request is built.
+    /// skipped.
     pub fn resume_conversation(
         &mut self,
         snapshot: &crate::agent::conversation_context::ConversationSnapshot,
     ) {
         self.clear_history();
+        self.history_has_trim_breadcrumb = snapshot.breadcrumb;
+        self.seed_conversation_history(snapshot.history.clone());
+        self.adopt_conversation_context(snapshot);
+    }
+
+    /// Take from `snapshot` what no store keeps, when this agent's history
+    /// is the snapshot's: the recalled-memory preambles, the loaded tools
+    /// and the usage anchor. `false`, and nothing taken, when the two
+    /// histories differ in any message after the system prompt. The history
+    /// itself, and its breadcrumb flag, stay as they are.
+    ///
+    /// This is how a session restored from its durable store gets back what
+    /// its last request carried, with the store, not the snapshot, deciding
+    /// what the conversation is.
+    pub fn adopt_conversation_context(
+        &mut self,
+        snapshot: &crate::agent::conversation_context::ConversationSnapshot,
+    ) -> bool {
+        let is_system = |message: &ConversationMessage| matches!(message, ConversationMessage::Chat(chat) if chat.role == "system");
+        let wire = |message: &ConversationMessage| serde_json::to_string(message).ok();
+        let theirs: Vec<(usize, &ConversationMessage)> = snapshot
+            .history
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| !is_system(message))
+            .collect();
+        let ours: Vec<usize> = self
+            .history
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| !is_system(message))
+            .map(|(index, _)| index)
+            .collect();
+        let same = theirs.len() == ours.len()
+            && theirs.iter().zip(&ours).all(|((_, theirs), ours)| {
+                let theirs = wire(theirs);
+                theirs.is_some() && theirs == wire(&self.history[*ours])
+            });
+        if !same {
+            return false;
+        }
         if let Some(search) = &self.tool_search {
             search.reload(&snapshot.loaded_tools);
         }
-        let is_system = |message: &ConversationMessage| matches!(message, ConversationMessage::Chat(chat) if chat.role == "system");
-        // Where each of the snapshot's messages lands here: its system
-        // messages are left out and this agent's own prompt goes in front.
-        let seeded: Vec<Option<usize>> = snapshot
-            .history
-            .iter()
-            .scan(0usize, |kept, message| {
-                Some(if is_system(message) {
-                    None
-                } else {
-                    *kept += 1;
-                    Some(*kept - 1)
-                })
-            })
-            .collect();
-        self.seed_conversation_history(snapshot.history.clone());
-        let own_prompt = usize::from(self.history.first().is_some_and(is_system));
         let mut overlay = snapshot.memory_overlay.clone();
         overlay.remap(&self.history, |index| {
-            seeded
-                .get(index)
-                .copied()
-                .flatten()
-                .map(|position| position + own_prompt)
+            theirs
+                .iter()
+                .position(|(theirs, _)| *theirs == index)
+                .map(|position| ours[position])
         });
         self.memory_overlay = overlay;
-        self.history_has_trim_breadcrumb = snapshot.breadcrumb;
         // Describes a prefix of the snapshot's request; checked against the
         // route, the catalog and that prefix before it is used.
         self.context_anchor = snapshot.context_anchor.clone();
+        true
     }
 
     /// The history as the next request sends it: the provider messages with

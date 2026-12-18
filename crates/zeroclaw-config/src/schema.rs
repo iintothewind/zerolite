@@ -8497,13 +8497,15 @@ pub struct GatewayConfig {
     /// cache still applies; without it the connection is restored from the
     /// stored transcript, which costs that conversation one cache miss.
     /// `0` keeps none. Never written to disk. Read when the gateway starts.
-    /// Default: 24.
+    /// The core applies the same limit to the sessions it retires from
+    /// memory and restores later. Default: 24.
     #[serde(default = "default_gateway_conversation_context_idle_hours")]
     pub conversation_context_idle_hours: u32,
 
     /// Upper bound, in MiB, on the request contexts kept in memory for all
     /// conversations together. Over it, the least recently used are
-    /// dropped first. Read when the gateway starts. Default: 128.
+    /// dropped first. Read when the gateway starts. The gateway and the
+    /// core each keep their own contexts under this limit. Default: 128.
     #[serde(default = "default_gateway_conversation_context_max_mb")]
     pub conversation_context_max_mb: u32,
 

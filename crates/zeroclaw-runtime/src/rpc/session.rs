@@ -375,6 +375,9 @@ pub struct SessionStore {
     cancel_tokens_changed: Arc<tokio::sync::Notify>,
     max_sessions: usize,
     pub session_queue: Arc<SessionActorQueue>,
+    /// What each session's agent holds beyond its durable record, kept in
+    /// memory for the incarnation that is restored next.
+    conversation_contexts: Arc<crate::agent::conversation_context::ConversationContexts>,
     /// Monotonic counter incremented on every `insert` that installs or
     /// replaces a session entry. Captured by provider-refresh callers so
     /// `apply_model_provider` can reject work from a stale instance.
@@ -486,6 +489,11 @@ impl Drop for CancelTokenRegistration<'_> {
     }
 }
 
+/// The stamp of a session's kept context. The store has no watermark to
+/// stamp it with; whether it still fits is decided by comparing it with the
+/// restored history.
+const RESTORED_SESSION_STAMP: &str = "restored";
+
 impl SessionStore {
     pub fn new(max_sessions: usize, session_queue: Arc<SessionActorQueue>) -> Self {
         Self {
@@ -503,6 +511,7 @@ impl SessionStore {
             cancel_tokens_changed: Arc::new(tokio::sync::Notify::new()),
             max_sessions,
             session_queue,
+            conversation_contexts: Arc::default(),
             session_generation: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             test_effect_pauses: std::sync::Mutex::new(HashMap::new()),
@@ -900,6 +909,79 @@ impl SessionStore {
 
     pub async fn get_agent(&self, id: &str) -> Option<Arc<Mutex<Agent>>> {
         self.sessions.lock().await.get(id).map(|s| s.agent.clone())
+    }
+
+    /// Bound what is kept in memory for restored sessions: see
+    /// [`ConversationContexts::new`](crate::agent::conversation_context::ConversationContexts::new).
+    pub fn with_conversation_contexts(
+        mut self,
+        contexts: Arc<crate::agent::conversation_context::ConversationContexts>,
+    ) -> Self {
+        self.conversation_contexts = contexts;
+        self
+    }
+
+    /// Keep what the session's agent holds now for the incarnation that is
+    /// restored next: called when a turn has ended and its durable record is
+    /// written. A session that is no longer live keeps nothing: what its
+    /// last agent held is not known to match the record.
+    pub(crate) async fn remember_context(&self, id: &str) {
+        let Some(agent) = self.get_agent(id).await else {
+            self.conversation_contexts.drop_snapshot(id);
+            return;
+        };
+        let snapshot = agent.lock().await.conversation_snapshot();
+        self.conversation_contexts
+            .store_snapshot(id, RESTORED_SESSION_STAMP, snapshot);
+    }
+
+    /// Give a session's new agent what the previous one held beyond the
+    /// durable record: the request diagnostics' memory of the last request
+    /// and, when `agent`'s restored history is the one that agent ended
+    /// on, its recalled-memory preambles, loaded tools and usage anchor.
+    /// Call it once the agent's history is restored. The durable record
+    /// decides what the conversation is; a context that does not match it
+    /// is dropped.
+    pub(crate) fn resume_context(&self, id: &str, agent: &mut Agent) {
+        agent.set_prefix_tracker(self.conversation_contexts.prefix_tracker(id));
+        let Some(snapshot) = self
+            .conversation_contexts
+            .snapshot_at(id, RESTORED_SESSION_STAMP)
+        else {
+            return;
+        };
+        if agent.adopt_conversation_context(&snapshot) {
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({
+                        "session_id": id,
+                        "messages": snapshot.len(),
+                    })),
+                "session resumed with its in-memory context"
+            );
+        } else {
+            self.conversation_contexts.drop_snapshot(id);
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({ "session_id": id })),
+                "in-memory context does not match the restored session; dropped, expect one prompt-cache miss"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_kept_context(&self, id: &str) -> bool {
+        self.conversation_contexts
+            .snapshot_at(id, RESTORED_SESSION_STAMP)
+            .is_some()
+    }
+
+    /// The session is gone for good: nothing of it is kept.
+    pub(crate) fn forget_context(&self, id: &str) {
+        self.conversation_contexts.forget(id);
     }
 
     pub(crate) async fn has_forwarded_environment(&self, id: &str) -> Option<bool> {

@@ -5945,6 +5945,10 @@ impl RpcDispatcher {
                 }
             }
 
+            // The history is the durable record's. What the session's last
+            // agent held beyond it comes back here, if it still fits.
+            self.ctx.sessions.resume_context(&session_id, &mut agent);
+
             if matches!(chat_mode, crate::rpc::types::ChatMode::Acp) {
                 self.persist_seed_trim_before_notice(&session_id, Method::SessionNew, effective_owner.clone(), seed_event.as_ref())
                     .await
@@ -6306,6 +6310,7 @@ impl RpcDispatcher {
             .authorize_session_owner(sid, Method::SessionKill)
             .await?;
         let expected_generation = self.capture_session_access(sid).await?;
+        self.ctx.sessions.forget_context(sid);
 
         // A hard-cancelled ACP prompt can remove its live owner before this
         // handler acquires admission. Preserve the mode that the caller
@@ -6862,6 +6867,7 @@ impl RpcDispatcher {
         let durable_owner = data.principal_id.clone();
         self.ctx.sessions.wait_test_rehydrate_seed_pause().await;
         let seed_event = agent.seed_conversation_history_with_event(provider_history);
+        self.ctx.sessions.resume_context(sid, &mut agent);
         if let Err(error) = self
             .persist_seed_trim_before_notice(
                 sid,
@@ -8028,6 +8034,9 @@ impl RpcDispatcher {
         // The turn's end is the session's latest activity: orphan retirement
         // measures idle time from here, not from the turn's start.
         self.ctx.sessions.touch(sid).await;
+        // The durable record is written. Keep what the agent holds beyond
+        // it for the incarnation restored after this one is retired.
+        self.ctx.sessions.remember_context(sid).await;
 
         // Keep the terminal count aligned with session/new and session/messages:
         // it is the durable projected conversation length, not the number of
@@ -9087,6 +9096,7 @@ impl RpcDispatcher {
                 })
             })
             .await?;
+        self.ctx.sessions.remember_context(&req.session_id).await;
         to_result(SessionAppendResult {
             session_id: req.session_id.clone(),
             message_count,
@@ -9946,6 +9956,7 @@ impl RpcDispatcher {
             .authorize_session_owner(&req.session_id, Method::SessionDelete)
             .await?;
         let expected_generation = self.capture_session_access(&req.session_id).await?;
+        self.ctx.sessions.forget_context(&req.session_id);
         let requested_identity = self.ctx.sessions.generation_and_mode(&req.session_id).await;
         let requested_generation = requested_identity
             .as_ref()
@@ -16208,6 +16219,142 @@ mod tests {
             .expect("restorable ACP session must rehydrate");
         let agent = recovered.lock().await;
         assert_local_session_channels(&agent);
+    }
+
+    /// A session retired from memory comes back with the recalled-memory
+    /// preambles its last agent sent, which no store keeps, so its next
+    /// request repeats them. A session whose durable record moved on
+    /// meanwhile comes back from the record alone.
+    #[tokio::test]
+    async fn a_rehydrated_session_takes_back_what_its_last_agent_held() {
+        use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
+
+        const PREAMBLE: &str = "[Memory context]\n- prefers staged releases\n[/Memory context]\n\n";
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, sessions, _chat_backend, acp_store) =
+            make_persistence_test_dispatcher(config, &data_dir);
+        let sid = "acp-kept-context";
+        dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "chat_mode": "acp",
+                "session_id": sid,
+            }))
+            .await
+            .expect("session/new should create the ACP session");
+        let (started, _started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (chunk_seen, _chunk_rx) = tokio::sync::mpsc::unbounded_channel();
+        let probe = |seen: &Arc<parking_lot::Mutex<Vec<Vec<ChatMessage>>>>| {
+            Box::new(AcpHistoryProbeProvider {
+                seen_messages: Arc::clone(seen),
+                started: started.clone(),
+                chunk_seen: chunk_seen.clone(),
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                cancel_first: false,
+            })
+        };
+        let is_user = |message: &ConversationMessage| matches!(message, ConversationMessage::Chat(chat) if chat.role == "user");
+
+        let first_seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let live = sessions.get_agent(sid).await.unwrap();
+        live.lock().await.set_model_provider(probe(&first_seen));
+        let result = dispatcher
+            .handle_session_prompt(&json!({"session_id": sid, "prompt": "what is the plan"}))
+            .await
+            .expect("the first prompt completes");
+        assert_eq!(result["stop_reason"], json!("end_turn"));
+        assert!(
+            sessions.has_kept_context(sid),
+            "a finished turn leaves its context for the next incarnation"
+        );
+
+        // As a turn that recalled a memory leaves it: the preamble stays
+        // with the agent, in front of the message it was sent with.
+        {
+            let mut agent = live.lock().await;
+            let asked = agent.history().iter().position(is_user).unwrap();
+            assert!(agent.record_memory_preamble_for_test(asked, PREAMBLE));
+        }
+        drop(live);
+        sessions.remember_context(sid).await;
+        assert!(sessions.remove(sid).await, "retirement removes live state");
+
+        let recovered = dispatcher
+            .rehydrate_reaped_session(sid, dispatcher.stamped_grants())
+            .await
+            .expect("rehydration should not fail")
+            .expect("restorable ACP session must rehydrate");
+        let second_seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        {
+            let mut agent = recovered.lock().await;
+            let asked = agent.history().iter().position(is_user).unwrap();
+            assert!(
+                agent.memory_overlay().covers(asked),
+                "the preamble is back in front of its message"
+            );
+            agent.set_model_provider(probe(&second_seen));
+        }
+        drop(recovered);
+        dispatcher
+            .handle_session_prompt(&json!({"session_id": sid, "prompt": "and after that"}))
+            .await
+            .expect("the prompt after rehydration completes");
+        {
+            let seen = second_seen.lock();
+            assert!(
+                seen[0].iter().any(|message| message.role == "user"
+                    && message.content == format!("{PREAMBLE}what is the plan")),
+                "the request repeats the preamble: {:?}",
+                seen[0]
+            );
+        }
+
+        // The record gains a message while the session is out of memory.
+        {
+            let live = sessions.get_agent(sid).await.unwrap();
+            let agent = live.lock().await;
+            let asked = agent.history().iter().position(is_user).unwrap();
+            assert!(agent.memory_overlay().covers(asked));
+        }
+        assert!(sessions.remove(sid).await);
+        let mut moved_on = acp_store
+            .load_session(sid)
+            .unwrap()
+            .unwrap()
+            .retained_context
+            .expect("a finished turn saves the provider context");
+        moved_on.push(ConversationMessage::Chat(ChatMessage::user(
+            "written by another client",
+        )));
+        acp_store
+            .persist_retained_context_seed(sid, &moved_on, false)
+            .unwrap();
+        let recovered = dispatcher
+            .rehydrate_reaped_session(sid, dispatcher.stamped_grants())
+            .await
+            .expect("rehydration should not fail")
+            .expect("restorable ACP session must rehydrate");
+        {
+            let agent = recovered.lock().await;
+            assert!(
+                agent.history().iter().any(|message| matches!(message,
+                    ConversationMessage::Chat(chat) if chat.content == "written by another client")),
+                "the record decides what the conversation is"
+            );
+            assert!(
+                agent.memory_overlay().is_empty(),
+                "a context that does not match the record is not used"
+            );
+        }
+        assert!(!sessions.has_kept_context(sid), "and it is dropped");
+
+        // A deleted session keeps nothing.
+        sessions.remember_context(sid).await;
+        assert!(sessions.has_kept_context(sid));
+        sessions.forget_context(sid);
+        assert!(!sessions.has_kept_context(sid));
     }
 
     /// A Code-pane ACP session whose live incarnation was dropped by a failed
