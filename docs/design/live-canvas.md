@@ -322,6 +322,21 @@ rendered.
   is useful, and the patch path stays single. `snapshot` and `update` on a
   canvas with no frame now fail, naming the agent's canvases with content
   and saying that a frame id is not a canvas id.
+- **R23: A selection on an earlier frame says so.** The user can draw
+  boxes on any frame of the history, but `screenshot` captures the frame
+  the canvas shows now (R21) and `update` edits it, so a selection on an
+  earlier frame sent the agent to capture the same coordinates of another
+  page, with nothing telling it. `describeSelection` now gets the live
+  frame id: when the selected frame is not it, the header says "earlier
+  frame; current is <id>" and the last line says to `load_frame` the full
+  frame id first, then screenshot the region. The text is kept terse (four
+  lines for one box): header, unit legend, one line per box, one action
+  line. A screenshot result
+  names the frame it captured ("current frame <id>"). Capturing an earlier
+  frame without making it current (a `frame_id` on `screenshot`) was not
+  taken: it would have to bend R21's lock around a frame the window does
+  not show, and a selection on an old frame is usually the start of
+  changing it, which needs `load_frame` anyway.
 
 ## Limits
 

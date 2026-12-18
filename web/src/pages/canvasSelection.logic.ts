@@ -119,30 +119,36 @@ function xywh(box: SelectionBox): string {
 
 /**
  * The text the chat receives for a selection: a header naming the canvas and
- * frame, how to read the numbers, then one line per box.
+ * frame, how to read the numbers, then one line per box. `liveFrameId` is the
+ * frame the canvas shows now: when the selection is on another (earlier)
+ * frame, the text says so and how to reach it, because the agent's
+ * screenshot and update work on the current frame only (live-canvas R23).
  */
 export function describeSelection(
   canvasId: string,
   frame: { frame_id: string; content_type: string },
   boxes: SelectionBox[],
   geometry: FrameGeometry,
+  liveFrameId?: string | null,
 ): string {
   const { page, svg } = geometry;
+  // The frame the canvas shows instead of the selected one, if any.
+  const shownInstead = liveFrameId && liveFrameId !== frame.frame_id ? liveFrameId : null;
+  const kind = shownInstead
+    ? `${frame.content_type}, earlier frame; current is ${shownInstead.slice(0, 8)}`
+    : frame.content_type;
   const header =
-    `[Canvas selection] canvas "${canvasId}", frame ${frame.frame_id.slice(0, 8)} (${frame.content_type}), ` +
-    `page ${round(page.width)}x${round(page.height)} CSS px` +
-    (svg ? (svg.viewBox ? `, svg viewBox ${svg.viewBox}` : ', svg without viewBox') : '');
-  const legend =
-    'Each box is x,y,width,height: page = CSS px from the top-left of the page' +
-    (svg ? '; svg = the SVG\'s own user units (the coordinates in its source)' : '') +
-    '.';
+    `[Canvas selection] canvas "${canvasId}", frame ${frame.frame_id.slice(0, 8)} (${kind}), ` +
+    `page ${round(page.width)}x${round(page.height)}` +
+    (svg ? (svg.viewBox ? `, viewBox ${svg.viewBox}` : ', svg without viewBox') : '');
+  const legend = `Boxes, x,y,w,h in page CSS px${svg ? ' (svg: SVG user units)' : ''}:`;
   const lines = boxes.map((box, i) => {
     const onPage = { x: box.x + geometry.scrollX, y: box.y + geometry.scrollY, w: box.w, h: box.h };
-    return `${i + 1}: page ${xywh(onPage)}` + (svg ? ` · svg ${xywh(mapBox(box, svg.matrix))}` : '');
+    return `${i + 1}: ${xywh(onPage)}` + (svg ? ` (svg ${xywh(mapBox(box, svg.matrix))})` : '');
   });
-  const hint =
-    "The boxes' content is not attached. To see a box, call canvas screenshot with region " +
-    '[x,y,width,height] set to its page numbers.';
+  const hint = shownInstead
+    ? `To see or change it: canvas load_frame frame_id="${frame.frame_id}", then screenshot region=[x,y,w,h].`
+    : 'To see a box: canvas screenshot region=[x,y,w,h].';
   return [header, legend, ...lines, hint].join('\n');
 }
 

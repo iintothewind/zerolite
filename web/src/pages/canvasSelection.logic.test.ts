@@ -37,11 +37,11 @@ test('describeSelection lists every box in page px and svg units', () => {
   assert.equal(
     text,
     [
-      '[Canvas selection] canvas "zero", frame 1d78f3ed (svg), page 1246x1435 CSS px, svg viewBox 0 0 800 600',
-      "Each box is x,y,width,height: page = CSS px from the top-left of the page; svg = the SVG's own user units (the coordinates in its source).",
-      '1: page 175,628,150,109 · svg 97.5,84,75,54.5',
-      '2: page 874,640,137,100 · svg 447,90,68.5,50',
-      "The boxes' content is not attached. To see a box, call canvas screenshot with region [x,y,width,height] set to its page numbers.",
+      '[Canvas selection] canvas "zero", frame 1d78f3ed (svg), page 1246x1435, viewBox 0 0 800 600',
+      'Boxes, x,y,w,h in page CSS px (svg: SVG user units):',
+      '1: 175,628,150,109 (svg 97.5,84,75,54.5)',
+      '2: 874,640,137,100 (svg 447,90,68.5,50)',
+      'To see a box: canvas screenshot region=[x,y,w,h].',
     ].join('\n'),
   );
 });
@@ -56,12 +56,34 @@ test('describeSelection without an SVG gives page px only', () => {
   assert.equal(
     text,
     [
-      '[Canvas selection] canvas "zero", frame 1d78f3ed (html), page 1300x900 CSS px',
-      'Each box is x,y,width,height: page = CSS px from the top-left of the page.',
-      '1: page 21.4,2.6,300,40',
-      "The boxes' content is not attached. To see a box, call canvas screenshot with region [x,y,width,height] set to its page numbers.",
+      '[Canvas selection] canvas "zero", frame 1d78f3ed (html), page 1300x900',
+      'Boxes, x,y,w,h in page CSS px:',
+      '1: 21.4,2.6,300,40',
+      'To see a box: canvas screenshot region=[x,y,w,h].',
     ].join('\n'),
   );
+});
+
+test('describeSelection on an earlier frame says so and points at load_frame', () => {
+  const geometry = { scrollX: 0, scrollY: 0, page: { width: 1300, height: 900 }, svg: null };
+  const html = { ...frame, content_type: 'html' };
+  const box = [{ x: 10, y: 20, w: 30, h: 40 }];
+  const text = describeSelection('zero', html, box, geometry, 'f9d6e049-0000-4000-8000-000000000000');
+  assert.equal(
+    text,
+    [
+      '[Canvas selection] canvas "zero", frame 1d78f3ed (html, earlier frame; current is f9d6e049), page 1300x900',
+      'Boxes, x,y,w,h in page CSS px:',
+      '1: 10,20,30,40',
+      'To see or change it: canvas load_frame frame_id="1d78f3ed-d66b-4389-8ff1-502f95d08943", then screenshot region=[x,y,w,h].',
+    ].join('\n'),
+  );
+  // The live frame itself, or no live frame known: the plain wording.
+  for (const live of [frame.frame_id, null, undefined]) {
+    const plain = describeSelection('zero', html, box, geometry, live);
+    assert.ok(!plain.includes('earlier frame'));
+    assert.ok(plain.endsWith('To see a box: canvas screenshot region=[x,y,w,h].'));
+  }
 });
 
 test('boxFromDrag normalises the direction and drops a click', () => {

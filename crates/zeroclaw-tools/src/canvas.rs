@@ -1658,11 +1658,12 @@ impl CanvasTool {
         let Some(fallback) = self.screenshot_dir.clone() else {
             return failure("Canvas screenshots are unavailable: no workspace to save them in.");
         };
-        if self.store.snapshot(canvas_id).is_none() {
+        // The viewer shows the live frame while it captures (live-canvas R21).
+        let Some(captured) = self.store.snapshot(canvas_id).map(|frame| frame.frame_id) else {
             return failure(format!(
                 "Canvas '{canvas_id}' is empty; render something before taking a screenshot."
             ));
-        }
+        };
         let request = match self.store.request_screenshot(canvas_id, region) {
             Ok(request) => request,
             Err(error) => return self.request_failure(canvas_id, error),
@@ -1716,7 +1717,7 @@ impl CanvasTool {
             None => format!("canvas '{canvas_id}' as the user sees it"),
         };
         success(format!(
-            "Captured {what}: {}x{} {}, {} bytes, saved to {target}",
+            "Captured {what}, current frame {captured}: {}x{} {}, {} bytes, saved to {target}",
             image.width,
             image.height,
             image.format,
@@ -1765,8 +1766,8 @@ impl Tool for CanvasTool {
          source; then update edits it; the whole frame_id or a prefix of it, canvas_id may be \
          omitted), list (all canvases and whether a window shows them), clear, eval (run JavaScript inside \
          the live html frame and get its JSON result; timeout_secs), screenshot (capture the \
-         canvas as rendered in the user's browser and see it as an image; region=[x,y,width,height] \
-         in page CSS px captures only that area, enlarged when small: use it to read what the user \
+         current frame as rendered in the user's browser and see it as an image; \
+         region=[x,y,width,height] in page CSS px captures only that area, enlarged when small: use it to read what the user \
          selected, whose message gives each box's page numbers, before answering about it). Images: in html/svg \
          just write <img src=\"/local/path.jpg\"> or <img src=\"https://...\"> (SVG <image href> \
          too); the server reads or downloads the file, inlines it, and the render result lists \
@@ -2591,7 +2592,7 @@ mod tests {
     async fn canvas_tool_screenshot_saves_and_attaches_image() {
         let dir = tempfile::tempdir().unwrap();
         let store = CanvasStore::new();
-        store.render("test", "html", "<p>x</p>");
+        let shown = store.render("test", "html", "<p>x</p>").unwrap();
         let rx = store.subscribe("test").unwrap();
         let viewer = answer_next(store.clone(), rx, |control| {
             assert_eq!(control.kind, CanvasRequestKind::Screenshot);
@@ -2604,6 +2605,13 @@ mod tests {
             .unwrap();
         viewer.await.unwrap();
         assert!(result.success, "{:?}", result.error);
+        // Names the frame it captured, so a selection on another frame shows.
+        assert!(
+            result
+                .output
+                .to_string()
+                .contains(&format!("current frame {}", shown.frame_id))
+        );
         let attachments = result.output.attachments();
         assert_eq!(attachments.len(), 1);
         assert_eq!(attachments[0].kind, MarkerKind::Image);

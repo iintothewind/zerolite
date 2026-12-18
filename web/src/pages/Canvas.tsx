@@ -1041,7 +1041,13 @@ export default function Canvas() {
     setSending(true);
     try {
       await showLoaded(frame, op.signal);
-      const text = describeSelection(canvasId, frame, boxes, await frameGeometry(frame, op.signal));
+      const text = describeSelection(
+        canvasId,
+        frame,
+        boxes,
+        await frameGeometry(frame, op.signal),
+        liveFrameRef.current?.frame_id,
+      );
       if (op.signal.aborted) return;
       const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
       const acked = await new Promise<boolean>((resolve) => {
