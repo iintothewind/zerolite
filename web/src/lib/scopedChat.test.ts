@@ -50,7 +50,7 @@ test("a body without an agents list reads as no agents", async () => {
 test("operators keep every command; scoped accounts lose /model and /upload", () => {
   assert.deepEqual(commandsFor(true), COMMANDS);
   const scoped = commandsFor(false).map((c) => c.name);
-  assert.deepEqual(scoped, ["help", "clear", "new"]);
+  assert.deepEqual(scoped, ["help", "clear", "new", "shake"]);
   assert.deepEqual(matchCommands("m", commandsFor(false)), []);
   assert.deepEqual(matchCommands("m").map((c) => c.name), ["model"]);
   assert.equal(helpText(commandsFor(false)).includes("/model"), false);

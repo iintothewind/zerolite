@@ -52,6 +52,24 @@ upstream's. Nine reasons; a change that cannot answer them has not made its case
   An "engage here, fit there" pair lets a trim stop above the value that
   triggers the next one, and makes the retained population a function of a
   relationship no operator can see.
+- **R10 — The operator can strip tool rounds on demand: web `/shake`.**
+  Between turns, `/shake` sends a `shake` frame; the gateway calls
+  `Agent::shake_history`, which removes every `AssistantToolCalls` and
+  `ToolResults` message from the live history and keeps the system prompt
+  and every chat message (user messages, final answers, the trim
+  breadcrumb), unchanged and in order. It answers `shaken` with the count
+  removed and the local estimate before and after; the calibration anchor
+  is dropped, as after a trim. It is a removal of rows (R6), the same one
+  R8 applies to older turns, done for every turn at once because the
+  operator asked, not because a budget fired (divergence #10 is about
+  automatic stripping). It costs one prompt-cache miss on the next
+  request. The session store is not touched: its context never held tool
+  rounds (a reconnect already restores chat rows only), so the 1:1 mapping
+  of the agent's chat messages onto stored chat rows holds, and the tool
+  rows stay readable through the session tools. Chat messages are never
+  removed: dropping one would break that mapping, so prompt-mode tool
+  rounds (`native_tools = false`, carried as `[Tool results]` chat
+  messages) are left in place.
 
 Divergences, decision by decision (`#N` is the merge-report citation):
 

@@ -186,6 +186,17 @@ export class WebSocketClient {
     );
   }
 
+  /**
+   * Ask the gateway to drop the tool rounds from this connection's history
+   * before the next turn; it answers with a `shaken` frame. False when the
+   * socket is not open.
+   */
+  sendShake(): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    this.ws.send(JSON.stringify({ type: 'shake' }));
+    return true;
+  }
+
   /** Close the connection without auto-reconnecting. */
   disconnect(): void {
     this.intentionallyClosed = true;

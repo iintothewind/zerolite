@@ -239,6 +239,12 @@ export interface AgentContextValue {
   pendingQuestions: PendingQuestion[];
   /** Answer (`answers`) or dismiss (`null`) a pending question. */
   respondToQuestion: (requestId: string, answers: string[] | null) => void;
+  /**
+   * `/shake`: ask the gateway to drop the tool rounds from the live history
+   * before the next send. `busy` while a reply streams, `offline` without an
+   * open socket; the `shaken` answer arrives as a local notice.
+   */
+  shakeHistory: () => 'sent' | 'busy' | 'offline';
   // Context window tracking (from "done" WS frames). See #7311 and
   // docs/design/context-management.md.
   /** The effective context window: the meter denominator. */
@@ -361,6 +367,7 @@ export interface SessionSocket {
   sendMessage(content: string, effort?: string): void;
   sendApprovalResponse(requestId: string, decision: ApprovalDecision): void;
   sendQuestionResponse(requestId: string, answers: string[] | null): void;
+  sendShake(): boolean;
 }
 
 export interface AgentSessionRuntime {
@@ -1349,6 +1356,32 @@ export function AgentProvider({
         break;
       }
 
+      case 'shaken': {
+        // Answer to `/shake`. Contract: `shaken_ws_frame`
+        // (`crates/zeroclaw-gateway/src/ws.rs`). Display-only, like the
+        // command's other feedback.
+        const removed = msg.removed ?? 0;
+        const content = removed > 0
+          ? t('agent.cmd_shaken')
+            .replace('{removed}', String(removed))
+            .replace('{before}', String(msg.tokens_before ?? '?'))
+            .replace('{after}', String(msg.tokens_after ?? '?'))
+          : t('agent.cmd_shake_nothing');
+        localMessageMutationVersionRef.current += 1;
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: generateUUID(),
+            role: 'agent' as const,
+            content,
+            markdown: true,
+            timestamp: new Date(),
+            ephemeral: true,
+          },
+        ]);
+        break;
+      }
+
       case 'history_trimmed': {
         // Token-rich when the daemon sent `tokens_before`/`tokens_after`;
         // falls back to the count-only wording for older daemons and
@@ -2280,6 +2313,11 @@ export function AgentProvider({
     });
   }, []);
 
+  const shakeHistory = useCallback((): 'sent' | 'busy' | 'offline' => {
+    if (typing) return 'busy';
+    return wsRef.current?.sendShake() ? 'sent' : 'offline';
+  }, [typing]);
+
   const respondToQuestion = useCallback((requestId: string, answers: string[] | null) => {
     try {
       wsRef.current?.sendQuestionResponse(requestId, answers);
@@ -2396,6 +2434,7 @@ export function AgentProvider({
     removeSession,
     renameConversation,
     addLocalMessage,
+    shakeHistory,
     abortSession: async () => {
       // Clear local approval state immediately — the in-flight request_id
       // belongs to the turn we're cancelling and will be rejected by the

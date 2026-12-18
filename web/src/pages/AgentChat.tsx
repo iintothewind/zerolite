@@ -180,6 +180,7 @@ export function AgentChatInner({
     respondToApproval,
     pendingQuestions,
     respondToQuestion,
+    shakeHistory,
     contextEffectiveWindow,
     contextTrimBudgetTokens,
     contextInputTokens,
@@ -598,6 +599,14 @@ export function AgentChatInner({
         // Same picker as the attach button — the input click is allowed here
         // because runCommand fires from the user's Enter keypress, keeping
         // the browser's user-activation requirement satisfied.
+      case 'shake': {
+        const outcome = shakeHistory();
+        // `sent`: the gateway's `shaken` answer posts the result.
+        if (outcome === 'busy') addLocalMessage(t('agent.cmd_shake_busy'));
+        if (outcome === 'offline') addLocalMessage(t('agent.cmd_shake_offline'));
+        return true;
+      }
+
         fileInputRef.current?.click();
         return true;
 
@@ -649,7 +658,7 @@ export function AgentChatInner({
         addLocalMessage(t('agent.cmd_unknown').replace('{cmd}', `/${command}`));
         return true;
     }
-  }, [addLocalMessage, clearAllMessages, startNewSession, currentModel, availableModels, switchModel, modelLoading, operator, commands]);
+  }, [addLocalMessage, clearAllMessages, startNewSession, shakeHistory, currentModel, availableModels, switchModel, modelLoading, operator, commands]);
 
   const handleSend = () => {
     const trimmed = input.trim();

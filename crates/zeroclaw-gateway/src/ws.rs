@@ -1244,6 +1244,30 @@ async fn handle_socket(
                     continue;
                 }
 
+                // ── shake (drop tool rounds before the next turn) ──
+                // Turns run inline in this loop, so no turn of this
+                // connection is running while the frame is handled. The
+                // session store is not touched: its context never held the
+                // tool rounds, and they stay readable as history.
+                if msg_type == "shake" {
+                    let report = agent.shake_history();
+                    ::zeroclaw_log::record!(
+                        INFO,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_attrs(::serde_json::json!({
+                                "session_key": session_key,
+                                "removed": report.removed,
+                                "tokens_before": report.tokens_before,
+                                "tokens_after": report.tokens_after,
+                            })),
+                        "WS history shaken"
+                    );
+                    let _ = sender
+                        .send(Message::Text(shaken_ws_frame(report).to_string().into()))
+                        .await;
+                    continue;
+                }
+
                 if msg_type != "message" {
                     let err = serde_json::json!({
                         "type": "error",
@@ -1824,6 +1848,16 @@ fn refresh_history_if_advanced(
     restore_agent_history(backend, agent, session_key, &context)?;
     *persisted_watermark = current;
     Ok(())
+}
+
+/// The answer to a `shake` frame: what was dropped from the history.
+fn shaken_ws_frame(report: zeroclaw_runtime::agent::ShakeReport) -> serde_json::Value {
+    serde_json::json!({
+        "type": "shaken",
+        "removed": report.removed,
+        "tokens_before": report.tokens_before,
+        "tokens_after": report.tokens_after,
+    })
 }
 
 /// The `history_trimmed` frame for a trim notice, or `None` for any other event.
@@ -6633,6 +6667,24 @@ data: {\"type\":\"message_stop\"}\n\n",
     fn no_safeguard_notice_yields_no_frame() {
         // No notice drained this turn → no `safeguard_fallback` frame is sent.
         assert!(safeguard_fallback_ws_frame(None).is_none());
+    }
+
+    #[test]
+    fn shaken_frame_reports_what_was_dropped() {
+        let frame = shaken_ws_frame(zeroclaw_runtime::agent::ShakeReport {
+            removed: 6,
+            tokens_before: 9_000,
+            tokens_after: 1_200,
+        });
+        assert_eq!(
+            frame,
+            serde_json::json!({
+                "type": "shaken",
+                "removed": 6,
+                "tokens_before": 9_000,
+                "tokens_after": 1_200,
+            })
+        );
     }
 
     #[test]

@@ -223,6 +223,7 @@ class FakeSocket implements SessionSocket {
   sentEfforts: Array<string | undefined> = [];
   approvalResponses: Array<{ requestId: string; decision: ApprovalDecision }> = [];
   questionResponses: Array<{ requestId: string; answers: string[] | null }> = [];
+  shakes = 0;
   private open = false;
 
   constructor(
@@ -244,6 +245,11 @@ class FakeSocket implements SessionSocket {
   }
   sendQuestionResponse(requestId: string, answers: string[] | null): void {
     this.questionResponses.push({ requestId, answers });
+  }
+  sendShake(): boolean {
+    if (!this.open) return false;
+    this.shakes += 1;
+    return true;
   }
   emitOpen(): void { this.open = true; this.onOpen?.(); }
   /** The close frame arrived, but its event hasn't been delivered yet. */
@@ -890,6 +896,47 @@ test('a message carries the chosen reasoning effort until the endpoint refuses i
 
   // `auto` sends no effort at all.
   assert.deepEqual(socket.sentEfforts, [undefined, 'high', undefined]);
+  await unmount(mounted.renderer);
+});
+
+test('/shake asks the open socket, refuses mid-reply, and shows the answer', async () => {
+  const runtime = new FakeSessionRuntime();
+  runtime.queueMessages('A', () => Promise.resolve(messagesResponse('A', true)));
+  const mounted = await mountChat(runtime);
+  await openSocket(runtime, 0);
+  await settle();
+  const socket = runtime.sockets[0];
+  assert.ok(socket);
+
+  let outcome = '';
+  await act(async () => { outcome = mounted.context().shakeHistory(); });
+  assert.equal(outcome, 'sent');
+  assert.equal(socket.shakes, 1);
+  await act(async () => {
+    socket.emitMessage({ type: 'shaken', removed: 4, tokens_before: 9000, tokens_after: 1200 });
+  });
+  const lastMessage = () => {
+    const list = mounted.context().messages;
+    return list[list.length - 1];
+  };
+  const notice = lastMessage();
+  assert.ok(notice?.ephemeral);
+  assert.match(notice?.content ?? '', /removed 4 tool messages.*9000 → 1200/);
+
+  await act(async () => { socket.emitMessage({ type: 'shaken', removed: 0 }); });
+  assert.match(lastMessage()?.content ?? '', /No tool messages/);
+
+  // A reply is streaming: nothing is sent.
+  await act(async () => { mounted.context().sendMessage('go'); });
+  await act(async () => { socket.emitMessage({ type: 'chunk', content: 'par' }); });
+  await act(async () => { outcome = mounted.context().shakeHistory(); });
+  assert.equal(outcome, 'busy');
+  assert.equal(socket.shakes, 1);
+  await act(async () => { socket.emitMessage({ type: 'done', full_response: 'partial' }); });
+
+  await act(async () => { socket.beginClosing(); });
+  await act(async () => { outcome = mounted.context().shakeHistory(); });
+  assert.equal(outcome, 'offline');
   await unmount(mounted.renderer);
 });
 

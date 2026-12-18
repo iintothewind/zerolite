@@ -567,6 +567,16 @@ async fn forward_history_trim_notice(
     }
 }
 
+/// What [`Agent::shake_history`] removed, with the local token estimate of
+/// the history before and after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShakeReport {
+    /// Tool-call and tool-result messages dropped.
+    pub removed: usize,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+}
+
 pub struct Agent {
     model_provider: Box<dyn ModelProvider>,
     /// Shared with the shell tool and RPC session admission; this is the
@@ -2216,6 +2226,29 @@ impl Agent {
     pub fn clear_history(&mut self) {
         self.history.clear();
         self.history_has_trim_breadcrumb = false;
+    }
+
+    /// Drop the tool rounds (assistant tool calls and their results) from the
+    /// history, keeping the system prompt and every chat message: the next
+    /// request carries the conversation only. Chat messages are left as they
+    /// are, so they still map 1:1 onto a session's stored chat rows, which
+    /// never held the tool rounds as context.
+    pub fn shake_history(&mut self) -> ShakeReport {
+        let estimate = crate::agent::history_trim::estimate_conversation_tokens;
+        let tokens_before = estimate(&self.history);
+        let len = self.history.len();
+        self.history
+            .retain(|message| matches!(message, ConversationMessage::Chat(_)));
+        let removed = len - self.history.len();
+        if removed > 0 {
+            // The provider measured a history that no longer exists.
+            self.context_anchor = None;
+        }
+        ShakeReport {
+            removed,
+            tokens_before,
+            tokens_after: estimate(&self.history),
+        }
     }
 
     pub fn set_history_has_trim_breadcrumb(&mut self, flag: bool) {

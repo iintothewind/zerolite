@@ -261,7 +261,8 @@ export interface WsMessage {
     | "agent_start"
     | "safeguard_fallback"
     | "output_truncated"
-    | "aborted";
+    | "aborted"
+    | "shaken";
   content?: string;
   full_response?: string;
   name?: string;
@@ -296,6 +297,9 @@ export interface WsMessage {
   // the authoritative "unsatisfiable" signal. Absent for ordinary trims and
   // older daemons.
   unsatisfiable_floor?: boolean;
+  // `shaken` (answer to `/shake`): tool messages dropped from the live
+  // history; `tokens_before`/`tokens_after` carry the local estimate.
+  removed?: number;
   // Supervised-mode tool approval (server → client).
   request_id?: string;
   tool?: string;

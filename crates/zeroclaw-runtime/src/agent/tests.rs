@@ -1869,6 +1869,73 @@ fn native_dispatcher_returns_empty_instructions() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// 23b. Shake history
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn shake_history_keeps_chat_and_drops_tool_rounds() {
+    let model_provider = Box::new(ScriptedModelProvider::new(vec![text_response("next")]));
+    let mut agent = build_agent_with(model_provider, vec![], Box::new(NativeToolDispatcher));
+    let call = |id: &str| ConversationMessage::AssistantToolCalls {
+        text: Some("checking".into()),
+        tool_calls: vec![ToolCall {
+            id: id.into(),
+            name: "shell".into(),
+            arguments: "{}".into(),
+            extra_content: None,
+        }],
+        reasoning_content: None,
+    };
+    let result = |id: &str| {
+        ConversationMessage::ToolResults(vec![ToolResultMessage {
+            tool_call_id: id.into(),
+            content: "x".repeat(4000),
+            tool_name: "shell".into(),
+        }])
+    };
+    agent.seed_conversation_history(vec![
+        ConversationMessage::Chat(ChatMessage::user("first")),
+        call("tc1"),
+        result("tc1"),
+        ConversationMessage::Chat(ChatMessage::assistant("first answer")),
+        ConversationMessage::Chat(ChatMessage::user("second")),
+        call("tc2"),
+        result("tc2"),
+        ConversationMessage::Chat(ChatMessage::assistant("second answer")),
+    ]);
+
+    let report = agent.shake_history();
+    assert_eq!(report.removed, 4);
+    assert!(report.tokens_after + 2000 < report.tokens_before);
+    let chats: Vec<(&str, &str)> = agent
+        .history()
+        .iter()
+        .map(|message| match message {
+            ConversationMessage::Chat(chat) => (chat.role.as_str(), chat.content.as_str()),
+            other => panic!("tool round left after shake: {other:?}"),
+        })
+        .filter(|(role, _)| *role != "system")
+        .collect();
+    assert_eq!(
+        chats,
+        [
+            ("user", "first"),
+            ("assistant", "first answer"),
+            ("user", "second"),
+            ("assistant", "second answer"),
+        ]
+    );
+    assert!(matches!(
+        &agent.history()[0],
+        ConversationMessage::Chat(c) if c.role == "system"
+    ));
+
+    // Nothing left to drop; the agent still answers on the shaken history.
+    assert_eq!(agent.shake_history().removed, 0);
+    let _ = agent.turn("third").await.unwrap();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // 24. Clear history
 // ═══════════════════════════════════════════════════════════════════════════
 
