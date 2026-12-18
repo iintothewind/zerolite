@@ -959,6 +959,10 @@ async fn handle_socket(
     // what lets ask_user/poll/escalate_to_human default to this conversation.
     agent.set_channel_name(WS_CHANNEL_KEY.to_string());
     agent.set_memory_session_id(Some(memory_session_id));
+    // This socket's agent is new; the conversation may not be. Its request
+    // record goes on, so the first request from here is compared with the
+    // last one the conversation's previous socket sent.
+    agent.set_prefix_tracker(state.conversation_contexts.prefix_tracker(&session_key));
     if let Some(backend) = &state.session_backend
         && restore_agent_history(backend.as_ref(), &mut agent, &session_key, &stored_context)
             .is_err()

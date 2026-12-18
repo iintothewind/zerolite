@@ -812,6 +812,10 @@ pub struct AppState {
     pub web_dist_dir: Option<std::path::PathBuf>,
     /// Session backend for persisting gateway WS chat sessions
     pub session_backend: Option<Arc<dyn SessionBackend>>,
+    /// What each chat conversation keeps in memory between the agents that
+    /// serve it: a socket builds its own agent, the conversation outlives it.
+    pub conversation_contexts:
+        Arc<zeroclaw_runtime::agent::conversation_context::ConversationContexts>,
     /// Per-session actor queue for serializing concurrent turns
     pub session_queue: Arc<session_queue::SessionActorQueue>,
     /// Device registry for paired device management
@@ -2648,6 +2652,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         node_registry,
         mdns_peer_registry,
         session_backend,
+        conversation_contexts: Default::default(),
         session_queue: Arc::new(session_queue::SessionActorQueue::new(8, 30, 600)),
         device_registry,
         path_prefix: path_prefix.unwrap_or("").to_string(),
@@ -6785,6 +6790,7 @@ mod tests {
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -10164,6 +10170,7 @@ path = "{trigger_path}"
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -10252,6 +10259,7 @@ path = "{trigger_path}"
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -11003,6 +11011,7 @@ path = "{trigger_path}"
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -13111,6 +13120,7 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14066,6 +14076,7 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14190,6 +14201,7 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14293,6 +14305,7 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14503,6 +14516,7 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14593,6 +14607,7 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14688,6 +14703,7 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14788,6 +14804,7 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14882,6 +14899,7 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -14984,6 +15002,7 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -15137,6 +15156,7 @@ data: [DONE]\n\n";
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -16170,6 +16190,7 @@ backend = "markdown"
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -16257,6 +16278,7 @@ backend = "markdown"
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),
@@ -17023,6 +17045,7 @@ backend = "markdown"
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
                 8, 30, 600,
             )),

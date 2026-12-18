@@ -2575,6 +2575,7 @@ pub async fn handle_api_session_delete(
             // A connection still holding the deleted conversation must not
             // mistake a recreation under the same key for its own history.
             state.session_queue.advance_generation(&session_key);
+            state.conversation_contexts.forget(&session_key);
             Json(serde_json::json!({"deleted": true, "session_id": id})).into_response()
         }
         Ok(false) => (
@@ -3634,6 +3635,7 @@ pub(crate) mod tests {
             node_registry: Arc::new(nodes::NodeRegistry::new(16)),
             mdns_peer_registry: nodes::mdns::MdnsPeerRegistry::default(),
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: Arc::new(crate::session_queue::SessionActorQueue::new(8, 30, 600)),
             device_registry: None,
             path_prefix: String::new(),

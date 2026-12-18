@@ -106,6 +106,7 @@ pub(crate) async fn announce_llm_request(
     ctx: &TurnCtx<'_>,
     request_messages: &[ChatMessage],
     request_tools: Option<&[ToolSpec]>,
+    prefix_tracker: Option<&crate::agent::prefix_tracker::PrefixTracker>,
     active_model_provider: &dyn ModelProvider,
     active_model_provider_name: &str,
     active_model: &str,
@@ -149,6 +150,16 @@ pub(crate) async fn announce_llm_request(
             }
             if let Some(tools_sha256) = fingerprint.tools_sha256.as_deref() {
                 map.insert("tools_sha256".to_string(), tools_sha256.into());
+            }
+            // How much of the conversation's previous request this one
+            // kept: counts only, like the fingerprints above. Absent on a
+            // conversation's first request and where no tracker is held.
+            if let Some(seen) = prefix_tracker.and_then(|t| t.observe(request_messages)) {
+                map.insert("prefix_kept".to_string(), seen.prefix_kept.into());
+                map.insert(
+                    "prev_messages_count".to_string(),
+                    seen.prev_messages_count.into(),
+                );
             }
         }
         // Opt-in request payload capture (observability.log_llm_request_payload,
@@ -900,8 +911,17 @@ mod payload_capture_tests {
         for mode in [StreamReasoningMode::Off, StreamReasoningMode::Full] {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamDelta>(4);
             let ctx = test_ctx_with_delta(&observer, &pacing, Some(&tx), mode);
-            let _ = announce_llm_request(&ctx, &history, None, &provider, "stub", "stub-model", 0)
-                .await;
+            let _ = announce_llm_request(
+                &ctx,
+                &history,
+                None,
+                None,
+                &provider,
+                "stub",
+                "stub-model",
+                0,
+            )
+            .await;
             drop(tx);
             assert!(matches!(
                 rx.recv().await,
@@ -915,8 +935,17 @@ mod payload_capture_tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamDelta>(4);
         let ctx = test_ctx_with_delta(&observer, &pacing, Some(&tx), StreamReasoningMode::Status);
-        let _ =
-            announce_llm_request(&ctx, &history, None, &provider, "stub", "stub-model", 3).await;
+        let _ = announce_llm_request(
+            &ctx,
+            &history,
+            None,
+            None,
+            &provider,
+            "stub",
+            "stub-model",
+            3,
+        )
+        .await;
         drop(tx);
         assert!(matches!(
             rx.recv().await,
@@ -998,8 +1027,17 @@ mod payload_capture_tests {
 
         let mut ctx = test_ctx(&observer, &pacing);
         ctx.turn_id = "trace-payload-capture-test";
-        let _ =
-            announce_llm_request(&ctx, &history, None, &provider, "stub", "stub-model", 0).await;
+        let _ = announce_llm_request(
+            &ctx,
+            &history,
+            None,
+            None,
+            &provider,
+            "stub",
+            "stub-model",
+            0,
+        )
+        .await;
         let on_record = next_llm_request(&mut rx, ctx.turn_id).await;
 
         let attrs = on_record
@@ -1039,8 +1077,17 @@ mod payload_capture_tests {
 
         let mut ctx = test_ctx(&observer, &pacing);
         ctx.turn_id = "trace-payload-capture-test";
-        let _ =
-            announce_llm_request(&ctx, &history, None, &provider, "stub", "stub-model", 0).await;
+        let _ = announce_llm_request(
+            &ctx,
+            &history,
+            None,
+            None,
+            &provider,
+            "stub",
+            "stub-model",
+            0,
+        )
+        .await;
         let off_record = next_llm_request(&mut rx, ctx.turn_id).await;
 
         let off_attrs = off_record
@@ -1223,6 +1270,85 @@ mod payload_capture_tests {
 
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
+    async fn llm_request_reports_how_much_of_the_previous_request_it_kept() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+
+        install_writer("off");
+        while rx.try_recv().is_ok() {}
+
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let provider = StubProvider;
+        let tracker = crate::agent::prefix_tracker::PrefixTracker::new();
+        let mut ctx = test_ctx(&observer, &pacing);
+        ctx.turn_id = "trace-prefix-kept-test";
+
+        let announce = async |messages: &[ChatMessage]| {
+            let _ = announce_llm_request(
+                &ctx,
+                messages,
+                None,
+                Some(&tracker),
+                &provider,
+                "stub",
+                "stub-model",
+                0,
+            )
+            .await;
+        };
+        let kept = |record: &serde_json::Value| {
+            let attrs = record.get("attributes").expect("attributes");
+            (
+                attrs.get("prefix_kept").and_then(|v| v.as_u64()),
+                attrs.get("prev_messages_count").and_then(|v| v.as_u64()),
+            )
+        };
+
+        // The conversation's first request has nothing to be compared with.
+        let first = vec![
+            ChatMessage::system("You are a helpful assistant."),
+            ChatMessage::user("[Memory context]\nm\n[/Memory context]\n\nhello"),
+        ];
+        announce(&first).await;
+        let record = next_llm_request(&mut rx, ctx.turn_id).await;
+        assert_eq!(kept(&record), (None, None));
+
+        // The next one rewrote the earlier user message: only the system
+        // message is kept, of the two the previous request carried.
+        let rewritten = vec![
+            ChatMessage::system("You are a helpful assistant."),
+            ChatMessage::user("hello"),
+            ChatMessage::assistant("hi"),
+            ChatMessage::user("more"),
+        ];
+        announce(&rewritten).await;
+        let record = next_llm_request(&mut rx, ctx.turn_id).await;
+        assert_eq!(kept(&record), (Some(1), Some(2)));
+
+        // A request that only appends keeps everything.
+        let mut extended = rewritten.clone();
+        extended.push(ChatMessage::assistant("sure"));
+        extended.push(ChatMessage::user("and more"));
+        announce(&extended).await;
+        let record = next_llm_request(&mut rx, ctx.turn_id).await;
+        assert_eq!(kept(&record), (Some(4), Some(4)));
+        assert!(
+            record
+                .get("attributes")
+                .and_then(|attrs| attrs.get("request_messages"))
+                .is_none(),
+            "the diagnostic records counts, never content"
+        );
+
+        zeroclaw_log::clear_broadcast_hook();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
     async fn llm_request_payload_off_still_carries_prefix_fingerprints() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
@@ -1249,6 +1375,7 @@ mod payload_capture_tests {
             &ctx,
             &history,
             Some(&tools),
+            None,
             &provider,
             "stub",
             "stub-model",

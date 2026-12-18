@@ -900,6 +900,12 @@ pub struct ToolLoop<'a> {
     /// same recorded-not-inferred principle as
     /// `history_has_trim_breadcrumb`.
     pub injected_memory_preamble: &'a mut Option<MemoryPreamble>,
+    /// The conversation's record of its last provider request, when the
+    /// owner tracks one: each request is compared with it and reported on
+    /// `llm_request` as `prefix_kept` / `prev_messages_count`. `None` for
+    /// nested sub-turns and one-shot loops, whose requests belong to no
+    /// conversation a provider cache would follow.
+    pub prefix_tracker: Option<&'a crate::agent::prefix_tracker::PrefixTracker>,
     pub channel_name: &'a str,
     pub channel_reply_target: Option<&'a str>,
     pub cancellation_token: Option<CancellationToken>,
@@ -1698,6 +1704,7 @@ async fn run_tool_call_loop_impl<'a>(
         history: raw_history,
         history_has_trim_breadcrumb,
         injected_memory_preamble,
+        prefix_tracker,
         channel_name,
         channel_reply_target,
         cancellation_token,
@@ -2865,6 +2872,7 @@ async fn run_tool_call_loop_impl<'a>(
             &ctx,
             &provider_request_messages,
             request_tools,
+            prefix_tracker,
             active_model_provider,
             active_model_provider_name,
             provider_request_model,
@@ -5123,6 +5131,7 @@ async fn drive_live_sop_actions(
                                     history: nested_history,
                                     history_has_trim_breadcrumb: &mut nested_crumb_present,
                                     injected_memory_preamble: &mut nested_memory_preamble,
+                                    prefix_tracker: None,
                                     channel_name,
                                     channel_reply_target,
                                     cancellation_token: cancellation_token.clone(),
@@ -7218,6 +7227,7 @@ vision_model_provider = "custom.vision"
             history: &mut history,
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
@@ -8790,6 +8800,7 @@ mod sop_step_reassembly_tests {
             shared_budget: Some(budget),
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel: None,
             collected_receipts: None,
             event_tx: None,
@@ -11734,6 +11745,7 @@ mod tool_lifecycle_abandonment_tests {
             history,
             history_has_trim_breadcrumb: &mut crumb_present,
             injected_memory_preamble: &mut injected_preamble,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token,

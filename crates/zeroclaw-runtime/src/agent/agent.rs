@@ -676,6 +676,12 @@ pub struct Agent {
     /// When MCP deferred loading is enabled, tools are activated via `tool_search`
     /// and stored here for lookup during tool execution.
     activated_tools: Option<Arc<std::sync::Mutex<crate::tools::ActivatedToolSet>>>,
+    /// The conversation's record of its last provider request (the
+    /// `prefix_kept` diagnostic on `llm_request`). A fresh one per agent
+    /// unless the surface hands over the conversation's own with
+    /// [`Agent::set_prefix_tracker`], which it does when it rebuilds the
+    /// agent of a conversation that goes on.
+    prefix_tracker: Arc<crate::agent::prefix_tracker::PrefixTracker>,
     tool_search: Option<Arc<crate::tools::ToolSearchTool>>,
     /// The principal whose private memory plane `memory` is pinned to, set by
     /// `route_memory_to_principal` at session construction. `None` = the
@@ -1478,6 +1484,7 @@ impl AgentBuilder {
             identity_snapshot: std::sync::OnceLock::new(),
             shell_profile: self.shell_profile,
             activated_tools: self.activated_tools,
+            prefix_tracker: Arc::new(crate::agent::prefix_tracker::PrefixTracker::new()),
             tool_search: None,
             memory_principal: None,
             mcp_pinned: self.mcp_pinned,
@@ -1856,6 +1863,21 @@ impl Agent {
 
     pub fn set_channel_name(&mut self, name: String) {
         self.channel_name = name;
+    }
+
+    /// The conversation's record of its last provider request.
+    pub fn prefix_tracker(&self) -> Arc<crate::agent::prefix_tracker::PrefixTracker> {
+        Arc::clone(&self.prefix_tracker)
+    }
+
+    /// Continue a conversation's request record on this agent: the surface
+    /// passes the tracker the conversation's previous agent held, so the
+    /// first request of this agent is compared with the last one of that.
+    pub fn set_prefix_tracker(
+        &mut self,
+        tracker: Arc<crate::agent::prefix_tracker::PrefixTracker>,
+    ) {
+        self.prefix_tracker = tracker;
     }
 
     /// Set the host-resolved, descriptive interaction context for this live
@@ -5100,6 +5122,7 @@ impl Agent {
                         history: &mut loop_history,
                         history_has_trim_breadcrumb: &mut loop_history_crumb_present,
                         injected_memory_preamble: &mut loop_injected_memory_preamble,
+                        prefix_tracker: Some(self.prefix_tracker.as_ref()),
                         channel_name: &self.channel_name,
                         channel_reply_target: None,
                         cancellation_token: None,
@@ -5877,6 +5900,7 @@ impl Agent {
                             history: &mut loop_history,
                             history_has_trim_breadcrumb: &mut loop_history_crumb_present,
                             injected_memory_preamble: &mut loop_injected_memory_preamble,
+                            prefix_tracker: Some(self.prefix_tracker.as_ref()),
                             channel_name: &self.channel_name,
                             channel_reply_target: None,
                             cancellation_token: cancel_token.clone(),

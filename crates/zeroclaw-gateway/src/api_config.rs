@@ -3971,6 +3971,7 @@ mod tests {
             path_prefix: String::new(),
             web_dist_dir: None,
             session_backend: None,
+            conversation_contexts: Default::default(),
             session_queue: Arc::new(crate::session_queue::SessionActorQueue::new(8, 30, 600)),
             device_registry: None,
             canvas_store: zeroclaw_runtime::tools::CanvasStore::new(),

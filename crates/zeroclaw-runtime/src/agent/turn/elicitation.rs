@@ -693,6 +693,7 @@ runtime_profile = "hinted"
             history,
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "test-channel",
             channel_reply_target: None,
             cancellation_token: None,

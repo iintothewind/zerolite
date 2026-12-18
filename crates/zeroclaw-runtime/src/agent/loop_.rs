@@ -1226,6 +1226,9 @@ async fn agent_turn_with_sop_reassembly(
         capability_binding,
         history_has_trim_breadcrumb,
         injected_memory_preamble,
+        // `agent_turn` serves flat-history callers (channels, cron, the
+        // daemon); none of them hands over a conversation tracker.
+        prefix_tracker: None,
         exec: ResolvedAgentExecution::resolve(
             ResolvedModelAccess {
                 model_provider,
@@ -2516,6 +2519,7 @@ pub async fn run_with_capability_source(
                             history: &mut history,
                             history_has_trim_breadcrumb: &mut history_has_trim_breadcrumb,
                             injected_memory_preamble: &mut None,
+                            prefix_tracker: None,
                             channel_name,
                             channel_reply_target: None,
                             cancellation_token: None,
@@ -3185,6 +3189,7 @@ pub async fn run_with_capability_source(
                                 history_has_trim_breadcrumb:
                                     &mut history_has_trim_breadcrumb,
                                 injected_memory_preamble: &mut None,
+                                prefix_tracker: None,
                                 channel_name,
                                 channel_reply_target: None,
                                 cancellation_token: Some(cancel_token.clone()),
@@ -6427,6 +6432,7 @@ mod tests {
             history: &mut history,
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "sop",
             channel_reply_target: None,
             cancellation_token: None,
@@ -6734,6 +6740,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "acp",
             channel_reply_target: Some("operator"),
             cancellation_token: None,
@@ -7170,6 +7177,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -7259,6 +7267,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -7377,6 +7386,7 @@ mod tests {
             // Test transcript starts fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -7552,6 +7562,7 @@ mod tests {
                 history: &mut history,
                 history_has_trim_breadcrumb: &mut history_has_trim_breadcrumb,
                 injected_memory_preamble: &mut injected_memory_preamble,
+                prefix_tracker: None,
                 channel_name: "cli",
                 channel_reply_target: None,
                 cancellation_token: None,
@@ -7653,6 +7664,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -7754,6 +7766,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -7840,6 +7853,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -7929,6 +7943,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -8019,6 +8034,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -8096,6 +8112,7 @@ mod tests {
                 // Test transcripts start fresh: no prior trim, no crumb.
                 history_has_trim_breadcrumb: &mut false,
                 injected_memory_preamble: &mut None,
+                prefix_tracker: None,
                 channel_name: "cli",
                 channel_reply_target: None,
                 cancellation_token: None,
@@ -8296,6 +8313,7 @@ mod tests {
                 // Test transcripts start fresh: no prior trim, no crumb.
                 history_has_trim_breadcrumb: &mut false,
                 injected_memory_preamble: &mut None,
+                prefix_tracker: None,
                 channel_name: "cli",
                 channel_reply_target: None,
                 cancellation_token: None,
@@ -8433,6 +8451,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -8522,6 +8541,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -8610,6 +8630,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -8783,6 +8804,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: None,
             cancellation_token: None,
@@ -8955,6 +8977,7 @@ mod tests {
             history: &mut history,
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -9095,6 +9118,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "agent",
             channel_reply_target: None,
             cancellation_token: None,
@@ -9322,6 +9346,7 @@ mod tests {
             history: &mut history,
             history_has_trim_breadcrumb: &mut history_has_trim_breadcrumb,
             injected_memory_preamble: &mut injected_memory_preamble,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -9480,6 +9505,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: None,
             cancellation_token: None,
@@ -9670,6 +9696,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: None,
             cancellation_token: Some(token.clone()),
@@ -9790,6 +9817,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: Some("chat-42"),
             cancellation_token: None,
@@ -9894,6 +9922,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: Some("chat-42"),
             cancellation_token: None,
@@ -9990,6 +10019,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "lark",
             channel_reply_target: Some("chat-99"),
             cancellation_token: None,
@@ -10094,6 +10124,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "feishu",
             channel_reply_target: Some("chat-77"),
             cancellation_token: None,
@@ -10201,6 +10232,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -10314,6 +10346,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: None,
             cancellation_token: None,
@@ -10425,6 +10458,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: None,
             cancellation_token: None,
@@ -10614,6 +10648,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "acp",
             channel_reply_target: Some("operator"),
             cancellation_token: None,
@@ -10762,6 +10797,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "acp",
             channel_reply_target: Some("operator"),
             cancellation_token: None,
@@ -10880,6 +10916,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "acp",
             channel_reply_target: Some("operator"),
             cancellation_token: None,
@@ -10984,6 +11021,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -11092,6 +11130,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -11202,6 +11241,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -11330,6 +11370,7 @@ mod tests {
                         history: &mut history,
                         history_has_trim_breadcrumb: &mut false,
                         injected_memory_preamble: &mut None,
+                        prefix_tracker: None,
                         channel_name: "cli",
                         channel_reply_target: None,
                         cancellation_token: None,
@@ -11432,6 +11473,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -11532,6 +11574,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "matrix",
             channel_reply_target: None,
             cancellation_token: None,
@@ -11640,6 +11683,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "matrix",
             channel_reply_target: None,
             cancellation_token: None,
@@ -11739,6 +11783,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "matrix",
             channel_reply_target: None,
             cancellation_token: None,
@@ -11833,6 +11878,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "matrix",
             channel_reply_target: None,
             cancellation_token: None,
@@ -11932,6 +11978,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "matrix",
             channel_reply_target: None,
             cancellation_token: None,
@@ -12039,6 +12086,7 @@ mod tests {
             history,
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "matrix",
             channel_reply_target: None,
             cancellation_token: None,
@@ -12164,6 +12212,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "matrix",
             channel_reply_target: None,
             cancellation_token: None,
@@ -12296,6 +12345,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "matrix",
             channel_reply_target: None,
             cancellation_token: None,
@@ -12416,6 +12466,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "matrix",
             channel_reply_target: None,
             cancellation_token: None,
@@ -12529,6 +12580,7 @@ mod tests {
             turn_id: &turn_id,
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
         })
         .await
         .expect_err("visible stream failure must remain an interruption error");
@@ -12616,6 +12668,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -12701,6 +12754,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -12787,6 +12841,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -12873,6 +12928,7 @@ mod tests {
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -12961,6 +13017,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -13053,6 +13110,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "matrix",
             channel_reply_target: None,
             cancellation_token: None,
@@ -13157,6 +13215,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -13245,6 +13304,7 @@ Done."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -13336,6 +13396,7 @@ Done."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "matrix",
             channel_reply_target: None,
             cancellation_token: None,
@@ -13425,6 +13486,7 @@ Done."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -13515,6 +13577,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "matrix",
             channel_reply_target: None,
             cancellation_token: None,
@@ -13662,6 +13725,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "matrix",
             channel_reply_target: None,
             cancellation_token: None,
@@ -13760,6 +13824,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "matrix",
             channel_reply_target: None,
             cancellation_token: None,
@@ -13861,6 +13926,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "matrix",
             channel_reply_target: None,
             cancellation_token: None,
@@ -13985,6 +14051,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: None,
             cancellation_token: None,
@@ -14122,6 +14189,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: None,
             cancellation_token: None,
@@ -14223,6 +14291,7 @@ This is an example, not an invocation."#;
             history: &mut history,
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: None,
             cancellation_token: None,
@@ -14310,6 +14379,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: None,
             cancellation_token: None,
@@ -14428,6 +14498,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: None,
             cancellation_token: None,
@@ -15349,6 +15420,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: None,
             cancellation_token: None,
@@ -15469,6 +15541,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: None,
             cancellation_token: None,
@@ -15584,6 +15657,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: None,
             cancellation_token: None,
@@ -15699,6 +15773,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: None,
             cancellation_token: None,
@@ -15872,6 +15947,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: None,
             cancellation_token: None,
@@ -18378,6 +18454,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "telegram",
             channel_reply_target: None,
             cancellation_token: None,
@@ -18575,6 +18652,7 @@ This is an example, not an invocation."#;
                     // Test transcripts start fresh: no prior trim, no crumb.
                     history_has_trim_breadcrumb: &mut false,
                     injected_memory_preamble: &mut None,
+                    prefix_tracker: None,
                     channel_name: "test",
                     channel_reply_target: None,
                     cancellation_token: None,
@@ -18715,6 +18793,7 @@ This is an example, not an invocation."#;
                     // Test transcripts start fresh: no prior trim, no crumb.
                     history_has_trim_breadcrumb: &mut false,
                     injected_memory_preamble: &mut None,
+                    prefix_tracker: None,
                     channel_name: "test",
                     channel_reply_target: None,
                     cancellation_token: None,
@@ -18935,6 +19014,7 @@ This is an example, not an invocation."#;
                     history: &mut history,
                     history_has_trim_breadcrumb: &mut false,
                     injected_memory_preamble: &mut None,
+                    prefix_tracker: None,
                     channel_name: "test",
                     channel_reply_target: None,
                     cancellation_token: None,
@@ -19044,6 +19124,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
@@ -19175,6 +19256,7 @@ This is an example, not an invocation."#;
                     // Test transcripts start fresh: no prior trim, no crumb.
                     history_has_trim_breadcrumb: &mut false,
                     injected_memory_preamble: &mut None,
+                    prefix_tracker: None,
                     channel_name: "test",
                     channel_reply_target: None,
                     cancellation_token: None,
@@ -19281,6 +19363,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
@@ -19391,6 +19474,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
@@ -21455,6 +21539,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token: None,
@@ -21559,6 +21644,7 @@ This is an example, not an invocation."#;
                     history: &mut history,
                     history_has_trim_breadcrumb: &mut false,
                     injected_memory_preamble: &mut None,
+                    prefix_tracker: None,
                     channel_name: "cli",
                     channel_reply_target: None,
                     cancellation_token: None,
@@ -21824,6 +21910,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
@@ -21937,6 +22024,7 @@ This is an example, not an invocation."#;
             // Test transcripts start fresh: no prior trim, no crumb.
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
@@ -22277,6 +22365,7 @@ This is an example, not an invocation."#;
                 history: &mut history,
                 history_has_trim_breadcrumb: &mut crumb_present,
                 injected_memory_preamble: &mut None,
+                prefix_tracker: None,
                 channel_name: "test",
                 channel_reply_target: None,
                 cancellation_token: None,
@@ -22735,6 +22824,7 @@ This is an example, not an invocation."#;
                 history: &mut history,
                 history_has_trim_breadcrumb: &mut crumb_present,
                 injected_memory_preamble: &mut None,
+                prefix_tracker: None,
                 channel_name: "test",
                 channel_reply_target: None,
                 cancellation_token: None,
@@ -22868,6 +22958,7 @@ This is an example, not an invocation."#;
                 history: &mut history,
                 history_has_trim_breadcrumb: &mut crumb_present,
                 injected_memory_preamble: &mut None,
+                prefix_tracker: None,
                 channel_name: "test",
                 channel_reply_target: None,
                 cancellation_token: None,
@@ -23166,6 +23257,7 @@ This is an example, not an invocation."#;
                 history: &mut history,
                 history_has_trim_breadcrumb: &mut crumb_present,
                 injected_memory_preamble: &mut None,
+                prefix_tracker: None,
                 channel_name: "test",
                 channel_reply_target: None,
                 cancellation_token: None,
@@ -24689,6 +24781,7 @@ Pin 13: LED
             sop_reassembly: None,
             history_has_trim_breadcrumb: &mut history_has_trim_breadcrumb,
             injected_memory_preamble: &mut injected_memory_preamble,
+            prefix_tracker: None,
             served_route_sink: None,
             exec: ResolvedAgentExecution {
                 model_access: ResolvedModelAccess {
@@ -25054,6 +25147,7 @@ Pin 13: LED
             history: &mut history,
             history_has_trim_breadcrumb: &mut false,
             injected_memory_preamble: &mut None,
+            prefix_tracker: None,
             channel_name: "agent",
             channel_reply_target: None,
             cancellation_token: None,
