@@ -789,7 +789,7 @@ async fn handle_socket(
         .send(Message::Text(session_start.to_string().into()))
         .await;
 
-    let mut first_msg_fallback: Option<String> = None;
+    let mut first_frame: Option<String> = None;
     let mut requested_cwd = session_cwd;
     let mut ping_interval = websocket_ping_interval(&config);
 
@@ -843,11 +843,11 @@ async fn handle_socket(
                         let _ = sender.send(Message::Text(ack.to_string().into())).await;
                     } else {
                         // Not a connect message — fall through to normal processing
-                        first_msg_fallback = Some(text.to_string());
+                        first_frame = Some(text.to_string());
                     }
                 } else {
                     // Not parseable as ConnectParams — fall through
-                    first_msg_fallback = Some(text.to_string());
+                    first_frame = Some(text.to_string());
                 }
                 break;
             }
@@ -1023,131 +1023,6 @@ async fn handle_socket(
     // turns so an idle socket does not block agent deletion.
     drop(construction_reservation);
 
-    // Process the first message if it was not a connect frame
-    if let Some(ref text) = first_msg_fallback {
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) {
-            if parsed["type"].as_str() == Some("message") {
-                if let Some(content) = first_chat_message_content(text) {
-                    if !live_agent_takes_turns(&state, &agent_alias) {
-                        let _ = sender
-                            .send(Message::Text(
-                                agent_not_dispatchable_frame(&agent_alias)
-                                    .to_string()
-                                    .into(),
-                            ))
-                            .await;
-                    } else {
-                        let turn_lease = match state
-                            .reserve_agent_turn_at(agent_alias.clone(), turn_generation)
-                        {
-                            Ok(lease) => Some(lease),
-                            Err(error) => {
-                                if refuse_unadmitted_turn(&mut sender, &mut receiver, &error).await
-                                {
-                                    return;
-                                }
-                                // Refused, but the socket stays for a retry.
-                                None
-                            }
-                        };
-                        if let Some(_turn_lease) = turn_lease {
-                            let acquired =
-                                match acquire_turn_permit(&state, &session_key, &mut session_watch)
-                                    .await
-                                {
-                                    Ok(acquired) => acquired,
-                                    Err(code) => {
-                                        close_with(
-                                            &mut sender,
-                                            &mut receiver,
-                                            code,
-                                            "dashboard session ended",
-                                        )
-                                        .await;
-                                        return;
-                                    }
-                                };
-                            let _session_guard = match acquired {
-                                Ok(guard) => guard,
-                                Err(e) => {
-                                    let err = serde_json::json!({
-                                        "type": "error",
-                                        "message": e.to_string(),
-                                        "code": session_queue_ws_error_code(&e)
-                                    });
-                                    let _ =
-                                        sender.send(Message::Text(err.to_string().into())).await;
-                                    return;
-                                }
-                            };
-                            // The wait for the permit is unbounded, so the agent
-                            // can be disabled while this prompt is parked. Judge
-                            // it again now, with nothing awaited in between.
-                            if !live_agent_takes_turns(&state, &agent_alias) {
-                                let _ = sender
-                                    .send(Message::Text(
-                                        agent_not_dispatchable_frame(&agent_alias)
-                                            .to_string()
-                                            .into(),
-                                    ))
-                                    .await;
-                                return;
-                            }
-                            let client_gone = process_chat_message(
-                                &state,
-                                &mut agent,
-                                &mut sender,
-                                &mut receiver,
-                                &mut approval_event_rx,
-                                &pending_approvals,
-                                &pending_questions,
-                                &mut ping_interval,
-                                &ws_memory,
-                                &mut persisted_watermark,
-                                &content,
-                                &session_key,
-                                &session_id,
-                                auth_subject.as_deref(),
-                                &mut session_watch,
-                                message_effort(&parsed),
-                            )
-                            .await;
-                            if client_gone {
-                                return;
-                            }
-                        }
-                    }
-                }
-            } else if parsed["type"].as_str() == Some("shake") {
-                // The web client sends no connect frame, so `/shake` typed
-                // first on a new socket arrives here, before the loop.
-                answer_shake(
-                    &state,
-                    &mut agent,
-                    &session_key,
-                    &mut persisted_watermark,
-                    &mut sender,
-                )
-                .await;
-            } else {
-                let unknown_type = parsed["type"].as_str().unwrap_or("unknown");
-                let err = serde_json::json!({
-                    "type": "error",
-                    "message": format!(
-                        "Unsupported message type \"{unknown_type}\". Send {{\"type\":\"message\",\"content\":\"your text\"}}"
-                    )
-                });
-                let _ = sender.send(Message::Text(err.to_string().into())).await;
-            }
-        } else {
-            let err = serde_json::json!({
-                "type": "error",
-                "message": "Invalid JSON. Send {\"type\":\"message\",\"content\":\"your text\"}"
-            });
-            let _ = sender.send(Message::Text(err.to_string().into())).await;
-        }
-    }
-
     // Subscribe to the shared broadcast channel so cron/heartbeat events
     // are forwarded to this WebSocket client.
     let mut broadcast_rx = state.event_tx.subscribe();
@@ -1173,7 +1048,10 @@ async fn handle_socket(
             }
 
             // ── Client message ────────────────────────────────────────
-            client_msg = receiver.next() => {
+            // The frame read while the socket was being set up comes first.
+            // It is dispatched here like every later one, so whatever a
+            // client may send on an open socket it may also send first.
+            client_msg = next_client_frame(&mut first_frame, &mut receiver) => {
                 let Some(msg) = client_msg else { break };
                 let msg = match msg {
                     Ok(Message::Text(text)) => text,
@@ -2248,11 +2126,16 @@ fn needs_onboarding_ws_error(
     }))
 }
 
-pub(crate) fn first_chat_message_content(text: &str) -> Option<String> {
-    let parsed = serde_json::from_str::<serde_json::Value>(text).ok()?;
-    (parsed["type"].as_str() == Some("message"))
-        .then(|| parsed["content"].as_str().unwrap_or("").to_string())
-        .filter(|content| !content.is_empty())
+/// The next frame to act on: the one read before the agent was built, if
+/// it was not a `connect`, then whatever the socket delivers.
+async fn next_client_frame(
+    pending: &mut Option<String>,
+    receiver: &mut futures_util::stream::SplitStream<WebSocket>,
+) -> Option<Result<Message, axum::Error>> {
+    if let Some(text) = pending.take() {
+        return Some(Ok(Message::Text(text.into())));
+    }
+    receiver.next().await
 }
 
 fn event_matches_session(event: &serde_json::Value, session_id: &str) -> bool {
@@ -6547,20 +6430,6 @@ data: {\"type\":\"message_stop\"}\n\n",
     }
 
     #[test]
-    fn first_chat_message_content_preserves_the_message_for_dispatch() {
-        let text = serde_json::json!({
-            "type": "message",
-            "content": "hello after an idle keepalive"
-        })
-        .to_string();
-
-        assert_eq!(
-            first_chat_message_content(&text).as_deref(),
-            Some("hello after an idle keepalive")
-        );
-    }
-
-    #[test]
     fn ws_turn_has_a_single_channel_identity() {
         // Regression: `Agent.channel_name` was set to "ws" to match the
         // back-channel registration key while the turn span still recorded
@@ -7119,6 +6988,85 @@ data: {\"type\":\"message_stop\"}\n\n",
             let (mut client, _) = fixture.connect(session_id).await;
             let third = run_plain_turn(&mut fixture, &mut client, "one more").await;
             assert_request_extends(&next, &third);
+            fixture.shutdown();
+        });
+    }
+
+    /// The first frame on a socket is dispatched like every later one: a
+    /// client that reconnects may answer a prompt, shake or type, in any
+    /// order, and a frame the gateway refuses is refused with its code.
+    #[test]
+    fn the_first_frame_is_dispatched_like_every_later_one() {
+        run_ws_regression("ws-first-frame", || async {
+            let mut fixture = ParkedTurnFixture::spawn().await;
+
+            // An approval or a question answered first reaches its handler.
+            let (mut client, _) = fixture.connect("first-approval").await;
+            send_raw(
+                &mut client,
+                serde_json::json!({"type": "approval_response"}),
+            )
+            .await;
+            let refused = next_frame_of(&mut client, "error").await;
+            assert_eq!(refused["code"], "INVALID_APPROVAL_RESPONSE", "{refused}");
+            disconnect_viewer(client).await;
+
+            let (mut client, _) = fixture.connect("first-question").await;
+            send_raw(
+                &mut client,
+                serde_json::json!({"type": "question_response"}),
+            )
+            .await;
+            let refused = next_frame_of(&mut client, "error").await;
+            assert_eq!(refused["code"], "INVALID_QUESTION_RESPONSE", "{refused}");
+            disconnect_viewer(client).await;
+
+            // An answer to a prompt this socket never asked is dropped, not
+            // refused: the frame after it is the next one answered.
+            let (mut client, _) = fixture.connect("first-stale-answers").await;
+            send_raw(
+                &mut client,
+                serde_json::json!({
+                    "type": "approval_response",
+                    "request_id": "gone",
+                    "decision": "approve"
+                }),
+            )
+            .await;
+            send_raw(
+                &mut client,
+                serde_json::json!({"type": "question_response", "request_id": "gone", "answers": ["x"]}),
+            )
+            .await;
+            send_raw(&mut client, serde_json::json!({"type": "shake"})).await;
+            let answered = next_text_frame(&mut client).await;
+            assert_eq!(answered["type"], "shaken", "{answered}");
+            disconnect_viewer(client).await;
+
+            // What the loop refuses, it refuses first too, with its code.
+            for (frame, code) in [
+                (serde_json::json!({"type": "nope"}), "UNKNOWN_MESSAGE_TYPE"),
+                (
+                    serde_json::json!({"type": "message", "content": ""}),
+                    "EMPTY_CONTENT",
+                ),
+            ] {
+                let (mut client, _) = fixture.connect("first-refused").await;
+                send_raw(&mut client, frame).await;
+                let refused = next_frame_of(&mut client, "error").await;
+                assert_eq!(refused["code"], code, "{refused}");
+                // The socket stays for the next frame.
+                run_plain_turn(&mut fixture, &mut client, "hello").await;
+                disconnect_viewer(client).await;
+                fixture
+                    .wait_for_turn_to_settle(&format!("{GW_SESSION_PREFIX}first-refused"))
+                    .await;
+            }
+            let (mut client, _) = fixture.connect("first-not-json").await;
+            let _ = client.send(ClientMessage::Text("not json".into())).await;
+            let refused = next_frame_of(&mut client, "error").await;
+            assert_eq!(refused["code"], "INVALID_JSON", "{refused}");
+            disconnect_viewer(client).await;
             fixture.shutdown();
         });
     }
