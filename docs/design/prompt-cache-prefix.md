@@ -55,6 +55,29 @@
   Nothing of it is written to disk: a process restart costs each
   conversation one miss, by decision (owner, 2026-12-18), because the
   recalled-memory preambles must not enter a persisted history.
+- **R6 — A channel conversation is sent as it was last sent, not as its
+  transcript reads.** A channel turn used to rebuild its request from the
+  transcript cache, which holds each message without what the turn put
+  around it: the `[turn-context]` line, recalled memory, the
+  tool-elicitation hint, the tool rounds older than
+  `keep_tool_context_turns`, the reply as the model wrote it (the
+  transcript holds the delivered, sanitized one), and anything past the
+  cache's 50 rows. Each of these rewrote the previous request. Now every
+  row a completed turn sent is kept in both forms (`LiveContext`: as sent,
+  and as the transcript holds it), per conversation and route, in the same
+  registry as R5. The next turn sends the kept rows and appends only what
+  the transcript gained since. The transcript stays the authority: the
+  kept rows are used only while the transcript still ends with them, row
+  for row; a `/new`, a rollback, a trim's write-back that failed or a
+  writer the turn did not see drops them, at one miss. An inline image is
+  collapsed to its placeholder when its turn ends, so that turn's message
+  is rewritten once and then stable. The transcript, the session store
+  and the delivered reply are unchanged.
+- **R7 — The interactive CLI keeps recalled memory out of its session
+  file.** The REPL's history is the request, so its preambles stay on
+  their messages across turns (one `MemoryPreamble` for the session, so a
+  memory is recalled once), and the session file is written from a copy
+  without them.
 
 ## Where upstream conflicts
 
@@ -64,6 +87,8 @@
 | 2 | No prefix fingerprint on request events | System + tools prefix fingerprinted on `llm_request` events | R3 |
 | 3 | A recalled-memory preamble is sent with its turn and stripped from the history afterwards | The preamble stays in front of its message in every later request, held beside the history and out of every store | R4 |
 | 4 | A new agent for a conversation is restored from the session store | It starts from the conversation's in-memory context when that still fits the store | R5 |
+| 5 | A channel turn's request is rebuilt from the transcript cache | It continues the rows the conversation was last sent while the transcript still ends with them | R6 |
+| 6 | The interactive CLI passes no memory state between turns and saves the history as sent | One memory state per session; the session file holds no preamble | R7 |
 
 ## Merge notes
 
@@ -89,16 +114,25 @@
   `adopt_conversation_context`, gateway `restore_conversation` /
   `remember_conversation` (`crates/zeroclaw-gateway/src/ws.rs`), core
   `SessionStore::remember_context` / `resume_context`
-  (`crates/zeroclaw-runtime/src/rpc/session.rs`).
+  (`crates/zeroclaw-runtime/src/rpc/session.rs`); channels —
+  `crates/zeroclaw-channels/src/orchestrator/live_context.rs` (`turn_rows`,
+  `settle`, `Settled::keep`) and `keep_live_context` in `orchestrator/mod.rs`;
+  CLI — `interactive_memory` in `agent/loop_.rs`,
+  `turn::without_memory_preambles`; memory rows after a trim that reports
+  no row numbers — `turn::realign_memory_rows`.
 - **No send-path log.** `crates/zeroclaw-context/src/log.rs`
   (`AppendOnlyLog`) exists but no crate depends on `zeroclaw-context`: the
   provider send path does not go through it, and earlier text here that
   said it did was wrong. R4 and R5 hold by construction of the history and
   are pinned by the tests below, not by a reconciling log.
-- **Kept-context bounds:** `[gateway] conversation_context_idle_hours`
-  (default 24; `0` keeps none) and `conversation_context_max_mb` (default
-  128, least recently used first). The gateway and the core each keep their
-  own contexts under these limits. Read at start.
+- **Kept-context bounds:** `[conversation_context] idle_hours` (default 24;
+  `0` keeps none) and `max_mb` (default 128, least recently used first).
+  The gateway, the core and each agent's channels keep their own contexts
+  under these limits. Read at start.
+- **Known single misses under R6**, each logged or visible as
+  `prefix_kept < prev_messages_count`: a changed system prompt, a turn on
+  another route, two turns of one conversation that overlap, the turn after
+  an inline image, a process restart.
 - **Tests that pin R4/R5:** `agent/prefix_stability_tests.rs` (a request
   extends the previous one through recall, trim, `/shake`, prompt-mode
   tools and a resumed agent); gateway `a_new_socket_on_the_conversation_extends_the_last_request`,
@@ -106,7 +140,13 @@
   `a_detached_turn_leaves_its_context_to_the_sockets_after_it`,
   `a_shake_holds_for_the_socket_that_opens_next`,
   `with_no_idle_time_nothing_is_kept_between_sockets`; core
-  `a_rehydrated_session_takes_back_what_its_last_agent_held`.
+  `a_rehydrated_session_takes_back_what_its_last_agent_held`; channels
+  `orchestrator/prefix_stability.rs` (plain turns, recall, native and
+  prompt-mode tool rounds, past the cache bound, a failed turn, an overheard
+  message, a withheld reply, `/new`, another route, a trim, and
+  `with_nothing_kept_a_turn_is_rebuilt_from_the_transcript` as the
+  measurement of what R6 buys) and the `live_context` unit tests; CLI
+  `memory_rows_are_found_again_after_a_trim_that_reports_no_rows`.
 - **Verify on a live server:** every `llm_request` of a conversation after
   its first has `prefix_kept >= prev_messages_count`, across a page reload
   too; the provider-reported cached input follows the previous request's

@@ -5,9 +5,12 @@ pub mod acp_embedded;
 #[cfg(feature = "channel-acp-server")]
 pub mod acp_server;
 pub mod consolidation;
+mod live_context;
 pub mod media_pipeline;
 #[cfg(feature = "channel-mqtt")]
 pub mod mqtt;
+#[cfg(test)]
+mod prefix_stability;
 #[cfg(test)]
 mod turn_characterization;
 
@@ -236,6 +239,9 @@ impl Observer for ChannelNotifyObserver {
 /// Per-sender conversation history for channel messages.
 /// Bounded by `MAX_CONVERSATION_SENDERS` — oldest-accessed senders are evicted.
 type ConversationHistoryMap = Arc<Mutex<lru::LruCache<String, Vec<ChatMessage>>>>;
+type LiveContexts = Arc<
+    zeroclaw_runtime::agent::conversation_context::ConversationContexts<live_context::LiveContext>,
+>;
 /// Per-sender breadcrumb provenance for channel histories. Carried alongside
 /// the transcript so a synthetic crumb is not re-inferred from user-controlled
 /// text on every restore. `true` means the stored history's first non-system
@@ -738,6 +744,8 @@ struct ChannelRuntimeContext {
     max_tool_iterations: usize,
     min_relevance_score: f64,
     conversation_histories: ConversationHistoryMap,
+    /// What each conversation was last sent (ZeroLite, `live_context`).
+    live_contexts: LiveContexts,
     history_crumb_flags: HistoryCrumbMap,
     pending_new_sessions: PendingNewSessionSet,
     provider_cache: ProviderCacheMap,
@@ -3543,6 +3551,8 @@ fn clear_sender_history(ctx: &ChannelRuntimeContext, sender_key: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .pop(sender_key);
+    // Nothing a later conversation under this key sends continues this one.
+    ctx.live_contexts.forget(sender_key);
 }
 
 fn mark_sender_for_new_session(ctx: &ChannelRuntimeContext, sender_key: &str) {
@@ -4581,16 +4591,25 @@ fn resync_history_after_trim_or_evict_cache(
     known_prefix: &[ChatMessage],
     outgoing_user_turn_raw_content: Option<&str>,
     outgoing_user_turn_composed_content: Option<&str>,
-) -> bool {
+    settled: Option<&live_context::Settled>,
+) -> HistoryResync {
     let last_user_idx = history.iter().rposition(|m| m.role == "user").unwrap_or(0);
     let retained_prior_turns = if last_user_idx >= 1 {
         &history[1..=last_user_idx]
     } else {
         &history[1..1]
     };
+    let unchanged = HistoryResync {
+        failed: false,
+        replaced: false,
+        rows_behind_own_message: Vec::new(),
+    };
 
+    // ZeroLite: a trim the row match saw counts even when the loop added as
+    // many rows as it removed, which the length alone cannot tell.
     if history_has_trim_breadcrumb == crumb_present_before_loop
         && retained_prior_turns.len() == prior_turns_len_before_loop
+        && !settled.is_some_and(|settled| settled.trimmed)
     {
         // Serialize with the trim publication path (`resync_sender_history_after_trim`
         // holds this same lock while publishing the cache plus `history_crumb_flags`
@@ -4612,7 +4631,7 @@ fn resync_history_after_trim_or_evict_cache(
             .peek(sender_key)
             .is_some();
         if !cache_present {
-            return false;
+            return unchanged;
         }
         let live_flag = ctx
             .history_crumb_flags
@@ -4621,21 +4640,41 @@ fn resync_history_after_trim_or_evict_cache(
             .peek(sender_key)
             .copied();
         if live_flag.is_some_and(|v| v != crumb_present_before_loop) {
-            return false;
+            return unchanged;
         }
         let mut flags = ctx
             .history_crumb_flags
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         flags.put(sender_key.to_string(), history_has_trim_breadcrumb);
-        return false;
+        return unchanged;
     }
 
-    let clean_retained_turns = strip_volatile_preamble_before_persist(
-        retained_prior_turns,
-        outgoing_user_turn_raw_content,
-        outgoing_user_turn_composed_content,
-    );
+    // ZeroLite: with the rows matched, what is written back is each kept
+    // row's own transcript form, then the rows the loop left between this
+    // turn's message and its last user-role row (prompt-mode tool rounds),
+    // as before. Unmatched, the rows are written as the loop left them with
+    // this turn's message restored to its raw content.
+    let (clean_retained_turns, rows_behind_own_message) = match settled {
+        Some(settled) => {
+            let own_at = settled.own_history_index();
+            let behind: Vec<ChatMessage> = history
+                .get(own_at + 1..=last_user_idx)
+                .map(<[ChatMessage]>::to_vec)
+                .unwrap_or_default();
+            let mut retained = settled.retained_transcript();
+            retained.extend(behind.iter().cloned());
+            (retained, behind)
+        }
+        None => (
+            strip_volatile_preamble_before_persist(
+                retained_prior_turns,
+                outgoing_user_turn_raw_content,
+                outgoing_user_turn_composed_content,
+            ),
+            Vec::new(),
+        ),
+    };
     let reconciled = resync_sender_history_after_trim(
         ctx,
         sender_key,
@@ -4657,7 +4696,58 @@ fn resync_history_after_trim_or_evict_cache(
             .unwrap_or_else(|e| e.into_inner());
         histories.pop(sender_key);
     }
-    !reconciled
+    HistoryResync {
+        failed: !reconciled,
+        replaced: true,
+        rows_behind_own_message,
+    }
+}
+
+/// What [`resync_history_after_trim_or_evict_cache`] did.
+struct HistoryResync {
+    /// A resync was attempted and could not be confirmed reconciled.
+    failed: bool,
+    /// The transcript was replaced with the loop's retained rows.
+    replaced: bool,
+    /// The rows the replacement wrote behind this turn's own message.
+    rows_behind_own_message: Vec<ChatMessage>,
+}
+
+/// The stamp a conversation's kept context is stored under: the route its
+/// requests went to. A turn on another route starts from the transcript.
+fn live_context_stamp(route: &ChannelRouteSelection) -> String {
+    format!("{}|{}", route.model_provider, route.model)
+}
+
+/// Keep what this turn left with the provider as the conversation's
+/// context, now that the turn wrote `own` to the transcript behind its
+/// message. Nothing is kept, and what was kept is dropped, when the turn's
+/// rows were not matched or the transcript does not end with them.
+fn keep_live_context(
+    ctx: &ChannelRuntimeContext,
+    sender_key: &str,
+    route: &ChannelRouteSelection,
+    settled: Option<live_context::Settled>,
+    own: &[ChatMessage],
+) {
+    let persist_lock = acquire_persist_lock(ctx, sender_key);
+    let _lock = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let transcript = ctx
+        .conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(sender_key)
+        .cloned();
+    let kept = settled
+        .zip(transcript)
+        .and_then(|(settled, transcript)| settled.keep(own, &transcript));
+    match kept {
+        Some(context) => {
+            ctx.live_contexts
+                .store_snapshot(sender_key, &live_context_stamp(route), context);
+        }
+        None => ctx.live_contexts.drop_snapshot(sender_key),
+    }
 }
 
 /// Longest reply still taken as quiet: the sentinel and a short reason.
@@ -9857,14 +9947,29 @@ async fn process_channel_message_body(
         return;
     };
 
-    // Build history from per-sender conversation cache.
-    let mut prior_turns = provider_ready_cached_turns(known_prefix.clone());
-
-    // Collapse only heavy inline `data:` image payloads in older cached turns.
-    // Re-loadable `[IMAGE:<path>]` references survive so a later turn can
-    // re-inflate from disk inline base64 is dropped to keep history
-    // within the context budget
-    collapse_inline_image_payloads(&mut prior_turns);
+    // ZeroLite: the request continues what the conversation was last sent,
+    // when that still lines up with the transcript, and is built from the
+    // per-sender conversation cache otherwise (`live_context`,
+    // prompt-cache-prefix.md R6). Either way cached turns are made
+    // provider-ready and only the newest keeps its inline `data:` image
+    // payloads: re-loadable `[IMAGE:<path>]` references survive so a later
+    // turn can re-inflate from disk, and inline base64 is dropped to keep
+    // history within the context budget.
+    let kept_context = ctx
+        .live_contexts
+        .snapshot_at(&history_key, &live_context_stamp(&route));
+    let turn_rows = live_context::turn_rows(kept_context.as_deref(), &known_prefix);
+    if kept_context.is_some() && !turn_rows.resumed {
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({"history_key": history_key})),
+            "conversation context no longer lines up with its transcript; rebuilding the request from the transcript"
+        );
+        ctx.live_contexts.drop_snapshot(&history_key);
+    }
+    let prefix_tracker = ctx.live_contexts.prefix_tracker(&history_key);
+    let prior_turns: Vec<ChatMessage> = turn_rows.rows.iter().map(|row| row.sent.clone()).collect();
 
     let is_group_chat = is_group_reply_target(&msg.reply_target);
     let mut memory_sessions: Vec<Option<String>> = sender_memory_session_ids(&msg, &history_key)
@@ -9975,7 +10080,9 @@ async fn process_channel_message_body(
     // already captured and restored wholesale below (`outgoing_user_turn_raw_content`
     // / `strip_volatile_preamble_before_persist`), which covers the recalled-memory
     // preamble too, so there is no separate byte-length to record here.
-    let mut channel_injected_memory_preamble = None;
+    // ZeroLite: seeded with the preambles the conversation's earlier turns
+    // were sent with, so the loop follows them and recalls nothing twice.
+    let mut channel_injected_memory_preamble = turn_rows.memory.clone();
 
     // Kept so a post-loop trim resync can restore the current turn to this
     // clean content before persisting; the durable transcript must never
@@ -10642,7 +10749,7 @@ async fn process_channel_message_body(
             history: &mut history,
             history_has_trim_breadcrumb: &mut history_has_trim_breadcrumb,
             injected_memory_preamble: &mut channel_injected_memory_preamble,
-            prefix_tracker: None,
+            prefix_tracker: Some(prefix_tracker.as_ref()),
             channel_name: msg.channel.as_str(),
             channel_reply_target: Some(msg.reply_target.as_str()),
             cancellation_token: Some(cancellation_token.clone()),
@@ -10865,6 +10972,16 @@ async fn process_channel_message_body(
             .await;
     }
 
+    // ZeroLite: match the loop's buffer against the rows the request was
+    // built from, before the summary prompt is dropped from it: that prompt
+    // was sent, so the kept context holds it.
+    let mut settled = live_context::settle(
+        &turn_rows,
+        outgoing_user_turn_composed_content.as_deref().unwrap_or(""),
+        &history,
+        channel_injected_memory_preamble.as_ref(),
+    );
+
     // A turn stopped at the iteration cap leaves the loop's synthetic summary
     // prompt after this turn's user row; it must not reach the transcript.
     drop_max_iteration_summary_prompts(
@@ -10875,7 +10992,7 @@ async fn process_channel_message_body(
     // Attribute the closing event to the final route and attach aggregate
     // usage. Explicit completion records the normal duration; the guard's
     // `Drop` path supplies the same matched end on panic or early unwind.
-    let history_resync_failed = resync_history_after_trim_or_evict_cache(
+    let resync = resync_history_after_trim_or_evict_cache(
         ctx.as_ref(),
         &history_key,
         &history,
@@ -10885,7 +11002,19 @@ async fn process_channel_message_body(
         &known_prefix,
         outgoing_user_turn_raw_content.as_deref(),
         outgoing_user_turn_composed_content.as_deref(),
+        settled.as_ref(),
     );
+    let history_resync_failed = resync.failed;
+    if resync.replaced || resync.failed {
+        // The transcript was rewritten: what was kept no longer describes
+        // it. A turn that completes keeps its own below.
+        ctx.live_contexts.drop_snapshot(&history_key);
+    }
+    if resync.failed {
+        settled = None;
+    }
+    // The rows this turn writes to the transcript behind its message.
+    let mut own_transcript_rows: Vec<ChatMessage> = resync.rows_behind_own_message;
 
     let turn_tokens_used = cost_tracking_context.as_ref().and_then(|ctx| {
         let usage = ctx.snapshot_turn_usage();
@@ -11003,23 +11132,29 @@ async fn process_channel_message_body(
             if !history_resync_failed {
                 if ctx.agent_cfg.resolved.keep_tool_context_turns > 0 {
                     for tool_msg in extract_current_turn_tool_messages(&history) {
+                        own_transcript_rows.push(tool_msg.clone());
                         append_sender_turn(ctx.as_ref(), &history_key, tool_msg);
                     }
                 }
                 // The marker a withheld reply already leaves, not the model's
                 // text: a reason after the sentinel has passed no leak check.
-                append_sender_turn(
-                    ctx.as_ref(),
-                    &history_key,
-                    ChatMessage::assistant(
-                        AssistantChannelOutcome::NoReply {
-                            kind: NoReplyKind::Informational,
-                            reason: None,
-                        }
-                        .history_marker(),
-                    ),
+                let marker = ChatMessage::assistant(
+                    AssistantChannelOutcome::NoReply {
+                        kind: NoReplyKind::Informational,
+                        reason: None,
+                    }
+                    .history_marker(),
                 );
+                own_transcript_rows.push(marker.clone());
+                append_sender_turn(ctx.as_ref(), &history_key, marker);
             }
+            keep_live_context(
+                ctx.as_ref(),
+                &history_key,
+                &route,
+                settled.take(),
+                &own_transcript_rows,
+            );
             if let (Some(channel), Some(draft_id)) =
                 (target_channel.as_ref(), draft_message_id.as_deref())
             {
@@ -11186,17 +11321,26 @@ async fn process_channel_message_body(
                 // assistant response that matches our delivered text.
                 let tool_messages: Vec<ChatMessage> = extract_current_turn_tool_messages(&history);
                 for tool_msg in tool_messages {
+                    own_transcript_rows.push(tool_msg.clone());
                     append_sender_turn(ctx.as_ref(), &history_key, tool_msg);
                 }
             }
 
             if !history_resync_failed {
+                own_transcript_rows.push(ChatMessage::assistant(&history_response));
                 append_sender_turn(
                     ctx.as_ref(),
                     &history_key,
                     ChatMessage::assistant(&history_response),
                 );
             }
+            keep_live_context(
+                ctx.as_ref(),
+                &history_key,
+                &route,
+                settled.take(),
+                &own_transcript_rows,
+            );
 
             // Fire-and-forget LLM-driven memory consolidation. Passes the
             // agent's resolved temperature through unchanged — `None`
@@ -17958,6 +18102,12 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            live_contexts: Arc::new(
+                zeroclaw_runtime::agent::conversation_context::ConversationContexts::configured(
+                    config.conversation_context.idle_hours,
+                    config.conversation_context.max_mb,
+                ),
+            ),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -18696,6 +18846,7 @@ fn concurrent_persist_lock_serialization() {
             std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
         ))),
         pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+        live_contexts: Default::default(),
         history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
             std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                 .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -18879,6 +19030,7 @@ fn test_channel_ctx_with_backend(
             std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
         ))),
         pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+        live_contexts: Default::default(),
         history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
             std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                 .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -19006,6 +19158,7 @@ fn test_channel_ctx_with_backend_channel_and_provider(
             std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
         ))),
         pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+        live_contexts: Default::default(),
         history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
             std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                 .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -19582,7 +19735,9 @@ fn caller_evicts_cache_and_does_not_guess_flag_when_trim_resync_fails() {
         &known_prefix,
         None,
         None,
-    );
+        None,
+    )
+    .failed;
 
     assert!(
         resync_failed,
@@ -19781,7 +19936,9 @@ fn stale_no_trim_completion_does_not_overwrite_a_newer_trims_flag() {
         &known_prefix_a,
         None,
         None,
-    );
+        None,
+    )
+    .failed;
     assert!(
         !resync_failed,
         "a no-trim completion reports no resync failure"
@@ -23561,6 +23718,7 @@ temperature = 0.3
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -24584,6 +24742,7 @@ temperature = 0.3
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -25105,6 +25264,7 @@ api_key = "anthropic-key"
             max_tool_iterations: 5,
             min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(histories)),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -25214,6 +25374,7 @@ api_key = "anthropic-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -25341,6 +25502,7 @@ api_key = "anthropic-key"
             max_tool_iterations: 5,
             min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(histories)),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -25472,6 +25634,7 @@ api_key = "anthropic-key"
             max_tool_iterations: 5,
             min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(histories)),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -27566,6 +27729,7 @@ api_key = "anthropic-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -27673,6 +27837,7 @@ api_key = "anthropic-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -31452,6 +31617,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -31634,6 +31800,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -31814,6 +31981,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -32023,6 +32191,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -32212,6 +32381,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -32413,6 +32583,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -32996,6 +33167,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -33148,6 +33320,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -33276,6 +33449,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -33437,6 +33611,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -33754,6 +33929,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -33891,6 +34067,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -34050,6 +34227,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -34192,6 +34370,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -34319,6 +34498,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -34464,6 +34644,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -35048,6 +35229,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -35258,6 +35440,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -35778,6 +35961,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -35900,6 +36084,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -36032,6 +36217,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -37522,6 +37708,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -37732,6 +37919,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -37903,6 +38091,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -38067,6 +38256,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -38238,6 +38428,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -38457,6 +38648,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -38690,6 +38882,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -38836,6 +39029,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -39519,6 +39713,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -39659,6 +39854,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -39802,6 +39998,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -39937,6 +40134,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -40072,6 +40270,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -40494,6 +40693,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -42027,6 +42227,7 @@ api_key = "other-key"
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -48904,6 +49105,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -49260,6 +49462,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -49758,6 +49961,7 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -49935,6 +50139,7 @@ api_key = "other-key"
             max_tool_iterations: 5,
             min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(histories)),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -54025,6 +54230,7 @@ This is an example JSON object for profile settings."#;
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -54298,6 +54504,7 @@ This is an example JSON object for profile settings."#;
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -54463,6 +54670,7 @@ This is an example JSON object for profile settings."#;
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -54620,6 +54828,7 @@ This is an example JSON object for profile settings."#;
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -54797,6 +55006,7 @@ This is an example JSON object for profile settings."#;
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -55983,6 +56193,7 @@ This is an example JSON object for profile settings."#;
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -60926,6 +61137,7 @@ Done."#;
                 zeroclaw_config::schema::Config::default(),
             )
             .handle(),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -61338,6 +61550,7 @@ Done."#;
                 zeroclaw_config::schema::Config::default(),
             )
             .handle(),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -61548,6 +61761,7 @@ Done."#;
                 zeroclaw_config::schema::Config::default(),
             )
             .handle(),
+            live_contexts: Default::default(),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -61609,9 +61823,11 @@ Done."#;
         assert_eq!(calls[1][1].0, "user");
         assert_eq!(calls[1][2].0, "assistant");
         assert_eq!(calls[1][3].0, "user");
-        // Restored prior user turns stay plain (no wall-clock stamp). The
-        // current turn still receives the ephemeral [turn-context] preamble.
-        assert_eq!(calls[1][1].1, "hello");
+        // The follow-up repeats the first request row for row: the earlier
+        // message is sent as it was sent, turn context included
+        // (prompt-cache-prefix.md R6).
+        assert_eq!(calls[1][1].1, calls[0][1].1);
+        assert!(calls[1][1].1.ends_with("hello"));
         assert!(calls[1][2].1.contains("response-1"));
         assert!(
             calls[1][3].1.contains("[turn-context]") && calls[1][3].1.contains("follow up"),

@@ -244,18 +244,30 @@ fn a_turn_stopped_at_the_iteration_cap_persists_a_clean_transcript() {
         );
         let requests = provider.requests.lock().unwrap().clone();
         let follow_up_request = requests.last().unwrap();
+        // The follow-up repeats the stopped turn's last request row for row
+        // (prompt-cache-prefix.md R6), so the stopped turn's message keeps
+        // the preamble it was sent with, and the follow-up's own comes last.
+        let stopped_request = &requests[requests.len() - 2];
+        for (index, (before, after)) in stopped_request.iter().zip(follow_up_request).enumerate() {
+            assert!(
+                before.role == after.role && before.content == after.content,
+                "the follow-up rewrote row {index} of the request before it: \
+                 {before:?} became {after:?}"
+            );
+        }
+        assert!(follow_up_request.len() > stopped_request.len());
         let with_preamble: Vec<_> = follow_up_request
             .iter()
             .filter(|m| m.content.contains("[turn-context]"))
             .collect();
         assert_eq!(
             with_preamble.len(),
-            1,
-            "only the current turn may carry the runtime preamble: {follow_up_request:?}"
+            2,
+            "each turn's message carries the preamble it was sent with: {follow_up_request:?}"
         );
         assert!(
-            with_preamble[0].content.contains("what is 2+2?"),
-            "the preamble must sit on the current turn: {with_preamble:?}"
+            with_preamble[1].content.contains("what is 2+2?"),
+            "the newest preamble must sit on the current turn: {with_preamble:?}"
         );
 
         // 3. The stored transcript: no runtime preamble, no synthetic summary
