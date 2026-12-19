@@ -151,6 +151,7 @@ pub(crate) async fn try_recover_context_overflow(
             );
         }
         *history = recovered_history;
+        super::realign_memory_rows(injected_memory_preamble, history);
         if trimmed && !exceeds_budget {
             // Priced after the breadcrumb lands: the retry carries it, and the
             // tool definitions, through the same conservative margin.

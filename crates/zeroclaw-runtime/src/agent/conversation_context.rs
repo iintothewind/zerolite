@@ -66,6 +66,20 @@ pub struct ConversationSnapshot {
     pub(crate) shake_note_pending: bool,
 }
 
+/// What a surface keeps for a conversation: its size is what the registry
+/// bounds. The gateway and the core keep a [`ConversationSnapshot`]; the
+/// channel orchestrator keeps its own form of the same thing.
+pub trait KeptContext {
+    /// Approximate size in memory: the text it holds.
+    fn size_bytes(&self) -> usize;
+}
+
+impl KeptContext for ConversationSnapshot {
+    fn size_bytes(&self) -> usize {
+        ConversationSnapshot::size_bytes(self)
+    }
+}
+
 impl ConversationSnapshot {
     /// Approximate size in memory: the text it holds.
     #[must_use]
@@ -115,32 +129,33 @@ impl ConversationSnapshot {
     }
 }
 
-struct StoredSnapshot {
+struct StoredSnapshot<S> {
     stamp: String,
-    snapshot: Arc<ConversationSnapshot>,
+    snapshot: Arc<S>,
     bytes: usize,
 }
 
-struct Entry {
+struct Entry<S> {
     tracker: Arc<PrefixTracker>,
-    snapshot: Option<StoredSnapshot>,
+    snapshot: Option<StoredSnapshot<S>>,
     last_used: Instant,
 }
 
-/// The in-memory entries of the conversations one surface serves.
-pub struct ConversationContexts {
+/// The in-memory entries of the conversations one surface serves, each
+/// holding what that surface keeps for a conversation (`S`).
+pub struct ConversationContexts<S = ConversationSnapshot> {
     idle_ttl: Duration,
     max_snapshot_bytes: usize,
-    entries: Mutex<HashMap<String, Entry>>,
+    entries: Mutex<HashMap<String, Entry<S>>>,
 }
 
-impl Default for ConversationContexts {
+impl<S: KeptContext> Default for ConversationContexts<S> {
     fn default() -> Self {
         Self::new(DEFAULT_IDLE_TTL, DEFAULT_MAX_SNAPSHOT_BYTES)
     }
 }
 
-impl ConversationContexts {
+impl<S: KeptContext> ConversationContexts<S> {
     /// An idle time of zero keeps nothing from one use to the next.
     #[must_use]
     pub fn new(idle_ttl: Duration, max_snapshot_bytes: usize) -> Self {
@@ -151,8 +166,8 @@ impl ConversationContexts {
         }
     }
 
-    /// The bounds as the `[gateway]` section gives them:
-    /// `conversation_context_idle_hours` and `conversation_context_max_mb`.
+    /// The bounds as the `[conversation_context]` section gives them:
+    /// `idle_hours` and `max_mb`.
     pub fn configured(idle_hours: u32, max_mb: u32) -> Self {
         Self::new(
             Duration::from_secs(u64::from(idle_hours) * 3600),
@@ -175,11 +190,11 @@ impl ConversationContexts {
 
     /// Drop the idle entries, then return `conversation`'s, used now.
     fn touch<'a>(
-        entries: &'a mut HashMap<String, Entry>,
+        entries: &'a mut HashMap<String, Entry<S>>,
         idle_ttl: Duration,
         conversation: &str,
         now: Instant,
-    ) -> &'a mut Entry {
+    ) -> &'a mut Entry<S> {
         entries.retain(|_, entry| now.duration_since(entry.last_used) < idle_ttl);
         let entry = entries
             .entry(conversation.to_string())
@@ -195,17 +210,11 @@ impl ConversationContexts {
     /// Keep `snapshot` as the conversation's state. `stamp` names the state
     /// of the conversation's store it corresponds to, in whatever form the
     /// surface can compare later; it replaces any earlier snapshot.
-    pub fn store_snapshot(&self, conversation: &str, stamp: &str, snapshot: ConversationSnapshot) {
+    pub fn store_snapshot(&self, conversation: &str, stamp: &str, snapshot: S) {
         self.store_snapshot_at(conversation, stamp, snapshot, Instant::now());
     }
 
-    fn store_snapshot_at(
-        &self,
-        conversation: &str,
-        stamp: &str,
-        snapshot: ConversationSnapshot,
-        now: Instant,
-    ) {
+    fn store_snapshot_at(&self, conversation: &str, stamp: &str, snapshot: S, now: Instant) {
         let bytes = snapshot.size_bytes();
         let mut entries = self.entries.lock();
         Self::touch(&mut entries, self.idle_ttl, conversation, now).snapshot =
@@ -217,7 +226,7 @@ impl ConversationContexts {
 
         // Over the limit: the least recently used snapshots go first. Their
         // request records stay; those are small.
-        let held = |entries: &HashMap<String, Entry>| -> usize {
+        let held = |entries: &HashMap<String, Entry<S>>| -> usize {
             entries
                 .values()
                 .filter_map(|entry| entry.snapshot.as_ref())
@@ -243,20 +252,11 @@ impl ConversationContexts {
     /// Leaves it in place: every agent that opens the conversation at that
     /// state starts from the same snapshot.
     #[must_use]
-    pub fn snapshot_at(
-        &self,
-        conversation: &str,
-        stamp: &str,
-    ) -> Option<Arc<ConversationSnapshot>> {
+    pub fn snapshot_at(&self, conversation: &str, stamp: &str) -> Option<Arc<S>> {
         self.snapshot_at_time(conversation, stamp, Instant::now())
     }
 
-    fn snapshot_at_time(
-        &self,
-        conversation: &str,
-        stamp: &str,
-        now: Instant,
-    ) -> Option<Arc<ConversationSnapshot>> {
+    fn snapshot_at_time(&self, conversation: &str, stamp: &str, now: Instant) -> Option<Arc<S>> {
         let mut entries = self.entries.lock();
         entries.retain(|_, entry| now.duration_since(entry.last_used) < self.idle_ttl);
         let entry = entries.get_mut(conversation)?;
@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn every_agent_of_a_conversation_gets_the_same_tracker() {
-        let contexts = ConversationContexts::default();
+        let contexts: ConversationContexts = ConversationContexts::default();
         let first = contexts.prefix_tracker("gw_a");
         let second = contexts.prefix_tracker("gw_a");
         assert!(Arc::ptr_eq(&first, &second));
@@ -318,7 +318,7 @@ mod tests {
 
     #[test]
     fn a_forgotten_conversation_starts_over() {
-        let contexts = ConversationContexts::default();
+        let contexts: ConversationContexts = ConversationContexts::default();
         let before = contexts.prefix_tracker("gw_a");
         contexts.store_snapshot("gw_a", "1", snapshot(100));
         contexts.forget("gw_a");
@@ -328,7 +328,7 @@ mod tests {
 
     #[test]
     fn dropping_the_snapshot_keeps_the_request_record() {
-        let contexts = ConversationContexts::default();
+        let contexts: ConversationContexts = ConversationContexts::default();
         let before = contexts.prefix_tracker("gw_a");
         contexts.store_snapshot("gw_a", "1", snapshot(100));
         contexts.drop_snapshot("gw_a");
@@ -340,7 +340,8 @@ mod tests {
 
     #[test]
     fn an_idle_entry_is_dropped_and_a_used_one_is_kept() {
-        let contexts = ConversationContexts::new(Duration::from_secs(60), usize::MAX);
+        let contexts: ConversationContexts =
+            ConversationContexts::new(Duration::from_secs(60), usize::MAX);
         let start = Instant::now();
         let idle = contexts.prefix_tracker_at("gw_idle", start);
         let used = contexts.prefix_tracker_at("gw_used", start);
@@ -372,7 +373,7 @@ mod tests {
 
     #[test]
     fn an_idle_time_of_zero_keeps_nothing() {
-        let contexts = ConversationContexts::new(Duration::ZERO, usize::MAX);
+        let contexts: ConversationContexts = ConversationContexts::new(Duration::ZERO, usize::MAX);
         let now = Instant::now();
         contexts.store_snapshot_at("gw_a", "1", snapshot(100), now);
         assert!(contexts.snapshot_at_time("gw_a", "1", now).is_none());
@@ -380,7 +381,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_is_handed_out_only_for_the_stamp_it_was_stored_under() {
-        let contexts = ConversationContexts::default();
+        let contexts: ConversationContexts = ConversationContexts::default();
         assert!(contexts.snapshot_at("gw_a", "7").is_none());
         contexts.store_snapshot("gw_a", "7", snapshot(100));
 
@@ -407,7 +408,8 @@ mod tests {
 
     #[test]
     fn over_the_size_limit_the_least_recently_used_snapshots_go_first() {
-        let contexts = ConversationContexts::new(Duration::from_secs(3600), 250);
+        let contexts: ConversationContexts =
+            ConversationContexts::new(Duration::from_secs(3600), 250);
         let start = Instant::now();
         let at = |seconds: u64| start + Duration::from_secs(seconds);
         contexts.store_snapshot_at("gw_a", "1", snapshot(100), at(0));

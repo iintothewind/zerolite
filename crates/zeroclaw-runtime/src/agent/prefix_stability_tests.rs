@@ -11,9 +11,10 @@
 //! which is what every store persists.
 
 use super::*;
+use crate::agent::turn_fixtures::KeywordMemory;
 use async_trait::async_trait;
 use parking_lot::Mutex as PlMutex;
-use zeroclaw_memory::{MEMORY_CONTEXT_OPEN, MemoryEntry};
+use zeroclaw_memory::MEMORY_CONTEXT_OPEN;
 
 type Requests = Arc<PlMutex<Vec<Vec<ChatMessage>>>>;
 
@@ -113,132 +114,6 @@ impl Tool for ProbeTool {
     }
 }
 zeroclaw_api::mock_tool_attribution!(ProbeTool);
-
-/// Recalls every stored fact whose trigger word the query contains.
-#[derive(Default)]
-struct KeywordMemory {
-    /// (trigger, key, content)
-    facts: PlMutex<Vec<(String, String, String)>>,
-}
-
-impl KeywordMemory {
-    fn with(facts: &[(&str, &str, &str)]) -> Arc<Self> {
-        let memory = Self::default();
-        for (trigger, key, content) in facts {
-            memory.learn(trigger, key, content);
-        }
-        Arc::new(memory)
-    }
-
-    fn learn(&self, trigger: &str, key: &str, content: &str) {
-        let mut facts = self.facts.lock();
-        facts.retain(|(_, known, _)| known != key);
-        facts.push((trigger.into(), key.into(), content.into()));
-    }
-}
-
-#[async_trait]
-impl Memory for KeywordMemory {
-    fn name(&self) -> &str {
-        "keyword-fixture"
-    }
-    async fn store(
-        &self,
-        _: &str,
-        _: &str,
-        _: MemoryCategory,
-        _: Option<&str>,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn recall(
-        &self,
-        query: &str,
-        _: usize,
-        _: Option<&str>,
-        _: Option<&str>,
-        _: Option<&str>,
-    ) -> anyhow::Result<Vec<MemoryEntry>> {
-        Ok(self
-            .facts
-            .lock()
-            .iter()
-            .filter(|(trigger, _, _)| query.contains(trigger.as_str()))
-            .map(|(_, key, content)| MemoryEntry {
-                principal_id: None,
-                id: key.clone(),
-                key: key.clone(),
-                content: content.clone(),
-                category: MemoryCategory::Core,
-                timestamp: "2026-01-02T03:04:05Z".into(),
-                session_id: None,
-                score: None,
-                namespace: "default".into(),
-                importance: None,
-                superseded_by: None,
-                kind: None,
-                pinned: false,
-                tenant_id: None,
-                agent_alias: None,
-                agent_id: None,
-            })
-            .collect())
-    }
-    async fn get(&self, _: &str) -> anyhow::Result<Option<MemoryEntry>> {
-        Ok(None)
-    }
-    async fn list(
-        &self,
-        _: Option<&MemoryCategory>,
-        _: Option<&str>,
-    ) -> anyhow::Result<Vec<MemoryEntry>> {
-        Ok(vec![])
-    }
-    async fn forget(&self, _: &str) -> anyhow::Result<bool> {
-        Ok(true)
-    }
-    async fn forget_for_agent(&self, _: &str, _: &str) -> anyhow::Result<bool> {
-        Ok(true)
-    }
-    async fn count(&self) -> anyhow::Result<usize> {
-        Ok(self.facts.lock().len())
-    }
-    async fn health_check(&self) -> bool {
-        true
-    }
-    async fn store_with_agent(
-        &self,
-        _: &str,
-        _: &str,
-        _: MemoryCategory,
-        _: Option<&str>,
-        _: Option<&str>,
-        _: Option<f64>,
-        _: Option<&str>,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn recall_for_agents(
-        &self,
-        _: &[&str],
-        query: &str,
-        limit: usize,
-        session_id: Option<&str>,
-        since: Option<&str>,
-        until: Option<&str>,
-    ) -> anyhow::Result<Vec<MemoryEntry>> {
-        self.recall(query, limit, session_id, since, until).await
-    }
-}
-
-impl ::zeroclaw_api::attribution::Attributable for KeywordMemory {
-    fn role(&self) -> ::zeroclaw_api::attribution::Role {
-        ::zeroclaw_api::attribution::Role::Memory(::zeroclaw_api::attribution::MemoryKind::InMemory)
-    }
-    fn alias(&self) -> &str {
-        "KeywordMemory"
-    }
-}
 
 struct Fixture {
     agent: Agent,

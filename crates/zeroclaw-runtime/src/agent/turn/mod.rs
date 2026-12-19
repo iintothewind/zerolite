@@ -196,6 +196,55 @@ fn remap_memory_after_step(
     }
 }
 
+/// Find each memory preamble's message again in a `history` that lost rows
+/// without saying which: a trim that hands back the retained rows whole.
+/// Rows keep their order and a preamble is the exact start of its message,
+/// so each is looked for from where the one before it was found; a
+/// preamble whose message is gone goes with it.
+pub(crate) fn realign_memory_rows(injected: &mut Option<MemoryPreamble>, history: &[ChatMessage]) {
+    let Some(memory) = injected else {
+        return;
+    };
+    let mut from = 0usize;
+    memory.rows.retain_mut(|row| {
+        let found = history[from.min(history.len())..]
+            .iter()
+            .position(|message| {
+                message.role == "user" && message.content.starts_with(row.preamble.as_str())
+            });
+        match found {
+            Some(offset) => {
+                row.index = from + offset;
+                from = row.index + 1;
+                true
+            }
+            None => false,
+        }
+    });
+    if memory.rows.is_empty() && memory.pending_note.is_none() {
+        *injected = None;
+    }
+}
+
+/// `history` as a store keeps it: every row that carries a memory preamble
+/// without it. A preamble is request context, never transcript. A row is
+/// stripped only where its preamble is the exact start of the message at
+/// its recorded position.
+pub(crate) fn without_memory_preambles(
+    injected: &Option<MemoryPreamble>,
+    history: &[ChatMessage],
+) -> Vec<ChatMessage> {
+    let mut stored = history.to_vec();
+    for row in injected.iter().flat_map(|memory| &memory.rows) {
+        if let Some(message) = stored.get_mut(row.index)
+            && let Some(raw) = message.content.strip_prefix(row.preamble.as_str())
+        {
+            message.content = raw.to_string();
+        }
+    }
+    stored
+}
+
 /// Apply one dispatch trim step to the row-origin map: drop the removed
 /// positions and mark an inserted breadcrumb as request-only (`usize::MAX`).
 fn track_trim_origin(origin: &mut Vec<usize>, trim: &PreDispatchTrimResult) {
@@ -1311,7 +1360,7 @@ fn trim_whole_turns_for_dispatch(
 
 #[allow(clippy::too_many_arguments)]
 async fn enforce_reported_budget(
-    _injected_memory_preamble: &mut Option<MemoryPreamble>,
+    injected_memory_preamble: &mut Option<MemoryPreamble>,
     history: &mut Vec<ChatMessage>,
     reported_input_tokens: usize,
     // Size of the tool definitions the provider receives alongside `history`.
@@ -1413,6 +1462,7 @@ async fn enforce_reported_budget(
         result.tokens_after =
             crate::agent::history::estimate_history_tokens(&trimmed) + tool_schema_tokens;
         *history = trimmed;
+        realign_memory_rows(injected_memory_preamble, history);
         let reason = crate::i18n::get_required_cli_string("history-trim-reason-budget");
         if let Some(tx) = event_tx {
             let _ = tx
@@ -1432,7 +1482,7 @@ async fn enforce_reported_budget(
                     tokens_after_source: Some(zeroclaw_api::agent::TokenCountSource::Estimated),
                     unsatisfiable_floor: None,
                     retained_context: Some(retained_context_snapshot(
-                        _injected_memory_preamble,
+                        injected_memory_preamble,
                         history,
                         *crumb_present,
                     )),
@@ -6706,6 +6756,51 @@ mod trim_budget_tests {
         assert_eq!(rows[0].entries, vec![3]);
 
         remap_memory_after_step(&mut memory, &[2, 6], None);
+        assert!(memory.is_none(), "no row left carries a preamble");
+    }
+
+    /// A trim that hands back the retained rows whole says nothing of which
+    /// rows went. Each preamble is found again at the start of its message;
+    /// one whose message went is dropped with it.
+    #[test]
+    fn memory_rows_are_found_again_after_a_trim_that_reports_no_rows() {
+        let row = |index: usize, preamble: &str| MemoryPreambleRow {
+            preamble: preamble.into(),
+            index,
+            entries: Vec::new(),
+        };
+        let mut memory = Some(MemoryPreamble {
+            pending_note: None,
+            rows: vec![row(1, "[m1] "), row(3, "[m2] "), row(5, "[m3] ")],
+        });
+        // The first turn went and a breadcrumb came in behind the system row.
+        let history = vec![
+            ChatMessage::system("s"),
+            ChatMessage::user("breadcrumb"),
+            ChatMessage::user("[m2] second"),
+            ChatMessage::assistant("a2"),
+            ChatMessage::user("[m3] third"),
+        ];
+        realign_memory_rows(&mut memory, &history);
+        let rows = &memory.as_ref().expect("two rows survive").rows;
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.index, row.preamble.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(2, "[m2] "), (4, "[m3] ")]
+        );
+
+        let stored = without_memory_preambles(&memory, &history);
+        assert_eq!(
+            stored
+                .iter()
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s", "breadcrumb", "second", "a2", "third"],
+            "a store keeps the messages without what was recalled onto them"
+        );
+
+        realign_memory_rows(&mut memory, &[ChatMessage::system("s")]);
         assert!(memory.is_none(), "no row left carries a preamble");
     }
 

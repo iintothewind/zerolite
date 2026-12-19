@@ -1322,11 +1322,11 @@ async fn agent_turn_with_sop_reassembly(
 pub(crate) use super::turn::StreamCancelledAfterOutput;
 pub use super::turn::{
     ContextAnchorSink, ContextLimitsResolver, DRAFT_PLACEHOLDER, DraftEvent, LoopKnobs,
-    MaxIterationBehavior, MemoryPreamble, ModelSwitchCallback, ModelSwitchRequested,
-    PROGRESS_MIN_INTERVAL_MS, ProgressEvent, REASONING_FULL_PREFIX, ResolvedAgentExecution,
-    ResolvedIo, ResolvedModelAccess, ResolvedRuntimeKnobs, ServedRoute, ServedRouteSink,
-    SopStepReassembly, StreamDelta, THINKING_STATUS_PREFIX, ToolLoop, ToolLoopCancelled,
-    drain_steering_messages, is_model_switch_requested, is_thinking_status_text,
+    MaxIterationBehavior, MemoryPreamble, MemoryPreambleRow, ModelSwitchCallback,
+    ModelSwitchRequested, PROGRESS_MIN_INTERVAL_MS, ProgressEvent, REASONING_FULL_PREFIX,
+    ResolvedAgentExecution, ResolvedIo, ResolvedModelAccess, ResolvedRuntimeKnobs, ServedRoute,
+    ServedRouteSink, SopStepReassembly, StreamDelta, THINKING_STATUS_PREFIX, ToolLoop,
+    ToolLoopCancelled, drain_steering_messages, is_model_switch_requested, is_thinking_status_text,
     is_tool_loop_cancelled, run_tool_call_loop, scrub_credentials, thinking_status_label_round,
     thinking_status_round, thinking_status_text,
 };
@@ -2764,6 +2764,11 @@ pub async fn run_with_capability_source(
                 } else {
                     (vec![ChatMessage::system(&system_prompt)], false)
                 };
+            // The recalled-memory preambles on rows of `history`: the loop
+            // follows them through its trims and recalls nothing the
+            // conversation already carries. They are request context, so
+            // the session file is written without them.
+            let mut interactive_memory: Option<MemoryPreamble> = None;
             let mut image_cache = zeroclaw_providers::multimodal::LocalImageCache::new();
             let mut provider_image_state = crate::agent::turn::ProviderImageState::default();
 
@@ -2834,6 +2839,7 @@ pub async fn run_with_capability_source(
 
                         history.clear();
                         history.push(ChatMessage::system(&system_prompt));
+                        interactive_memory = None;
                         image_cache = zeroclaw_providers::multimodal::LocalImageCache::new();
                         provider_image_state = crate::agent::turn::ProviderImageState::default();
                         history_has_trim_breadcrumb = false;
@@ -3188,7 +3194,7 @@ pub async fn run_with_capability_source(
                                 history: &mut history,
                                 history_has_trim_breadcrumb:
                                     &mut history_has_trim_breadcrumb,
-                                injected_memory_preamble: &mut None,
+                                injected_memory_preamble: &mut interactive_memory,
                                 prefix_tracker: None,
                                 channel_name,
                                 channel_reply_target: None,
@@ -3329,6 +3335,10 @@ pub async fn run_with_capability_source(
                                             crumb_present_before_recovery,
                                         );
                                     history = trimmed;
+                                    super::turn::realign_memory_rows(
+                                        &mut interactive_memory,
+                                        &history,
+                                    );
                                     {
                                         let __zc_trim_span = ::zeroclaw_log::info_span!(
                                             target: "zeroclaw_log_internal_scope",
@@ -3356,6 +3366,7 @@ pub async fn run_with_capability_source(
                                     continue;
                                 }
                                 history = result.history;
+                                super::turn::realign_memory_rows(&mut interactive_memory, &history);
                                 let system_floor =
                                     crate::agent::history::estimate_system_floor_tokens(&history);
                                 let floor_exceeds_budget = system_floor >= recovery_budget;
@@ -3487,7 +3498,7 @@ pub async fn run_with_capability_source(
                 if let Some(path) = session_state_file.as_deref() {
                     save_interactive_session_history_with_crumb(
                         path,
-                        &history,
+                        &super::turn::without_memory_preambles(&interactive_memory, &history),
                         history_has_trim_breadcrumb,
                     )?;
                 }

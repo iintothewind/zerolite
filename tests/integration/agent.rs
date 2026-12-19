@@ -314,16 +314,17 @@ async fn e2e_multi_turn_with_memory_enrichment() {
     assert!(req1_user.content.contains("project: zeroclaw"));
     assert!(req1_user.content.ends_with("first question"));
 
-    // Turn 2: only the CURRENT turn's user message is enriched. The
-    // engine injects per turn onto the outgoing request; earlier user
-    // messages stay clean in history (no stale-block accumulation).
+    // Turn 2 repeats turn 1's request byte for byte, so the first user
+    // message still carries the block it was sent with: a provider's
+    // prompt cache serves a request only as far as it repeats the one
+    // before (prompt-cache-prefix.md R4). The memory the conversation
+    // already carries is not recalled again onto the second message.
     let req2_users: Vec<&ChatMessage> = requests[1].iter().filter(|m| m.role == "user").collect();
     assert_eq!(req2_users.len(), 2, "Request 2 should have 2 user messages");
 
-    assert!(!req2_users[0].content.contains("[Memory context]"));
-    assert!(req2_users[0].content.ends_with("first question"));
+    assert_eq!(req2_users[0].content, req1_user.content);
 
-    assert!(req2_users[1].content.contains("[Memory context]"));
+    assert!(!req2_users[1].content.contains("[Memory context]"));
     assert!(req2_users[1].content.ends_with("second question"));
 
     // Assistant response from turn 1 preserved
