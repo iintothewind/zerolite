@@ -6903,7 +6903,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         });
     }
 
-    /// `gateway.conversation_context_idle_hours = 0` keeps no context: every
+    /// `conversation_context.idle_hours = 0` keeps no context: every
     /// new socket is restored from the store.
     #[test]
     fn with_no_idle_time_nothing_is_kept_between_sockets() {

@@ -335,6 +335,13 @@ pub struct Config {
     #[group = "Agent"]
     pub pacing: PacingConfig,
 
+    /// What a conversation keeps in memory between its turns so that each
+    /// request repeats the one before it (`[conversation_context]`).
+    #[serde(default)]
+    #[nested]
+    #[group = "Agent"]
+    pub conversation_context: ConversationContextConfig,
+
     /// Skills loading and community repository behavior (`[skills]`).
     #[serde(default)]
     #[nested]
@@ -7363,6 +7370,52 @@ fn default_max_system_prompt_chars() -> usize {
 
 // ── Pacing ────────────────────────────────────────────────────────
 
+/// Bounds on the request context kept in memory for conversations
+/// (`[conversation_context]` section).
+///
+/// A provider's prompt cache serves a request only as far as it repeats the
+/// previous one, and a stored transcript cannot rebuild that request: it
+/// does not hold the tool rounds as they were sent or the context a turn
+/// put around its message. So each surface that serves conversations (the
+/// gateway's chat sockets, the core's sessions, each agent's channels)
+/// keeps what a conversation was last sent and continues from it. A
+/// conversation whose context was dropped is rebuilt from its transcript,
+/// which costs it one cache miss. Nothing here is written to disk. Read at
+/// startup.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "conversation_context"]
+pub struct ConversationContextConfig {
+    /// How long a conversation's context is kept after its last use, in
+    /// hours. `0` keeps none. Default: 24.
+    #[serde(default = "default_conversation_context_idle_hours")]
+    pub idle_hours: u32,
+
+    /// Upper bound, in MiB, on the contexts one surface keeps for all its
+    /// conversations together. Over it, the least recently used are
+    /// dropped first. Each surface keeps its own contexts under this
+    /// limit. Default: 128.
+    #[serde(default = "default_conversation_context_max_mb")]
+    pub max_mb: u32,
+}
+
+fn default_conversation_context_idle_hours() -> u32 {
+    24
+}
+
+fn default_conversation_context_max_mb() -> u32 {
+    128
+}
+
+impl Default for ConversationContextConfig {
+    fn default() -> Self {
+        Self {
+            idle_hours: default_conversation_context_idle_hours(),
+            max_mb: default_conversation_context_max_mb(),
+        }
+    }
+}
+
 /// Pacing controls for slow/local LLM workloads (`[pacing]` section).
 ///
 /// All fields are optional and default to values that preserve existing
@@ -8490,25 +8543,6 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub session_ttl_hours: u32,
 
-    /// How long the gateway keeps a chat conversation's request context in
-    /// memory after its last use, in hours. A new connection to the
-    /// conversation (a page reload, a client restart) starts from it, so
-    /// its first request repeats the previous one and the provider's prompt
-    /// cache still applies; without it the connection is restored from the
-    /// stored transcript, which costs that conversation one cache miss.
-    /// `0` keeps none. Never written to disk. Read when the gateway starts.
-    /// The core applies the same limit to the sessions it retires from
-    /// memory and restores later. Default: 24.
-    #[serde(default = "default_gateway_conversation_context_idle_hours")]
-    pub conversation_context_idle_hours: u32,
-
-    /// Upper bound, in MiB, on the request contexts kept in memory for all
-    /// conversations together. Over it, the least recently used are
-    /// dropped first. Read when the gateway starts. The gateway and the
-    /// core each keep their own contexts under this limit. Default: 128.
-    #[serde(default = "default_gateway_conversation_context_max_mb")]
-    pub conversation_context_max_mb: u32,
-
     /// Send WebSocket ping frames every N seconds to keep dashboard chat
     /// connections alive. Range:
     /// `0..=GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS`. 0 = disabled. Default: 30.
@@ -8603,14 +8637,6 @@ fn default_gateway_websocket_ping_interval_secs() -> u64 {
     30
 }
 
-fn default_gateway_conversation_context_idle_hours() -> u32 {
-    24
-}
-
-fn default_gateway_conversation_context_max_mb() -> u32 {
-    128
-}
-
 fn default_gateway_host() -> String {
     "127.0.0.1".into()
 }
@@ -8671,8 +8697,6 @@ impl Default for GatewayConfig {
             idempotency_max_keys: default_gateway_idempotency_max_keys(),
             session_persistence: true,
             session_ttl_hours: 0,
-            conversation_context_idle_hours: default_gateway_conversation_context_idle_hours(),
-            conversation_context_max_mb: default_gateway_conversation_context_max_mb(),
             websocket_ping_interval_secs: default_gateway_websocket_ping_interval_secs(),
             voice_silence_timeout_secs: default_voice_silence_timeout_secs(),
             pairing_code: PairingCodePolicy::default(),
@@ -22858,6 +22882,7 @@ impl Default for Config {
             scheduler: SchedulerConfig::default(),
             eval: crate::scattered_types::EvalHarnessConfig::default(),
             pacing: PacingConfig::default(),
+            conversation_context: ConversationContextConfig::default(),
             skills: SkillsConfig::default(),
             pipeline: PipelineConfig::default(),
             heartbeat: HeartbeatConfig::default(),
@@ -37076,6 +37101,7 @@ auto_save = true
             google_workspace: GoogleWorkspaceConfig::default(),
             proxy: ProxyConfig::default(),
             pacing: PacingConfig::default(),
+            conversation_context: ConversationContextConfig::default(),
             cost: CostConfig::default(),
             peripherals: PeripheralsConfig::default(),
             delegate: DelegateToolConfig::default(),
@@ -38530,6 +38556,7 @@ default_temperature = 0.7
             google_workspace: GoogleWorkspaceConfig::default(),
             proxy: ProxyConfig::default(),
             pacing: PacingConfig::default(),
+            conversation_context: ConversationContextConfig::default(),
             cost: CostConfig::default(),
             peripherals: PeripheralsConfig::default(),
             delegate: DelegateToolConfig::default(),
@@ -40278,8 +40305,6 @@ allowed_numbers = ["+1", "+2"]
             idempotency_max_keys: 4096,
             session_persistence: true,
             session_ttl_hours: 0,
-            conversation_context_idle_hours: 6,
-            conversation_context_max_mb: 32,
             websocket_ping_interval_secs: 30,
             voice_silence_timeout_secs: 15,
             pairing_code: PairingCodePolicy::default(),
@@ -40297,8 +40322,6 @@ allowed_numbers = ["+1", "+2"]
         assert!(parsed.require_pairing);
         assert!(parsed.session_persistence);
         assert_eq!(parsed.session_ttl_hours, 0);
-        assert_eq!(parsed.conversation_context_idle_hours, 6);
-        assert_eq!(parsed.conversation_context_max_mb, 32);
         assert!(!parsed.allow_public_bind);
         assert_eq!(parsed.paired_tokens, vec!["zc_test_token"]);
         assert_eq!(parsed.pair_rate_limit_per_minute, 12);
@@ -43494,8 +43517,6 @@ api_token = "tok"
         assert_eq!(g.rate_limit_max_keys, 10_000);
         assert_eq!(g.idempotency_max_keys, 10_000);
         assert_eq!(g.websocket_ping_interval_secs, 30);
-        assert_eq!(g.conversation_context_idle_hours, 24);
-        assert_eq!(g.conversation_context_max_mb, 128);
     }
 
     // ── Peripherals config ───────────────────────────────────────

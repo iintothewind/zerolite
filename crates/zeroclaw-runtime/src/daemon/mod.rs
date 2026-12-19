@@ -1025,8 +1025,8 @@ pub async fn run_with_authority(
             SessionStore::new(64, session_queue.clone()).with_conversation_contexts(
                 std::sync::Arc::new(
                     crate::agent::conversation_context::ConversationContexts::configured(
-                        config.gateway.conversation_context_idle_hours,
-                        config.gateway.conversation_context_max_mb,
+                        config.conversation_context.idle_hours,
+                        config.conversation_context.max_mb,
                     ),
                 ),
             ),

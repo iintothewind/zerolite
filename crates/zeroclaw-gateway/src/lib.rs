@@ -2654,8 +2654,8 @@ pub async fn run_gateway_with_plugin_webhooks(
         session_backend,
         conversation_contexts: Arc::new(
             zeroclaw_runtime::agent::conversation_context::ConversationContexts::configured(
-                config.gateway.conversation_context_idle_hours,
-                config.gateway.conversation_context_max_mb,
+                config.conversation_context.idle_hours,
+                config.conversation_context.max_mb,
             ),
         ),
         session_queue: Arc::new(session_queue::SessionActorQueue::new(8, 30, 600)),
