@@ -74,7 +74,7 @@ impl ::zeroclaw_api::attribution::Attributable for AgentAttribution<'_> {
     }
 }
 
-pub use agent::{Agent, AgentBuilder, ShakeReport, TurnEvent};
+pub use agent::{Agent, AgentBuilder, HistoryReconciled, ShakeReport, TurnEvent};
 pub use loop_::{
     AgentCapabilitySource, process_message, process_message_with_capabilities,
     process_message_with_live_config, run, run_with_capabilities, run_with_capability_source,

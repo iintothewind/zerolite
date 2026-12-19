@@ -269,6 +269,20 @@ impl<S: KeptContext> ConversationContexts<S> {
         Some(snapshot)
     }
 
+    /// The conversation's kept state whatever state of the store it was
+    /// stored for: for a surface that checks it against the store itself,
+    /// message by message, and keeps what the two share.
+    #[must_use]
+    pub fn latest_snapshot(&self, conversation: &str) -> Option<Arc<S>> {
+        let now = Instant::now();
+        let mut entries = self.entries.lock();
+        entries.retain(|_, entry| now.duration_since(entry.last_used) < self.idle_ttl);
+        let entry = entries.get_mut(conversation)?;
+        let snapshot = Arc::clone(&entry.snapshot.as_ref()?.snapshot);
+        entry.last_used = now;
+        Some(snapshot)
+    }
+
     /// Drop the conversation's kept state and leave its request record: the
     /// state no longer describes what the next request will be built from.
     pub fn drop_snapshot(&self, conversation: &str) {

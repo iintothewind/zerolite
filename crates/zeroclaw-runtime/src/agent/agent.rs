@@ -567,6 +567,17 @@ async fn forward_history_trim_notice(
     }
 }
 
+/// What [`Agent::keep_history_shared_with`] did to the history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryReconciled {
+    /// Leading messages left as they were, the system prompt included.
+    pub kept: usize,
+    /// Messages removed behind them.
+    pub dropped: usize,
+    /// Transcript rows appended in their place.
+    pub appended: usize,
+}
+
 /// What [`Agent::shake_history`] removed, with the local token estimate of
 /// the history before and after.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2472,6 +2483,86 @@ impl Agent {
             }
         }
         Ok(changed)
+    }
+
+    /// Bring this agent's history in line with `transcript`, the chat rows a
+    /// store holds for the conversation, keeping everything the two share.
+    ///
+    /// The history is kept up to the first turn whose chat messages are not
+    /// the transcript's (a turn someone deleted, a turn the store never
+    /// got), tool rounds and recalled-memory preambles included; from there
+    /// on it is the transcript's rows. Afterwards the history's chat
+    /// messages are exactly `transcript`, so the store stays the authority,
+    /// and a request built from it repeats the last one as far as the
+    /// conversation itself still does.
+    ///
+    /// `None`, and nothing changed, when the two disagree on whether the
+    /// history opens with a trim breadcrumb: the caller rebuilds instead.
+    pub fn keep_history_shared_with(
+        &mut self,
+        transcript: &[ChatMessage],
+        transcript_has_breadcrumb: bool,
+    ) -> Option<HistoryReconciled> {
+        if self.history_has_trim_breadcrumb != transcript_has_breadcrumb {
+            return None;
+        }
+        let mut breadcrumb_ahead = self.history_has_trim_breadcrumb;
+        let mut matched = 0usize;
+        // Where the turn being matched began: its position here and in the
+        // transcript.
+        let mut turn_start: Option<(usize, usize)> = None;
+        let mut first_row: Option<usize> = None;
+        let mut cut: Option<(usize, usize)> = None;
+        for (position, message) in self.history.iter().enumerate() {
+            let ConversationMessage::Chat(chat) = message else {
+                continue;
+            };
+            if chat.role == "system" {
+                continue;
+            }
+            if std::mem::take(&mut breadcrumb_ahead) {
+                continue;
+            }
+            first_row.get_or_insert(position);
+            let same = transcript
+                .get(matched)
+                .is_some_and(|row| row.role == chat.role && row.content == chat.content);
+            if !same {
+                cut = Some(if chat.role == "user" {
+                    (position, matched)
+                } else {
+                    // Mid-turn: the whole turn goes, its tool rounds too.
+                    turn_start.unwrap_or((first_row.unwrap_or(position), 0))
+                });
+                break;
+            }
+            if chat.role == "user" {
+                turn_start = Some((position, matched));
+            }
+            matched += 1;
+        }
+        let before = self.history.len();
+        let (keep, from) = cut.unwrap_or((before, matched));
+        self.history.truncate(keep);
+        self.memory_overlay.truncate(keep);
+        let appended = &transcript[from.min(transcript.len())..];
+        self.history.extend(
+            appended
+                .iter()
+                .filter(|row| row.role != "system")
+                .cloned()
+                .map(ConversationMessage::Chat),
+        );
+        let report = HistoryReconciled {
+            kept: keep,
+            dropped: before - keep,
+            appended: appended.len(),
+        };
+        if report.dropped > 0 || report.appended > 0 {
+            // The provider measured a history that no longer exists.
+            self.context_anchor = None;
+        }
+        Some(report)
     }
 
     pub fn clear_history(&mut self) {

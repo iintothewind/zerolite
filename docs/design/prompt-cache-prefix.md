@@ -50,8 +50,15 @@
   conversation is: the gateway stamps the kept context with the
   transcript's watermark and uses it only at that watermark; the core
   restores from its store first and takes the kept context only when the
-  restored history is, message for message, the one it was taken from. A
-  context that does not fit is dropped and logged, at the cost of one miss.
+  restored history is, message for message, the one it was taken from.
+  When the gateway's transcript moved past what is held (a turn was
+  deleted, another writer appended rows), the held history is checked
+  against it message by message and kept up to the first turn that no
+  longer agrees (`Agent::keep_history_shared_with`), for the open socket
+  and for the one that opens next: the prefix is lost from where the
+  conversation itself changed, not from its start. A context that cannot
+  be checked (the two sides disagree on the trim breadcrumb) is dropped
+  and logged, at the cost of one miss.
   Nothing of it is written to disk: a process restart costs each
   conversation one miss, by decision (owner, 2026-12-18), because the
   recalled-memory preambles must not enter a persisted history.
@@ -136,7 +143,10 @@
 - **Tests that pin R4/R5:** `agent/prefix_stability_tests.rs` (a request
   extends the previous one through recall, trim, `/shake`, prompt-mode
   tools and a resumed agent); gateway `a_new_socket_on_the_conversation_extends_the_last_request`,
-  `a_new_socket_restores_from_the_store_once_the_transcript_moved`,
+  `a_new_socket_keeps_the_context_the_transcript_still_agrees_with`,
+  `a_deleted_turn_keeps_the_context_before_it_on_the_open_socket`,
+  `a_deleted_turn_keeps_the_context_before_it_for_the_next_socket`,
+  `conversations_used_in_turn_each_extend_their_own_last_request`,
   `a_detached_turn_leaves_its_context_to_the_sockets_after_it`,
   `a_shake_holds_for_the_socket_that_opens_next`,
   `with_no_idle_time_nothing_is_kept_between_sockets`; core

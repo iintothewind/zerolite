@@ -860,3 +860,122 @@ async fn resuming_replaces_the_history_and_keeps_the_agents_own_system_prompt() 
         assert_extends(before.last().unwrap(), after.last().unwrap());
     }
 }
+
+/// The chat rows a store would hold for the agent's history.
+fn stored_rows(agent: &Agent) -> Vec<ChatMessage> {
+    zeroclaw_providers::durable_chat_messages(&agent.history)
+}
+
+/// A store that lost the newest turn: the history keeps every turn before
+/// it as it was sent, tool round and recalled memory included, so the next
+/// request repeats the one sent before the deleted turn.
+#[tokio::test]
+async fn a_turn_the_store_dropped_costs_the_prefix_only_from_that_turn() {
+    let mut fx = fixture(
+        facts(),
+        vec![
+            tool_call("c1"),
+            text("the probe says ok"),
+            text("second reply"),
+            text("third reply"),
+            text("fourth reply"),
+        ],
+    );
+    fx.agent.turn("how do we deploy").await.unwrap();
+    fx.agent.turn("second").await.unwrap();
+    let before_deleted = fx.requests.lock().last().unwrap().clone();
+    fx.agent.turn("third").await.unwrap();
+
+    let mut transcript = stored_rows(&fx.agent);
+    transcript.truncate(transcript.len() - 2);
+    let report = fx
+        .agent
+        .keep_history_shared_with(&transcript, false)
+        .expect("no breadcrumb on either side");
+    assert_eq!((report.dropped, report.appended), (2, 0));
+    assert_eq!(read(&stored_rows(&fx.agent)), read(&transcript));
+
+    fx.agent.turn("fourth").await.unwrap();
+    let after = fx.requests.lock().last().unwrap().clone();
+    assert_extends(&before_deleted, &after);
+    assert!(
+        !after
+            .iter()
+            .any(|message| message.content.ends_with("third"))
+    );
+    assert_history_holds_no_preamble(&fx.agent);
+}
+
+/// A turn deleted from the middle: everything before it stays as sent, and
+/// the turns after it come back from the store, as the store holds them.
+#[tokio::test]
+async fn a_turn_dropped_from_the_middle_is_cut_with_its_tool_round() {
+    let mut fx = fixture(
+        facts(),
+        vec![
+            text("first reply"),
+            tool_call("c1"),
+            text("the probe says ok"),
+            text("third reply"),
+        ],
+    );
+    fx.agent.turn("first").await.unwrap();
+    let first_len = fx.agent.history.len();
+    fx.agent.turn("how do we deploy").await.unwrap();
+    fx.agent.turn("third").await.unwrap();
+
+    let mut transcript = stored_rows(&fx.agent);
+    transcript.drain(2..4);
+    let report = fx
+        .agent
+        .keep_history_shared_with(&transcript, false)
+        .expect("no breadcrumb on either side");
+    assert_eq!(report.kept, first_len);
+    assert_eq!(report.appended, 2);
+    assert_eq!(read(&stored_rows(&fx.agent)), read(&transcript));
+    assert!(
+        fx.agent
+            .history
+            .iter()
+            .all(|message| matches!(message, ConversationMessage::Chat(_))),
+        "the deleted turn took its tool round with it"
+    );
+}
+
+/// Rows the store gained are appended; a history that already is the
+/// transcript is left alone; sides that disagree on the breadcrumb are not
+/// reconciled.
+#[tokio::test]
+async fn a_history_the_transcript_extends_is_kept_whole() {
+    let mut fx = fixture(facts(), vec![text("first reply")]);
+    fx.agent.turn("first").await.unwrap();
+    let len = fx.agent.history.len();
+
+    let mut transcript = stored_rows(&fx.agent);
+    let same = fx
+        .agent
+        .keep_history_shared_with(&transcript, false)
+        .unwrap();
+    assert_eq!((same.kept, same.dropped, same.appended), (len, 0, 0));
+
+    transcript.push(ChatMessage::user("appended by another writer"));
+    transcript.push(ChatMessage::assistant("and answered"));
+    let grown = fx
+        .agent
+        .keep_history_shared_with(&transcript, false)
+        .unwrap();
+    assert_eq!((grown.kept, grown.dropped, grown.appended), (len, 0, 2));
+    assert_eq!(read(&stored_rows(&fx.agent)), read(&transcript));
+
+    assert!(
+        fx.agent
+            .keep_history_shared_with(&transcript, true)
+            .is_none()
+    );
+}
+
+fn read(rows: &[ChatMessage]) -> Vec<(&str, &str)> {
+    rows.iter()
+        .map(|row| (row.role.as_str(), row.content.as_str()))
+        .collect()
+}
