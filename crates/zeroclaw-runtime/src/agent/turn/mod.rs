@@ -1454,8 +1454,9 @@ async fn enforce_reported_budget(
             trim_budget,
             &result,
         );
+        let omitted = result.dropped_turns > 0;
         let mut trimmed = result.history;
-        crate::agent::history_trim::insert_breadcrumb_deduped(&mut trimmed, taken_had_crumb);
+        crate::agent::history_trim::place_breadcrumb(&mut trimmed, taken_had_crumb, omitted);
         *crumb_present = true;
         // The crumb is part of the population that will actually be
         // dispatched next, so the reported post-trim size must include it —
@@ -2655,7 +2656,6 @@ async fn run_tool_call_loop_impl<'a>(
         // Snapshot the post-hook request so trimming can preserve its
         // mutations to retained messages rather than discarding them.
         let post_hook_snapshot = provider_request_messages.clone();
-        let post_hook_had_crumb = crumb_before;
         // `origin[i]` is the pre-trim position of the current durable row `i`
         // (`usize::MAX` for a breadcrumb the trim inserted). A strip removes
         // non-contiguous rows, so the rebuild below keys on this map rather
@@ -2735,10 +2735,10 @@ async fn run_tool_call_loop_impl<'a>(
                 // If the durable trim inserted a fresh breadcrumb, mirror it
                 // in the post-hook request so the dispatched population
                 // matches the persisted history.
-                if !post_hook_had_crumb && turn_state.crumb_present {
-                    crate::agent::history_trim::insert_breadcrumb_deduped(
+                if turn_state.crumb_present {
+                    crate::agent::history_trim::mirror_breadcrumb(
+                        turn_state.history,
                         &mut trimmed_post_hook,
-                        false,
                     );
                 }
                 // Re-append the hook's transient suffix and re-apply prompt

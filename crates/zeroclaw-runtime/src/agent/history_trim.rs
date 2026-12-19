@@ -429,6 +429,27 @@ pub fn place_breadcrumb(
     true
 }
 
+/// Give `into` the breadcrumb `from` holds, word for word: inserted after
+/// the leading system messages, or written over the one already there. A
+/// request built beside the history carries the history's own breadcrumb,
+/// never a second rendering of it.
+pub fn mirror_breadcrumb(from: &[ChatMessage], into: &mut Vec<ChatMessage>) {
+    let at = from.iter().take_while(|m| is_system(m)).count();
+    let Some(crumb) = from
+        .get(at)
+        .filter(|m| m.role == "user" && is_trim_breadcrumb(&m.content))
+    else {
+        return;
+    };
+    let system_count = into.iter().take_while(|m| is_system(m)).count();
+    match into.get_mut(system_count) {
+        Some(existing) if existing.role == "user" && is_trim_breadcrumb(&existing.content) => {
+            existing.content.clone_from(&crumb.content);
+        }
+        _ => into.insert(system_count, crumb.clone()),
+    }
+}
+
 // ── Budget-cascade primitives (one budget: trigger and fit target) ───────
 
 /// The provider-measured size of a message population, pinned to the exact

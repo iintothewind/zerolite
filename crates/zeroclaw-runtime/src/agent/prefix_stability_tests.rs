@@ -1083,7 +1083,18 @@ async fn a_trim_keeps_every_turn_when_dropping_tool_rounds_is_enough() {
         )),
         "no turn was dropped by the turns that followed"
     );
-    for index in requests_before + 1..requests.len() {
+    // From the request the trim rewrote onward, each request extends the
+    // one before: the breadcrumb the trim left is the one that stays.
+    let trimmed_at = requests
+        .iter()
+        .position(|request| {
+            request
+                .get(1)
+                .is_some_and(|m| crate::agent::history_trim::is_trim_breadcrumb(&m.content))
+        })
+        .expect("a request carries the breadcrumb");
+    assert!(trimmed_at < requests_before);
+    for index in trimmed_at + 1..requests.len() {
         assert_extends(&requests[index - 1], &requests[index]);
     }
 }
