@@ -140,6 +140,15 @@ impl MemoryOverlay {
         self.entries.clear();
     }
 
+    /// Whether a preamble on a message at `start` or later ends with
+    /// `suffix`: what a cut at `start` is about to take with it.
+    #[must_use]
+    pub fn holds_suffix_from(&self, start: usize, suffix: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.index >= start && entry.preamble.ends_with(suffix))
+    }
+
     /// The history was cut at `start`: every message from there on is gone.
     pub fn truncate(&mut self, start: usize) {
         self.entries.retain(|entry| entry.index < start);

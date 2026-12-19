@@ -2543,6 +2543,14 @@ impl Agent {
         }
         let before = self.history.len();
         let (keep, from) = cut.unwrap_or((before, matched));
+        // A `/shake` note delivered on a turn that is cut goes with it, and
+        // the tool rounds it spoke of are still gone: it is owed again.
+        if self
+            .memory_overlay
+            .holds_suffix_from(keep, &crate::agent::history_trim::shake_note_text())
+        {
+            self.shake_note_pending = true;
+        }
         self.history.truncate(keep);
         self.memory_overlay.truncate(keep);
         let appended = &transcript[from.min(transcript.len())..];

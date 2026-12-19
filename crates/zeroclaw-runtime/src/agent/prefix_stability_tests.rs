@@ -1086,3 +1086,46 @@ async fn a_trim_keeps_every_turn_when_dropping_tool_rounds_is_enough() {
         assert_extends(&requests[index - 1], &requests[index]);
     }
 }
+
+/// The note a `/shake` owes is delivered on the next message. If that turn
+/// is then deleted, the note went with it while the tool rounds are still
+/// gone: the message after it carries the note again.
+#[tokio::test]
+async fn a_shake_note_on_a_deleted_turn_is_owed_again() {
+    let mut fx = fixture(
+        Arc::new(KeywordMemory::default()),
+        vec![
+            tool_call("c1"),
+            text("the probe says ok"),
+            text("told once"),
+            text("told again"),
+        ],
+    );
+    fx.agent.turn("run the probe").await.unwrap();
+    assert!(fx.agent.shake_history().removed > 0);
+    let note = crate::agent::history_trim::shake_note_text();
+
+    fx.agent
+        .turn("is the tool output still there")
+        .await
+        .unwrap();
+    let told = fx.requests.lock().last().unwrap().clone();
+    assert!(told.last().unwrap().content.starts_with(note.as_str()));
+    assert!(!fx.agent.shake_note_pending());
+
+    let mut transcript = stored_rows(&fx.agent);
+    transcript.truncate(transcript.len() - 2);
+    fx.agent
+        .keep_history_shared_with(&transcript, false)
+        .unwrap();
+    assert!(fx.agent.shake_note_pending(), "the note went with the turn");
+
+    fx.agent.turn("is it still there").await.unwrap();
+    let again = fx.requests.lock().last().unwrap().clone();
+    assert!(
+        again.last().unwrap().content.starts_with(note.as_str()),
+        "the next message tells the model again: {}",
+        again.last().unwrap().content
+    );
+    assert!(!fx.agent.shake_note_pending());
+}
