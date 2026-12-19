@@ -241,8 +241,17 @@ recoverable text (`history-trim-breadcrumb-recoverable`) tells the model the
 turns are archived and names those tools; the gateway selects it with
 `history_trim::scope_trim_archive_recoverable` around the turn and on restore.
 Channels and RPC Chat delete trimmed rows (`replace_conversation_state`), so
-they keep the plain text. Both texts say that earlier turns were omitted or
-kept without their tool calls and results, since a trim may do either.
+they keep the plain text. Each has two wordings, chosen by what the trim did
+(`place_breadcrumb`): one that removed tool rounds only says that no turn was
+omitted (`history-trim-breadcrumb-stripped*`), and is replaced in place once a
+turn is dropped; the other says turns were omitted. A single wording for both
+left the model guessing at questions it could not see (seen live). All of
+them say that the earlier answers came from real tool runs and that a request
+needing a tool must run it: with the tool rounds gone, the history reads as
+questions answered without tools, and a model imitates that. A request built
+beside the history copies the history's breadcrumb (`mirror_breadcrumb`),
+never renders its own. A restore from a store that records only that a
+breadcrumb exists uses the turns-omitted wording.
 Detection matches either text, and the two texts written before 1.4.6
 (stores that keep the crumb as a row still hold them), so an existing crumb is
 never rewritten into the other wording. The crumb sits right after the system
