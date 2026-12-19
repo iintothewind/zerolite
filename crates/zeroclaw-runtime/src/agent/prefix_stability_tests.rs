@@ -979,3 +979,110 @@ fn read(rows: &[ChatMessage]) -> Vec<(&str, &str)> {
         .map(|row| (row.role.as_str(), row.content.as_str()))
         .collect()
 }
+
+/// A tool call whose arguments carry `padding`: the tool round is the bulk
+/// of its turn, as tool output is of a real one.
+fn bulky_tool_call(id: &str, padding: &str) -> zeroclaw_providers::ChatResponse {
+    zeroclaw_providers::ChatResponse {
+        text: Some(String::new()),
+        tool_calls: vec![zeroclaw_providers::ToolCall {
+            id: id.into(),
+            name: "probe".into(),
+            arguments: format!("{{\"pad\":\"{padding}\"}}"),
+            extra_content: None,
+        }],
+        usage: None,
+        reasoning_content: None,
+    }
+}
+
+/// A conversation whose size is its tool rounds crosses the budget with more
+/// turns than `keep_recent_turns`. The trim removes the tool rounds of the
+/// earlier turns and keeps every turn's messages; the breadcrumb says so; and
+/// the request after the trim extends the trimmed one again.
+#[tokio::test]
+async fn a_trim_keeps_every_turn_when_dropping_tool_rounds_is_enough() {
+    const WINDOW: usize = 40_000;
+    let mut resolved = zeroclaw_config::schema::ResolvedRuntime {
+        model_context_window: WINDOW,
+        ..Default::default()
+    };
+    resolved.context.trim_threshold_percent = 30;
+    resolved.context.keep_recent_turns = Some(3);
+
+    let padding = "x".repeat(6_000);
+    let replies = (0..30)
+        .flat_map(|turn| {
+            [
+                bulky_tool_call(&format!("c{turn}"), &padding),
+                text(&format!("answer {turn}")),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let mut fx = fixture_with(
+        Arc::new(KeywordMemory::default()),
+        replies,
+        Tools::Native,
+        resolved,
+    );
+
+    let mut turn = 0usize;
+    while !fx.agent.history_has_trim_breadcrumb {
+        assert!(turn < 30, "the budget must be crossed within thirty turns");
+        fx.agent.turn(&format!("question {turn}")).await.unwrap();
+        turn += 1;
+    }
+    assert!(
+        turn > 4,
+        "more turns than keep_recent_turns were sent: {turn}"
+    );
+
+    // Every question and every answer is still there.
+    let chat: Vec<&str> = fx
+        .agent
+        .history
+        .iter()
+        .filter_map(|message| match message {
+            ConversationMessage::Chat(chat) if chat.role != "system" => Some(chat.content.as_str()),
+            _ => None,
+        })
+        .collect();
+    for sent in 0..turn {
+        assert!(
+            chat.contains(&format!("question {sent}").as_str()),
+            "question {sent} is kept"
+        );
+        assert!(
+            chat.contains(&format!("answer {sent}").as_str()),
+            "answer {sent} is kept"
+        );
+    }
+    assert!(
+        crate::agent::history_trim::is_trim_breadcrumb(chat[0]) && chat[0].contains("tool calls"),
+        "the breadcrumb tells the model its tool output went: {}",
+        chat[0]
+    );
+    // Only the turn that was running kept its tool round.
+    let tool_rounds = fx
+        .agent
+        .history
+        .iter()
+        .filter(|message| matches!(message, ConversationMessage::AssistantToolCalls { .. }))
+        .count();
+    assert!(tool_rounds <= 1, "{tool_rounds} tool rounds left");
+
+    let requests_before = fx.requests.lock().len();
+    fx.agent.turn("one more").await.unwrap();
+    fx.agent.turn("and another").await.unwrap();
+    let requests = fx.requests.lock().clone();
+    assert!(
+        fx.agent.history.iter().any(|message| matches!(
+            message,
+            ConversationMessage::Chat(chat) if chat.role == "user" && chat.content == "question 0"
+        )),
+        "no turn was dropped by the turns that followed"
+    );
+    for index in requests_before + 1..requests.len() {
+        assert_extends(&requests[index - 1], &requests[index]);
+    }
+}

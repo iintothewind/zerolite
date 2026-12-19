@@ -1289,14 +1289,12 @@ fn record_dispatch_trim(
 /// One step of the trim action, applied to the durable history.
 ///
 /// The action has one shape everywhere (see
-/// [`crate::agent::history_trim::plan_next_chat_trim_step`]): cut to the
-/// newest `keep_recent_turns` whole turns; once at or below that count, strip
-/// the tool rounds of one older turn (oldest first, never the newest turn);
-/// once nothing is left to strip, drop the oldest whole turn. Stage 1 cuts
-/// deep on the first pass — a trim that nibbled one turn per dispatch would
-/// rewrite the provider prefix on every turn and re-prefill it each time —
-/// while the later stages keep the action honest when the cut was not
-/// enough.
+/// [`crate::agent::history_trim::plan_next_chat_trim_step`]): strip the tool
+/// rounds of every turn but the newest, all at once; once there is nothing
+/// left to strip, cut to the newest `keep_recent_turns` whole turns; once at
+/// or below that count, drop the oldest whole turn. The first two stages cut
+/// deep: a trim that nibbled one turn per dispatch would rewrite the
+/// provider prefix on every turn and re-prefill it each time.
 ///
 /// The caller rebuilds and re-measures the *prepared* request between calls:
 /// a raw-history estimate cannot price hook output, multimodal expansion or

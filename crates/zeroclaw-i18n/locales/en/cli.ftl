@@ -1408,8 +1408,8 @@ turn-execution-tree-budget-reached = *Turn stopped: exhausted the execution-tree
 turn-context-window-exceeded-error = This request exceeds the selected model's context window. Reduce the request or enabled tools, or choose a model with a larger context window.
 # Breadcrumb injected into history where older turns were dropped to fit the
 # context budget; user-visible across channels, WS, RPC, ACP.
-history-trim-breadcrumb = [earlier turns omitted to fit the context window]
-history-trim-breadcrumb-recoverable = [earlier turns omitted to fit the context window; they are archived, not lost: find them with session_search, then read around a hit with sessions_history (around_message_id)]
+history-trim-breadcrumb = [to fit the context window, earlier turns were omitted, or kept without their tool calls and tool results; your answers that are kept stand, their tool output does not. Run a tool again if you need its output]
+history-trim-breadcrumb-recoverable = [to fit the context window, earlier turns were omitted, or kept without their tool calls and tool results; your answers that are kept stand, their tool output does not. All of it is archived, not lost: find it with session_search, then read around a hit with sessions_history (around_message_id, include_tools), or run a tool again]
 history-shake-note = [the operator removed the tool calls and tool results above from this conversation's context to save space; your answers are kept, their tool output is not. Run a tool again if you need its output]
 history-shake-note-recoverable = [the operator removed the tool calls and tool results above from this conversation's context to save space; your answers are kept, their tool output is not. It is archived, not lost: find it with session_search, then read around a hit with sessions_history (around_message_id, include_tools), or run the tool again]
 # Reason carried on every history_trimmed event (WS, SSE, ACP).

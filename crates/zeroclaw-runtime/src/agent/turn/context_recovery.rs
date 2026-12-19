@@ -116,8 +116,8 @@ pub(crate) async fn try_recover_context_overflow(
         // A rejection is evidence the local estimate cannot see (an image's
         // real cost, one-time tool schemas), so the action takes at least one
         // step even when the estimate says the history already fits: the
-        // keep-N cut, else the oldest older-turn tool-round strip, else one
-        // whole-turn drop. The retry is then strictly smaller than the request
+        // strip of the older turns' tool rounds, else the keep-N cut, else
+        // one whole-turn drop. The retry is then strictly smaller than the request
         // the provider just refused, and the same budget still caps how much
         // survives.
         let result = crate::agent::history_trim::trim_to_fit_with_crumb(

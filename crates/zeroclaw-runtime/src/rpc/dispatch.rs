@@ -39029,12 +39029,8 @@ mod tests {
 
         // The limit counts complete turns: keeping one turn retains the
         // newest exchange and drops the older tool-bearing turn whole.
-        let active = crate::agent::history_trim::trim_conversation_to_fit(
-            durable.clone(),
-            1,
-            usize::MAX,
-            usize::MAX,
-        );
+        let active =
+            crate::agent::history_trim::trim_conversation_to_fit(durable.clone(), 1, 0, usize::MAX);
         assert!(active.trimmed);
         assert!(!active.history.iter().any(|message| matches!(
             message,

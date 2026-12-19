@@ -28,11 +28,10 @@ upstream's. Nine reasons; a change that cannot answer them has not made its case
   (`context-meter.md` R5). A reported/estimated ratio is never multiplied into a
   bound: that carries the estimator's bias into the dispatch upper bound.
 - **R6 — Retention by removing rows, never rewriting.** No row is rewritten or
-  summarized. When the newest `keep_recent_turns` turns still exceed the budget,
-  the tool rounds (assistant tool-call rows and their results) of older retained
-  turns are removed first, oldest turn first, never the newest turn; a stripped
-  turn keeps its user message and final answer. Only then are whole turns
-  dropped. Summarization rewrites the record: it breaks the prefix (R1), inserts
+  summarized. A trim first removes the tool rounds (assistant tool-call rows
+  and their results) of every turn but the newest, all at once; a stripped
+  turn keeps its user message and final answer. Only when that is not enough
+  are whole turns dropped. Summarization rewrites the record: it breaks the prefix (R1), inserts
   model-written text as if it were fact, costs a call, and compounds its errors
   invisibly.
 - **R7 — No context compaction, in any form.** No summarization pass, no
@@ -41,13 +40,21 @@ upstream's. Nine reasons; a change that cannot answer them has not made its case
   adds one is a new subsystem, not a restored default. Vocabulary: a shrinking
   history is a **trim**, its action is **removing rows** (older tool rounds,
   then whole turns), and no `compact_*` name exists for retention.
-- **R8 — One retention semantic: `keep_recent_turns`.** Every trigger runs the
-  same action: keep the newest `keep_recent_turns` whole turns, then strip one
-  older turn's tool rounds at a time, then drop one more whole turn at a time,
-  while the retained set still exceeds the budget. No minimal
-  cut, no per-dispatch nibble, no "shrink to a fraction of the current size"
-  recovery: a minimal cut leaves the population just under the line, so the next
-  turn crosses it again and rewrites the prefix under R1.
+- **R8 — One action, deep at each stage.** Every trigger runs the same
+  action: strip the tool rounds of every turn but the newest, in one step;
+  while the retained set still exceeds the budget, keep the newest
+  `keep_recent_turns` whole turns; then drop one more whole turn at a time,
+  down to the newest. Tool output is the bulk of a context and the first
+  thing a later turn can do without, so the conversation's messages are kept
+  for as long as removing tool output alone fits the budget (owner decision
+  2026-12-18, replacing the 2026-11-30 order that cut to `keep_recent_turns`
+  first and stripped only what was kept). No minimal cut, no per-dispatch
+  nibble, no "shrink to a fraction of the current size" recovery: a minimal
+  cut leaves the population just under the line, so the next turn crosses it
+  again and rewrites the prefix under R1. The strip is not one: it removes
+  all the tool output there is, so a trigger that follows it finds nothing
+  to strip and goes on to the keep-N cut. The worst case is two trims close
+  together, never one per turn.
 - **R9 — One number.** The trim budget is both the trigger and the fit target.
   An "engage here, fit there" pair lets a trim stop above the value that
   triggers the next one, and makes the retained population a function of a
@@ -93,7 +100,7 @@ Divergences, decision by decision (`#N` is the merge-report citation):
 | # | Upstream | ZeroLite | Grounded in |
 |---|---|---|---|
 | 1 | One absolute `context_token_budget` for both trigger and fit | One number, but **derived from the window**: `min(window × percent/100, window − reserve)`; it travels with the model | R2, R3, R9 |
-| 2 | `trim_to_recent_turns(budget)`: keep whatever fits | `keep_recent_turns` **is** the retention; every trigger uses it, including the in-turn guard and recovery | R1, R8 |
+| 2 | `trim_to_recent_turns(budget)`: keep whatever fits | One action at every trigger, the in-turn guard and recovery included: strip the older turns' tool rounds, then `keep_recent_turns`, then one turn at a time | R1, R8 |
 | 3 | Five layered knobs combined by a `min()` chain | One table, `[runtime_profiles.<alias>.context]`, four fields | R3 |
 | 4 | `max_context_tokens = 0` disables proactive trimming | No disable switch; trimming is always on | R4 |
 | 5 | The model window cannot be clamped by the operator | `request_token_ceiling` clamps it, and the clamped window is the meter denominator | honesty of the meter |
@@ -101,7 +108,7 @@ Divergences, decision by decision (`#N` is the merge-report citation):
 | 7 | Ratio-scaled `trim_to_reported_budget`; the proactive trigger sizes from the estimate alone | `ContextCalibration` anchors on the report; only the tail is estimated, and the anchored size feeds trigger and trim | R5 |
 | 8 | An un-fittable floor is a silent no-op | A floor the **model window** cannot take is a hard failure: an error, and no `HistoryTrimmed` | R4 |
 | 9 | `context_compression.*` rewrites history into a summary | Removed entirely | R6, R7, R1 |
-| 10 | Older turns' tool context is collapsed when a request is built (`keep_tool_context_turns`, #11297), so the sent prefix is rewritten every turn | Not taken as a per-request collapse: tool rounds are removed only when a trim fires and the kept turns still exceed the budget, oldest turn first, never the newest (owner decision 2026-11-30); `keep_tool_context_turns` stays the channel-cache switch: it decides which tool rounds the channel transcript holds, not what a conversation with a kept context is sent (`prompt-cache-prefix.md` R6) | R1, R6, R8 |
+| 10 | Older turns' tool context is collapsed when a request is built (`keep_tool_context_turns`, #11297), so the sent prefix is rewritten every turn | Not taken as a per-request collapse: tool rounds are removed only when a trim fires, as its first stage, for every turn but the newest (owner decision 2026-12-18); `keep_tool_context_turns` stays the channel-cache switch: it decides which tool rounds the channel transcript holds, not what a conversation with a kept context is sent (`prompt-cache-prefix.md` R6) | R1, R6, R8 |
 | 11 | Request-time collapse of older turns' tool context plus a ratio-scaled projection of the provider-facing size (#12506) | Not taken: same ground as #10 (the sent prefix stays append-only) and #7 (the calibration anchor, not a ratio, sizes the request); merge 2026-12 | R1, R5, R6 |
 | 12 | The delegated task text is stamped with the current date and time (#12488) | Not taken: the delegate receives the task text only (locked decision "No runtime wall-clock injection"); merge 2026-12 | R1 |
 | 13 | Turn-end summary compaction (#13123) gets an exception row in `crates/zeroclaw-runtime/AGENTS.md` (#13146) | Row not taken; #13123 itself is not upstream yet and would be a new subsystem under R7; merge 2026-12-16 | R6, R7 |
@@ -212,8 +219,8 @@ One trigger (replayed tokens `> trim_budget`) and one action, at every site:
 
 | Stage | Behavior | Stop when |
 |---|---|---|
-| 1. Retention | Keep the newest `keep_recent_turns` whole turns, plus the non-droppable system/tools prefix, in **one cut** | at the configured retention |
-| 2. Strip | Remove one older retained turn's native tool rounds (never the newest turn; prompt-mode turns are skipped), re-measuring between steps | retained ≤ trim_budget, or nothing left to strip |
+| 1. Strip | Remove the native tool rounds of every turn but the newest, in **one step** (prompt-mode turns are skipped). Always taken when a trigger fired and there is something to strip | retained ≤ `trim_budget`: every turn is kept |
+| 2. Retention | Keep the newest `keep_recent_turns` whole turns, plus the non-droppable system/tools prefix, in **one cut**. Taken first when there was nothing to strip | retained ≤ `trim_budget` |
 | 3. Cascade | Drop **one more** whole turn at a time, re-measuring between drops; warn when the keep is below preferred | retained ≤ `trim_budget`, or `kept_turns == 1` |
 | 4. Floor | The floor (system prefix + newest turn) still exceeds the **model window** | hard failure: error only, no `HistoryTrimmed` |
 
@@ -234,7 +241,10 @@ recoverable text (`history-trim-breadcrumb-recoverable`) tells the model the
 turns are archived and names those tools; the gateway selects it with
 `history_trim::scope_trim_archive_recoverable` around the turn and on restore.
 Channels and RPC Chat delete trimmed rows (`replace_conversation_state`), so
-they keep the plain text. Detection matches either text, so an existing crumb is
+they keep the plain text. Both texts say that earlier turns were omitted or
+kept without their tool calls and results, since a trim may do either.
+Detection matches either text, and the two texts written before 1.4.6
+(stores that keep the crumb as a row still hold them), so an existing crumb is
 never rewritten into the other wording. The crumb sits right after the system
 prompt and changes only when a trim fires, which already re-prefills everything
 after the system prompt, so the longer wording adds no cache cost (R1).
@@ -335,8 +345,9 @@ tail past the first divergent message). Cacheable prefix length is logged at
 `DEBUG`, and provider-reported cache hits surface as
 `zeroclaw_tokens_cached_input_total` (labels `model_provider`, `model`) and the
 span attribute `zeroclaw.usage.cached_input_tokens`; providers that do not report
-the field stay at zero. The action's shape is part of this: one cut to
-`keep_recent_turns`, not the smallest cut that clears the budget (R8).
+the field stay at zero. The action's shape is part of this: one strip of
+all older tool rounds, then one cut to `keep_recent_turns`, not the
+smallest cut that clears the budget (R8).
 
 ## Troubleshooting
 
