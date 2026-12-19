@@ -1058,7 +1058,8 @@ async fn a_trim_keeps_every_turn_when_dropping_tool_rounds_is_enough() {
         );
     }
     assert!(
-        crate::agent::history_trim::is_trim_breadcrumb(chat[0]) && chat[0].contains("tool calls"),
+        crate::agent::history_trim::is_trim_breadcrumb(chat[0])
+            && chat[0].contains("No turn was omitted"),
         "the breadcrumb tells the model its tool output went: {}",
         chat[0]
     );

@@ -1807,7 +1807,10 @@ impl Agent {
             self.context_anchor = None;
         }
         if result.trimmed && !result.exceeds_budget {
-            crate::agent::history_trim::insert_conversation_breadcrumb_deduped(&mut result.history);
+            crate::agent::history_trim::place_conversation_breadcrumb(
+                &mut result.history,
+                result.dropped_turns > 0,
+            );
             self.history_has_trim_breadcrumb = true;
             self.history_trim_generation = self.history_trim_generation.wrapping_add(1);
             result.tokens_after = estimate(&result.history);

@@ -1336,8 +1336,11 @@ fn trim_whole_turns_for_dispatch(
                             .count(),
                     );
                 }
-                *crumb_present =
-                    crate::agent::history_trim::insert_breadcrumb_deduped(history, *crumb_present);
+                *crumb_present = crate::agent::history_trim::place_breadcrumb(
+                    history,
+                    *crumb_present,
+                    step.dropped_turns > 0,
+                );
                 outcome = PreDispatchOutcome::Trimmed;
                 removed_rows = step.removed;
             }

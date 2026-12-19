@@ -145,9 +145,10 @@ pub(crate) async fn try_recover_context_overflow(
             *crumb_present = true;
             // Announce compaction only once the trim has actually succeeded.
             send_progress(on_delta, ProgressEvent::CompactingContext).await;
-            crate::agent::history_trim::insert_breadcrumb_deduped(
+            crate::agent::history_trim::place_breadcrumb(
                 &mut recovered_history,
                 has_leading_breadcrumb,
+                dropped_turns > 0,
             );
         }
         *history = recovered_history;

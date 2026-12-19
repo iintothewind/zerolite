@@ -121,11 +121,23 @@ fn archive_recoverable() -> bool {
 /// machinery predicate, and its tests cannot drift apart. `recoverable`
 /// selects the wording that names the session tools holding the dropped turns.
 fn breadcrumb_text_for(recoverable: bool) -> String {
-    crate::i18n::get_required_cli_string(if recoverable {
-        "history-trim-breadcrumb-recoverable"
-    } else {
-        "history-trim-breadcrumb"
+    breadcrumb_text(recoverable, true)
+}
+
+/// The breadcrumb says what the trim did. `omitted`: whole turns went.
+/// Otherwise only tool rounds went and every turn is still there, and the
+/// text says so, so the model does not guess at questions it cannot see.
+fn breadcrumb_text(recoverable: bool, omitted: bool) -> String {
+    crate::i18n::get_required_cli_string(match (omitted, recoverable) {
+        (true, false) => "history-trim-breadcrumb",
+        (true, true) => "history-trim-breadcrumb-recoverable",
+        (false, false) => "history-trim-breadcrumb-stripped",
+        (false, true) => "history-trim-breadcrumb-stripped-recoverable",
     })
+}
+
+fn is_stripped_breadcrumb(content: &str) -> bool {
+    content == breadcrumb_text(false, false) || content == breadcrumb_text(true, false)
 }
 
 /// What the model is told after a `/shake`, in front of the next user
@@ -156,6 +168,7 @@ const LEGACY_BREADCRUMB_TEXTS: &[&str] = &[
 pub fn is_trim_breadcrumb(content: &str) -> bool {
     content == breadcrumb_text_for(false)
         || content == breadcrumb_text_for(true)
+        || is_stripped_breadcrumb(content)
         || LEGACY_BREADCRUMB_TEXTS.contains(&content)
 }
 
@@ -385,11 +398,34 @@ pub fn breadcrumb_for(recoverable: bool) -> ChatMessage {
 /// as the population's authoritative provenance instead of re-inferring it
 /// from text later.
 pub fn insert_breadcrumb_deduped(history: &mut Vec<ChatMessage>, crumb_present: bool) -> bool {
+    place_breadcrumb(history, crumb_present, true)
+}
+
+/// Leave the breadcrumb a trim owes: the wording for what the trim did
+/// (`omitted`: it dropped whole turns; otherwise it removed tool rounds
+/// only). A breadcrumb already there stays, except that one saying no turn
+/// was omitted is replaced once a turn is. Returns whether a breadcrumb is
+/// present after the call.
+pub fn place_breadcrumb(
+    history: &mut Vec<ChatMessage>,
+    crumb_present: bool,
+    omitted: bool,
+) -> bool {
+    let system_count = history.iter().take_while(|m| is_system(m)).count();
     if crumb_present {
+        if omitted
+            && let Some(crumb) = history.get_mut(system_count)
+            && crumb.role == "user"
+            && is_stripped_breadcrumb(&crumb.content)
+        {
+            crumb.content = breadcrumb_text(archive_recoverable(), true);
+        }
         return true;
     }
-    let system_count = history.iter().take_while(|m| is_system(m)).count();
-    history.insert(system_count, breadcrumb());
+    history.insert(
+        system_count,
+        ChatMessage::user(breadcrumb_text(archive_recoverable(), omitted).as_str()),
+    );
     true
 }
 
@@ -854,21 +890,32 @@ pub fn warn_if_conversation_below_preferred_keep(
 
 /// Insert the trim breadcrumb into structured history after leading system
 /// messages, unless one (of either wording) is already sitting there.
+#[cfg(test)]
 pub(crate) fn insert_conversation_breadcrumb_deduped(history: &mut Vec<ConversationMessage>) {
+    place_conversation_breadcrumb(history, true);
+}
+
+/// [`place_breadcrumb`] for structured history.
+pub(crate) fn place_conversation_breadcrumb(history: &mut Vec<ConversationMessage>, omitted: bool) {
     let system_count = history
         .iter()
         .take_while(|m| is_conversation_system(m))
         .count();
-    let already_present = history.get(system_count).is_some_and(|m| {
-        matches!(
-            m,
-            ConversationMessage::Chat(c) if c.role == "user" && is_trim_breadcrumb(&c.content)
-        )
-    });
-    if already_present {
+    if let Some(ConversationMessage::Chat(crumb)) = history.get_mut(system_count)
+        && crumb.role == "user"
+        && is_trim_breadcrumb(&crumb.content)
+    {
+        if omitted && is_stripped_breadcrumb(&crumb.content) {
+            crumb.content = breadcrumb_text(archive_recoverable(), true);
+        }
         return;
     }
-    history.insert(system_count, ConversationMessage::Chat(breadcrumb()));
+    history.insert(
+        system_count,
+        ConversationMessage::Chat(ChatMessage::user(
+            breadcrumb_text(archive_recoverable(), omitted).as_str(),
+        )),
+    );
 }
 
 #[cfg(test)]
@@ -2175,9 +2222,50 @@ mod tests {
         }
         assert!(is_trim_breadcrumb(&breadcrumb_for(false).content));
         assert!(is_trim_breadcrumb(&breadcrumb_for(true).content));
+        assert!(is_trim_breadcrumb(&breadcrumb_text(false, false)));
+        assert!(is_trim_breadcrumb(&breadcrumb_text(true, false)));
+    }
+
+    /// The breadcrumb says what the trim did: a trim that removed tool
+    /// rounds only says no turn was omitted, and is replaced by the other
+    /// wording once a turn is.
+    #[test]
+    fn the_breadcrumb_says_whether_a_turn_was_omitted() {
+        let mut h = vec![sys("system"), user("t1"), asst("a1"), user("t2")];
+        assert!(place_breadcrumb(&mut h, false, false));
         assert!(
-            breadcrumb_for(false).content.contains("tool calls"),
-            "a trim may keep a turn without its tool rounds, and says so"
+            h[1].content.contains("No turn was omitted"),
+            "{}",
+            h[1].content
+        );
+        assert!(h[1].content.contains("run it"));
+
+        // Another strip-only trim leaves it; a trim that drops a turn
+        // replaces it, in place.
+        place_breadcrumb(&mut h, true, false);
+        assert!(h[1].content.contains("No turn was omitted"));
+        place_breadcrumb(&mut h, true, true);
+        assert_eq!(h.len(), 5);
+        assert!(
+            h[1].content.contains("earlier turns were omitted"),
+            "{}",
+            h[1].content
+        );
+        assert!(!h[1].content.contains("No turn was omitted"));
+
+        // Never back: the turns stay omitted.
+        place_breadcrumb(&mut h, true, false);
+        assert!(h[1].content.contains("earlier turns were omitted"));
+
+        let mut c = vec![
+            ConversationMessage::Chat(sys("system")),
+            ConversationMessage::Chat(user("t1")),
+        ];
+        place_conversation_breadcrumb(&mut c, false);
+        place_conversation_breadcrumb(&mut c, true);
+        assert_eq!(c.len(), 3);
+        assert!(
+            matches!(&c[1], ConversationMessage::Chat(m) if m.content.contains("earlier turns were omitted"))
         );
     }
 

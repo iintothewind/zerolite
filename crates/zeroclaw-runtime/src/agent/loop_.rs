@@ -3324,15 +3324,17 @@ pub async fn run_with_capability_source(
                                     );
                                 }
                                 if result.trimmed && !result.exceeds_budget {
+                                    let omitted = result.dropped_turns > 0;
                                     let mut trimmed = result.history;
                                     // Owner-aware insertion: does not stack a
                                     // second marker when the existing
                                     // breadcrumb (protected from drop above)
                                     // is still present.
                                     history_has_trim_breadcrumb =
-                                        crate::agent::history_trim::insert_breadcrumb_deduped(
+                                        crate::agent::history_trim::place_breadcrumb(
                                             &mut trimmed,
                                             crumb_present_before_recovery,
+                                            omitted,
                                         );
                                     history = trimmed;
                                     super::turn::realign_memory_rows(
