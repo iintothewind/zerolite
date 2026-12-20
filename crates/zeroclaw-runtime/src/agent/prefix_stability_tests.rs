@@ -1253,44 +1253,55 @@ async fn the_summary_after_the_last_tool_round_extends_the_turn() {
 }
 
 /// Asked for text with the tools still on offer, a model may call one
-/// anyway. Nothing runs it: the summary is asked again without tools, the
-/// one request that can only be answered in text.
+/// anyway. Nothing runs it and nothing is asked again: the call is answered
+/// as not run, the turn ends on the stop notice, and the next turn extends
+/// the summary request.
 #[tokio::test]
-async fn a_summary_answered_with_a_tool_call_is_asked_again_without_tools() {
+async fn a_summary_answered_with_a_tool_call_ends_the_turn_without_another_request() {
     let resolved = zeroclaw_config::schema::ResolvedRuntime {
         max_tool_iterations: 1,
         ..Default::default()
     };
     let mut fx = fixture_with(
         Arc::new(KeywordMemory::default()),
-        vec![tool_call("c1"), tool_call("c2"), text("stopped here")],
+        vec![tool_call("c1"), tool_call("c2"), text("carrying on")],
         Tools::Wire,
         resolved,
     );
 
     streamed(&mut fx.agent, "probe until you are stopped").await;
+    assert_eq!(fx.requests.lock().len(), 2, "the summary is asked once");
     assert!(
         matches!(
             fx.agent.history.last(),
             Some(ConversationMessage::Chat(chat))
-                if chat.role == "assistant" && chat.content == "stopped here"
+                if chat.role == "assistant" && chat.content.contains("maximum tool iterations")
         ),
-        "the text of the second ask is the turn's answer"
+        "the turn ends on the stop notice"
     );
+    let not_run = fx
+        .agent
+        .history
+        .iter()
+        .filter_map(|message| match message {
+            ConversationMessage::ToolResults(results) => Some(results),
+            _ => None,
+        })
+        .flatten()
+        .find(|result| result.tool_call_id == "c2")
+        .expect("the call made in place of the summary has a result");
+    assert!(not_run.content.starts_with("Not run:"));
+
+    streamed(&mut fx.agent, "carry on").await;
     let requests = fx.requests.lock();
     let tools = fx.request_tools.lock();
     assert_eq!(requests.len(), 3);
-    assert!(tools[1].is_some(), "the first ask keeps the tools");
-    assert_eq!(tools[2], None, "the second cannot be answered with a call");
-    assert_eq!(read(&requests[1]), read(&requests[2]));
     assert!(
-        !fx.agent.history.iter().any(|message| matches!(
-            message,
-            ConversationMessage::AssistantToolCalls { tool_calls, .. }
-                if tool_calls.iter().any(|call| call.id == "c2")
-        )),
-        "the call nothing ran is not in the history"
+        tools.iter().all(Option::is_some),
+        "every request keeps the tools"
     );
+    assert_extends(&requests[0], &requests[1]);
+    assert_extends(&requests[1], &requests[2]);
 }
 
 /// A picture a tool produced reaches the model as a path in the result

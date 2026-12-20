@@ -42,7 +42,7 @@ use zeroclaw_config::schema::{
     RuntimeProfileConfig,
 };
 use zeroclaw_runtime::agent::turn_fixtures::{
-    PROBE, ProbeTool, REPLY, RecallLog, Recalls, SUMMARY, Script, ScriptedProvider, Sent,
+    PROBE, ProbeTool, REPLY, RecallLog, Recalls, Script, ScriptedProvider, Sent,
 };
 use zeroclaw_runtime::observability::NoopObserver;
 
@@ -430,17 +430,12 @@ async fn characterize_channel_max_iteration_behaviour() {
             2,
             // The summary request carries the turn's tools (prompt-cache-prefix
             // R8). This provider calls the probe whenever it is offered, so
-            // the summary comes back without text and is asked again without
-            // tools.
-            vec![
-                probe_offered.clone(),
-                probe_offered.clone(),
-                probe_offered,
-                None,
-            ],
+            // the summary comes back as a call: it is not run, nothing is
+            // asked again, and the turn ends on the stop notice alone.
+            vec![probe_offered.clone(), probe_offered.clone(), probe_offered],
             Some(Delivered::Final {
                 to: "char-room".into(),
-                text: format!("{SUMMARY}\n\n{stop_notice}"),
+                text: stop_notice.clone(),
             }),
         ),
         "iteration cap, probe executions, tools offered per model request, and the final delivery (C)"

@@ -93,8 +93,12 @@
   as an `llm_request` like the others. Tools render at the head of the
   prompt, so sending it without them made the provider read the whole
   conversation again (seen live: 28979 tokens, none reused). The summary
-  prompt still asks for text only; a reply that holds tool calls and no text
-  is asked for once more without tools, and only that case pays the miss.
+  prompt still asks for text only. A reply that holds tool calls and no text
+  is not asked for again: the cap exists so that nothing more runs and the
+  turn ends, and both hold without a summary. Each such call gets a result
+  saying it was not run, and the turn ends on the stop notice, so the next
+  turn extends this request too and the model can see what it still has to
+  do.
 - **R9 — An image a tool produced is a path in its result, never pixels.**
   A screenshot, a generated image or an MCP image is written into the result
   text as `Image file: <path> (…call inspect_image…)` when the tool round is
@@ -124,7 +128,7 @@
 | 4 | A new agent for a conversation is restored from the session store | It starts from the conversation's in-memory context when that still fits the store | R5 |
 | 5 | A channel turn's request is rebuilt from the transcript cache | It continues the rows the conversation was last sent while the transcript still ends with them | R6 |
 | 6 | The interactive CLI passes no memory state between turns and saves the history as sent | One memory state per session; the session file holds no preamble | R7 |
-| 7 | The summary request after the round cap carries no tool definitions | It carries the turn's tool definitions; a reply with no text is asked again without them | R8 |
+| 7 | The summary request after the round cap carries no tool definitions | It carries the turn's tool definitions; a reply that is only tool calls ends the turn, the calls answered as not run | R8 |
 | 8 | A tool's image attachment is declared on the result carrier and sent as pixels for the turn that produced it | It is written into the result text as a path and looked at with `inspect_image` | R9 |
 
 ## Merge notes
