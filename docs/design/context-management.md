@@ -219,7 +219,7 @@ One trigger (replayed tokens `> trim_budget`) and one action, at every site:
 
 | Stage | Behavior | Stop when |
 |---|---|---|
-| 1. Strip | Remove the native tool rounds of every turn but the newest, in **one step** (prompt-mode turns are skipped). Always taken when a trigger fired and there is something to strip | retained ≤ `trim_budget`: every turn is kept |
+| 1. Strip | Remove the native tool rounds of every turn but the newest, in **one step** (a prompt-mode turn has no native rows, so it gives up none; a native turn that ended on the round-cap summary prompt, itself a `[Tool results]` row, is stripped like any other and keeps that row). Always taken when a trigger fired and there is something to strip | retained ≤ `trim_budget`: every turn is kept |
 | 2. Retention | Keep the newest `keep_recent_turns` whole turns, plus the non-droppable system/tools prefix, in **one cut**. Taken first when there was nothing to strip | retained ≤ `trim_budget` |
 | 3. Cascade | Drop **one more** whole turn at a time, re-measuring between drops; warn when the keep is below preferred | retained ≤ `trim_budget`, or `kept_turns == 1` |
 | 4. Floor | The floor (system prefix + newest turn) still exceeds the **model window** | hard failure: error only, no `HistoryTrimmed` |
