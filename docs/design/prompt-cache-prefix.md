@@ -114,9 +114,11 @@
   rewrote a message the provider had cached (seen live: prefix kept 7 of 29,
   26 of 92, 63 of 137). A path never changes. The cost is that the model
   reads an answer about the image instead of seeing it. Images the user
-  attaches stay inline: they are few and sit at the start of their turn; the
-  image cap now counts only those. The declaration a tool makes is unchanged,
-  so channel delivery of produced images is unaffected.
+  attaches stay inline: they are few and sit at the start of their turn. A
+  tool image is never counted by the image cap, because it is not declared
+  on the result carrier; the cap's scan of tool-result carriers still
+  applies to older histories that declared one. The declaration a tool
+  makes is unchanged, so channel delivery of produced images is unaffected.
 
 ## Where upstream conflicts
 
