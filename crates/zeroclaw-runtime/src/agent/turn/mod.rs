@@ -8918,7 +8918,15 @@ mod sop_step_reassembly_tests {
             _model: &str,
             _temperature: Option<f64>,
         ) -> Result<ChatResponse> {
-            if request.tools.is_none_or(<[_]>::is_empty) {
+            // The summary request keeps the turn's tools (prompt-cache-prefix
+            // R8); it is told apart by the runtime-written prompt it ends on.
+            let asks_for_summary = request.messages.last().is_some_and(|message| {
+                message.role == "user"
+                    && message
+                        .content
+                        .starts_with(zeroclaw_api::tool_carrier::TOOL_RESULTS_PREFIX)
+            });
+            if asks_for_summary || request.tools.is_none_or(<[_]>::is_empty) {
                 return Ok(ChatResponse {
                     text: Some("local-cap-summary".into()),
                     tool_calls: Vec::new(),
