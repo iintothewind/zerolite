@@ -400,6 +400,14 @@ impl AccountedChatScope {
         crate::reliable::mark_stream_recovery_semantic_empty();
     }
 
+    /// ZeroLite (delegation-turn R5/R7): classify the failed stream as a
+    /// semantic-empty completion and keep recovery off the entry that
+    /// streamed it. Other candidates stay eligible; with none, the call ends
+    /// in the semantic-empty error without a non-streaming request.
+    pub fn mark_stream_recovery_semantic_empty_without_replay(&self) {
+        crate::reliable::mark_stream_recovery_semantic_empty_without_replay();
+    }
+
     /// Preserve a stream failure's safe classification if recovery exhausts
     /// later candidates without replaying the failed stream entry.
     pub fn record_stream_recovery_failure(&self, error: &anyhow::Error) {

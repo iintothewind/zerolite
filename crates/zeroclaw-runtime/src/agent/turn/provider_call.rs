@@ -345,6 +345,11 @@ pub(crate) struct StreamCallSpec<'a> {
     /// Zero-based loop iteration for log attributes; `None` outside the loop
     /// (max-iteration summary).
     pub(crate) iteration: Option<usize>,
+    /// ZeroLite (delegation-turn R5/R7): the caller answers a stream that
+    /// ended with no answer text and no tool call itself (the turn loop's
+    /// continuation nudge), so the entry that streamed it is not replayed
+    /// through non-streaming `chat` under the total request timeout.
+    pub(crate) semantic_empty_returns_to_caller: bool,
     pub(crate) turn_id: &'a str,
 }
 
@@ -517,7 +522,21 @@ async fn consume_stream_with_recovery(
                             .downcast_ref::<StreamSemanticEmptyCompletion>()
                             .is_some()
                         {
-                            scope.mark_stream_recovery_semantic_empty();
+                            if spec.semantic_empty_returns_to_caller {
+                                // ZeroLite (delegation-turn R5/R7): a stream
+                                // that ended cleanly without an answer is not
+                                // a transport failure. Replaying it on the
+                                // same entry through `chat` reruns the same
+                                // generation invisibly and under
+                                // `timeout_secs` as a total deadline, which a
+                                // long reasoning pass cannot meet. Recovery
+                                // may still reach another candidate; with
+                                // none, the turn loop's nudge asks again over
+                                // a stream.
+                                scope.mark_stream_recovery_semantic_empty_without_replay();
+                            } else {
+                                scope.mark_stream_recovery_semantic_empty();
+                            }
                         }
                         scope.record_stream_recovery_failure(&stream_err);
                         let terminal_stream_error = stream_err
@@ -695,6 +714,7 @@ pub(crate) async fn call_provider(
             guard_tools,
             image_recovery_messages,
             iteration: Some(iteration),
+            semantic_empty_returns_to_caller: true,
             turn_id: ctx.turn_id,
         };
         let streamed = stream_with_chat_recovery(&scope, spec, original_request);
@@ -2212,8 +2232,11 @@ mod streaming_fallback_tests {
         }
     }
 
+    // ZeroLite (delegation-turn R5/R7): the turn loop answers an empty
+    // stream with its own nudge, so the single candidate is not replayed
+    // through non-streaming `chat`.
     #[tokio::test]
-    async fn completed_empty_stream_uses_one_non_streaming_fallback() {
+    async fn completed_empty_stream_returns_semantic_empty_without_a_chat_replay() {
         for policy in [ToolRoundPolicy::Batch, ToolRoundPolicy::Single] {
             check_empty_stream_recovery(false, policy).await;
         }
@@ -2307,8 +2330,8 @@ mod streaming_fallback_tests {
         assert_eq!(stream_calls.load(Ordering::Relaxed), 1);
         assert_eq!(
             *policies.lock().unwrap(),
-            vec![policy; if cancel_on_final { 1 } else { 2 }],
-            "non-stream recovery must preserve the stream request's explicit policy"
+            vec![policy],
+            "an empty stream must not be replayed on the entry that produced it"
         );
         assert!(matches!(
             event_rx
@@ -2337,16 +2360,15 @@ mod streaming_fallback_tests {
             assert_eq!(outcome.attempts.len(), 1);
             return;
         }
-        let response = outcome.chat_result.expect("fallback response succeeds");
-        assert_eq!(response.text.as_deref(), Some("fallback response"));
-        assert_eq!(non_stream_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(outcome.attempts.len(), 2);
-        assert_eq!(outcome.attempts[1].provider_ref(), "primary");
-        assert!(matches!(
-            outcome.attempts[1].outcome(),
-            zeroclaw_providers::dispatch::AttemptUsageOutcome::Complete(usage)
-                if usage.input_tokens == Some(20) && usage.output_tokens == Some(7)
-        ));
+        let error = outcome
+            .chat_result
+            .expect_err("an empty stream is returned to the turn loop as an error");
+        assert!(
+            crate::agent::is_semantic_empty_terminal_completion(&error),
+            "{error:#}"
+        );
+        assert_eq!(non_stream_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(outcome.attempts.len(), 1);
     }
 
     #[tokio::test]

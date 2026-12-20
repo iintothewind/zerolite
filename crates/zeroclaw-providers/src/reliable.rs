@@ -139,6 +139,10 @@ pub(crate) struct ReliableCallAccounting {
     stream_resume_after: Option<ReliableEntryId>,
     stream_recovery_semantic_empty: bool,
     stream_recovery_semantic_empty_permission: bool,
+    /// ZeroLite (delegation-turn R5/R7): the entry whose stream completed
+    /// without an answer is never replayed through non-streaming `chat`,
+    /// single candidate or not. Set by a caller that asks again itself.
+    stream_recovery_semantic_empty_no_replay: bool,
     stream_recovery_image_replacement_permission: bool,
     stream_recovery_failure: Option<ProviderErrorDiagnostic>,
     /// True iff the recorded stream failure carries a transport-reported
@@ -256,6 +260,15 @@ pub(crate) fn mark_stream_recovery_semantic_empty() {
         let mut accounting = accounting.lock();
         accounting.stream_recovery_semantic_empty = true;
         accounting.stream_recovery_semantic_empty_permission = true;
+    });
+}
+
+pub(crate) fn mark_stream_recovery_semantic_empty_without_replay() {
+    let _ = RELIABLE_CALL_ACCOUNTING.try_with(|accounting| {
+        let mut accounting = accounting.lock();
+        accounting.stream_recovery_semantic_empty = true;
+        accounting.stream_recovery_semantic_empty_permission = false;
+        accounting.stream_recovery_semantic_empty_no_replay = true;
     });
 }
 
@@ -2297,6 +2310,9 @@ impl ReliableModelProvider {
                 let exact_failed_entry = accounting.stream_resume_after.is_some_and(|failed| {
                     model_slot == failed.model_slot && entry_index == failed.entry_index
                 });
+                if exact_failed_entry && accounting.stream_recovery_semantic_empty_no_replay {
+                    return None;
+                }
                 // Connect-failed is a transport fact, not an error-text
                 // reading: the flag is set only when the recorded failure
                 // carries `StreamError::ConnectFailed`, which adapters emit
@@ -13282,6 +13298,25 @@ mod tests {
             (accepted.provider_ref(), accepted.model()),
             ("inner.actual", "served-model")
         );
+    }
+
+    // ZeroLite (delegation-turn R5/R7): a caller that asks again itself keeps
+    // recovery off the entry that streamed the empty completion, with or
+    // without another candidate, and leaves every other entry its budget.
+    #[tokio::test]
+    async fn semantic_stream_recovery_without_replay_skips_only_the_failed_entry() {
+        let provider = ReliableModelProvider::new("test", Vec::new(), 2, 1);
+
+        scope_reliable_call_accounting(async {
+            activate_stream_recovery_after_first_poll(3, 4);
+            mark_stream_recovery_semantic_empty_without_replay();
+
+            assert_eq!(provider.effective_retry_limit(3, 4, false), None);
+            assert_eq!(provider.effective_retry_limit(3, 4, true), None);
+            assert_eq!(provider.effective_retry_limit(3, 3, true), Some(2));
+            assert!(stream_recovery_was_semantic_empty());
+        })
+        .await;
     }
 
     #[tokio::test]

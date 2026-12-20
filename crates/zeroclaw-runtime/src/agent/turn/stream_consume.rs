@@ -636,6 +636,13 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
                 .with_attrs(::serde_json::json!({
                     "has_reasoning": !outcome.reasoning_content.trim().is_empty(),
                     "protocol_suppressed": outcome.suppressed_protocol,
+                    // Tells a reply cut at the output limit while still
+                    // reasoning from one the model ended on its own.
+                    "output_truncated": &output_truncated,
+                    "output_tokens": outcome
+                        .usage
+                        .as_ref()
+                        .and_then(|usage| usage.output_tokens),
                 })),
             "model_provider stream completed without final text or tool calls"
         );

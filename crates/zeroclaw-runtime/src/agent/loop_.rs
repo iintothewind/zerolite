@@ -14329,6 +14329,107 @@ This is an example, not an invocation."#;
         assert_eq!(model_provider.chat_calls.load(Ordering::SeqCst), 0);
     }
 
+    // ZeroLite (delegation-turn R5/R7): a stream that ends with reasoning only
+    // goes straight to the continuation nudge, which asks again over a stream.
+    // Replaying it through `chat` reran the generation under the provider's
+    // total request timeout and with nothing forwarded to the client.
+    #[tokio::test]
+    async fn run_tool_call_loop_nudges_over_a_stream_after_a_think_only_stream() {
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let scripted = StreamingScriptedModelProvider::from_text_responses(vec![
+            "<think>still drafting the answer</think>",
+            "streamed final answer",
+        ]);
+        let stream_calls = Arc::clone(&scripted.stream_calls);
+        let chat_calls = Arc::clone(&scripted.chat_calls);
+        let model_provider = zeroclaw_providers::reliable::ReliableModelProvider::new(
+            "test",
+            vec![(
+                "primary".to_string(),
+                Box::new(scripted) as Box<dyn ModelProvider>,
+            )],
+            1,
+            1,
+        );
+        let tools_registry =
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+        let mut history = vec![
+            ChatMessage::system("test-system"),
+            ChatMessage::user("say hi"),
+        ];
+        let observer = NoopObserver;
+
+        let result = run_tool_call_loop(ToolLoop {
+            context_anchor_seed: None,
+            context_anchor_sink: None,
+            history_was_trimmed: None,
+            parent_agent_alias: None,
+            served_route_sink: None,
+            sop_reassembly: None,
+            capability_binding: None,
+            exec: ResolvedAgentExecution {
+                model_access: ResolvedModelAccess {
+                    model_provider: &model_provider,
+                    provider_name: "mock-provider",
+                    model: "mock-model",
+                    dispatch_model: "mock-model",
+                    temperature: Some(0.0),
+                },
+                tools_registry: &tools_registry,
+                observer: &observer,
+                silent: true,
+                approval: None,
+                multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                config: None,
+                max_tool_iterations: 4,
+                hooks: None,
+                excluded_tools: &[],
+                dedup_exempt_tools: &[],
+                activated_tools: None,
+                model_switch_callback: None,
+                pacing: &zeroclaw_config::schema::PacingConfig::default(),
+                strict_tool_parsing: false,
+                parallel_tools: false,
+                max_tool_result_chars: 0,
+                context_limits: test_context_limits(0),
+                context_limits_resolver: None,
+                receipt_generator: None,
+                knobs: &LoopKnobs::default(),
+                security: None,
+            },
+            history: &mut history,
+            history_has_trim_breadcrumb: &mut false,
+            injected_memory_preamble: &mut None,
+            prefix_tracker: None,
+            channel_name: "telegram",
+            channel_reply_target: None,
+            cancellation_token: None,
+            on_delta: None,
+            shared_budget: None,
+            channel: None,
+            collected_receipts: None,
+            event_tx: None,
+            steering: None,
+            new_messages_out: None,
+            image_cache: None,
+            memory: None,
+            ingress: IngressContext::sub_turn(),
+            agent_alias: None,
+            turn_id: &turn_id,
+        })
+        .await
+        .expect("the nudged stream answers");
+
+        assert_eq!(result, "streamed final answer");
+        assert_eq!(empty_nudge_count(&history), 1);
+        assert_eq!(stream_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            chat_calls.load(Ordering::SeqCst),
+            0,
+            "a think-only stream must not be replayed through non-streaming chat"
+        );
+    }
+
     #[tokio::test]
     async fn run_tool_call_loop_streaming_path_preserves_tool_loop_semantics() {
         let turn_id = uuid::Uuid::new_v4().to_string();
