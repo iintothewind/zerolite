@@ -130,77 +130,15 @@ pub(crate) async fn announce_llm_request(
         parent_agent_alias: ctx.parent_agent_alias.map(|s| s.to_string()),
         turn_id: Some(ctx.turn_id.to_string()),
     });
-    {
-        let _provider_guard = ::zeroclaw_log::attribution_span!(active_model_provider).entered();
-        // Prefix fingerprints are hashes and counts, not content: they carry
-        // no credentials or message text, so unlike the payload capture
-        // below they are emitted on every event, whatever the policy.
-        let fingerprint = prefix_fingerprint(request_messages, request_tools);
-        let mut attrs = ::serde_json::json!({
-            "iteration": iteration + 1,
-            "messages_count": request_messages.len(),
-            "system_chars": fingerprint.system_chars,
-            "tools_count": fingerprint.tools_count,
-            "model": active_model,
-            "trace_id": ctx.turn_id,
-        });
-        if let ::serde_json::Value::Object(map) = &mut attrs {
-            if let Some(system_sha256) = fingerprint.system_sha256.as_deref() {
-                map.insert("system_sha256".to_string(), system_sha256.into());
-            }
-            if let Some(tools_sha256) = fingerprint.tools_sha256.as_deref() {
-                map.insert("tools_sha256".to_string(), tools_sha256.into());
-            }
-            // How much of the conversation's previous request this one
-            // kept: counts only, like the fingerprints above. Absent on a
-            // conversation's first request and where no tracker is held.
-            if let Some(seen) = prefix_tracker.and_then(|t| t.observe(request_messages)) {
-                map.insert("prefix_kept".to_string(), seen.prefix_kept.into());
-                map.insert(
-                    "prev_messages_count".to_string(),
-                    seen.prev_messages_count.into(),
-                );
-            }
-        }
-        // Opt-in request payload capture (observability.log_llm_request_payload,
-        // default off). When enabled, attach the scrubbed + truncated message
-        // history; when off (or no writer installed) `attrs` is unchanged.
-        if let Some((policy, truncate_bytes)) = ::zeroclaw_log::llm_request_payload_policy()
-            && policy.captures_payload()
-            && let ::serde_json::Value::Object(map) = &mut attrs
-        {
-            let rendered: Vec<::serde_json::Value> = request_messages
-                .iter()
-                .map(|m| {
-                    ::serde_json::json!({"role": m.role.as_str(), "content": m.content.as_str()})
-                })
-                .collect();
-            let serialized = ::serde_json::to_string(&rendered).unwrap_or_default();
-            let scrubbed = scrub_credentials(&serialized);
-            if let Some(capture) =
-                ::zeroclaw_log::capture_llm_request(policy, truncate_bytes, &scrubbed)
-            {
-                map.insert(
-                    "request_messages".to_string(),
-                    ::serde_json::Value::String(capture.text),
-                );
-                if capture.truncated {
-                    map.insert("request_messages_truncated".to_string(), true.into());
-                    map.insert(
-                        "request_messages_original_bytes".to_string(),
-                        capture.original_bytes.into(),
-                    );
-                }
-            }
-        }
-        ::zeroclaw_log::record!(
-            INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send)
-                .with_category(::zeroclaw_log::EventCategory::Provider)
-                .with_attrs(attrs),
-            "llm_request"
-        );
-    }
+    record_llm_request(
+        active_model_provider,
+        request_messages,
+        request_tools,
+        prefix_tracker,
+        active_model,
+        ctx.turn_id,
+        iteration + 1,
+    );
 
     let llm_started_at = Instant::now();
 
@@ -210,6 +148,89 @@ pub(crate) async fn announce_llm_request(
     }
 
     llm_started_at
+}
+
+/// The `llm_request` log event of one provider request: counts and
+/// fingerprints of its prefix, how much of the conversation's previous
+/// request it kept, and the payload where the operator opted in. Every
+/// request a turn sends goes through here, the closing summary included, so
+/// the tracker sees each one and a trace shows where a prefix ended.
+pub(crate) fn record_llm_request(
+    model_provider: &dyn ModelProvider,
+    request_messages: &[ChatMessage],
+    request_tools: Option<&[ToolSpec]>,
+    prefix_tracker: Option<&crate::agent::prefix_tracker::PrefixTracker>,
+    model: &str,
+    turn_id: &str,
+    iteration: usize,
+) {
+    let _provider_guard = ::zeroclaw_log::attribution_span!(model_provider).entered();
+    // Prefix fingerprints are hashes and counts, not content: they carry
+    // no credentials or message text, so unlike the payload capture
+    // below they are emitted on every event, whatever the policy.
+    let fingerprint = prefix_fingerprint(request_messages, request_tools);
+    let mut attrs = ::serde_json::json!({
+        "iteration": iteration,
+        "messages_count": request_messages.len(),
+        "system_chars": fingerprint.system_chars,
+        "tools_count": fingerprint.tools_count,
+        "model": model,
+        "trace_id": turn_id,
+    });
+    if let ::serde_json::Value::Object(map) = &mut attrs {
+        if let Some(system_sha256) = fingerprint.system_sha256.as_deref() {
+            map.insert("system_sha256".to_string(), system_sha256.into());
+        }
+        if let Some(tools_sha256) = fingerprint.tools_sha256.as_deref() {
+            map.insert("tools_sha256".to_string(), tools_sha256.into());
+        }
+        // How much of the conversation's previous request this one
+        // kept: counts only, like the fingerprints above. Absent on a
+        // conversation's first request and where no tracker is held.
+        if let Some(seen) = prefix_tracker.and_then(|t| t.observe(request_messages)) {
+            map.insert("prefix_kept".to_string(), seen.prefix_kept.into());
+            map.insert(
+                "prev_messages_count".to_string(),
+                seen.prev_messages_count.into(),
+            );
+        }
+    }
+    // Opt-in request payload capture (observability.log_llm_request_payload,
+    // default off). When enabled, attach the scrubbed + truncated message
+    // history; when off (or no writer installed) `attrs` is unchanged.
+    if let Some((policy, truncate_bytes)) = ::zeroclaw_log::llm_request_payload_policy()
+        && policy.captures_payload()
+        && let ::serde_json::Value::Object(map) = &mut attrs
+    {
+        let rendered: Vec<::serde_json::Value> = request_messages
+            .iter()
+            .map(|m| ::serde_json::json!({"role": m.role.as_str(), "content": m.content.as_str()}))
+            .collect();
+        let serialized = ::serde_json::to_string(&rendered).unwrap_or_default();
+        let scrubbed = scrub_credentials(&serialized);
+        if let Some(capture) =
+            ::zeroclaw_log::capture_llm_request(policy, truncate_bytes, &scrubbed)
+        {
+            map.insert(
+                "request_messages".to_string(),
+                ::serde_json::Value::String(capture.text),
+            );
+            if capture.truncated {
+                map.insert("request_messages_truncated".to_string(), true.into());
+                map.insert(
+                    "request_messages_original_bytes".to_string(),
+                    capture.original_bytes.into(),
+                );
+            }
+        }
+    }
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send)
+            .with_category(::zeroclaw_log::EventCategory::Provider)
+            .with_attrs(attrs),
+        "llm_request"
+    );
 }
 
 /// The per-step timeout stop, shared by both `step_timeout_secs` arms.

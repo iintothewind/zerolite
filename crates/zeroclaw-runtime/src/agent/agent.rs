@@ -5103,6 +5103,14 @@ impl Agent {
         let mut placed: Vec<Option<usize>> = vec![None; injected.len()];
         let mut replayed: Vec<ConversationMessage> = Vec::with_capacity(loop_messages.len());
         let mut tool_names = std::collections::HashMap::<String, String>::new();
+        // ZeroLite (prompt-cache-prefix R8): a result keeps what its tool
+        // declared beside the text, so the next request sends the result as
+        // this turn sent it.
+        let declared_attachments = |carrier: &str| {
+            zeroclaw_api::tool_carrier::parse_native_tool_carrier(carrier)
+                .map(|parts| parts.attachments)
+                .unwrap_or_default()
+        };
         let push_tool_results = |replayed: &mut Vec<ConversationMessage>,
                                  results: Vec<ToolResultMessage>| {
             if let Some(ConversationMessage::ToolResults(previous)) = replayed.last_mut() {
@@ -5165,6 +5173,7 @@ impl Agent {
                         .into_iter()
                         .filter_map(|v| {
                             Some(ToolResultMessage {
+                                attachments: declared_attachments(&v.to_string()),
                                 tool_call_id: v.get("tool_call_id")?.as_str()?.to_string(),
                                 content: v
                                     .get("content")
@@ -5185,6 +5194,7 @@ impl Agent {
                 }
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.content) {
                     let result = ToolResultMessage {
+                        attachments: declared_attachments(&msg.content),
                         tool_call_id: v
                             .get("tool_call_id")
                             .and_then(|id| id.as_str())
@@ -15901,6 +15911,7 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                attachments: Vec::new(),
                 tool_call_id: "tc-1".into(),
                 content: "ok".into(),
                 tool_name: String::new(),
@@ -15970,6 +15981,7 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                attachments: Vec::new(),
                 tool_call_id: "seed-call".into(),
                 content: "result".into(),
                 tool_name: "echo".into(),
@@ -17010,6 +17022,7 @@ mod tests {
         agent
             .history
             .push(ConversationMessage::ToolResults(vec![ToolResultMessage {
+                attachments: Vec::new(),
                 tool_call_id,
                 content: format!("result {index}"),
                 tool_name: "mock".into(),

@@ -1745,28 +1745,25 @@ fn warn_on_legacy_carrier_markers(messages: &[ChatMessage]) {
     );
 }
 
-/// Indices of every tool-result carrier in the CURRENT user turn: the
-/// carriers after the most recent user message that is not itself a
-/// prompt-mode tool-result carrier. If no such user message exists, every
-/// tool-result carrier qualifies. Tool images stay live for the user turn
-/// that produced them; they are stripped once the next user message
-/// arrives, so a tool image is never replayed on every later request
-/// forever.
+/// Indices of the tool-result carriers whose image attachments are sent as
+/// images: every one in the history.
+///
+/// ZeroLite (prompt-cache-prefix R8): upstream kept a tool image live only
+/// for the user turn that produced it and emptied the carrier once the next
+/// user message arrived. That rewrote a message the provider had already
+/// cached, so the turn after any tool image read the conversation again from
+/// that message on. A carrier now keeps what it was sent with for as long as
+/// it is in the history. What bounds the images is what bounds everything
+/// else, and each of these already rewrites the prefix when it acts: the
+/// image cap ([`images_kept_under_cap`], in batches), a context trim, which
+/// removes tool rounds first, and `/shake`.
 fn current_turn_tool_result_indices(messages: &[ChatMessage]) -> HashSet<usize> {
-    let current_turn_start = messages.iter().rposition(|message| {
-        message.role == "user" && !is_tool_result_carrier(&message.role, &message.content)
-    });
-
-    let mut indices = HashSet::new();
-    for (index, message) in messages.iter().enumerate() {
-        if current_turn_start.is_some_and(|start| index < start) {
-            continue;
-        }
-        if is_tool_result_carrier(&message.role, &message.content) {
-            indices.insert(index);
-        }
-    }
-    indices
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| is_tool_result_carrier(&message.role, &message.content))
+        .map(|(index, _)| index)
+        .collect()
 }
 
 fn should_normalize_message_images(
@@ -1785,12 +1782,13 @@ fn should_normalize_message_images(
 /// message at its position in the history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageMarkerDisposition {
-    /// Loadable markers become provider image blocks: user messages and the
-    /// tool-result carriers in the current user turn. A carrier contributes
-    /// its declared attachments; a legacy carrier contributes none.
+    /// Loadable markers become provider image blocks: user messages and
+    /// tool-result carriers. A carrier contributes its declared attachments;
+    /// a legacy carrier contributes none.
     Normalized,
-    /// Markers are stripped before dispatch: tool-result carriers before the
-    /// current user turn.
+    /// Markers are stripped before dispatch. No message has this disposition
+    /// any more: a tool-result carrier keeps its images for as long as it is
+    /// in the history (ZeroLite, prompt-cache-prefix R8).
     Stripped,
     /// Content is dispatched verbatim as text: system and assistant messages.
     Literal,
@@ -5258,8 +5256,8 @@ mod tests {
             format!("[IMAGE:{}]", path.display())
         };
 
-        // Native shape: the tool carrier before the current user turn is
-        // Stripped, both tool rounds inside the current turn stay Normalized,
+        // Native shape: every tool carrier is Normalized, the one before the
+        // current user turn included (ZeroLite, prompt-cache-prefix R8),
         // and the assistant's marker is Literal (dispatched verbatim). The
         // first current-turn round declares its image at the fixed position;
         // the second is a legacy carrier whose body marker is text.
@@ -5285,7 +5283,7 @@ mod tests {
                 ImageMarkerDisposition::Literal,    // system
                 ImageMarkerDisposition::Normalized, // user message
                 ImageMarkerDisposition::Literal,    // assistant: verbatim text
-                ImageMarkerDisposition::Stripped,   // tool carrier before the current turn
+                ImageMarkerDisposition::Normalized, // tool carrier of an earlier turn (legacy: text)
                 ImageMarkerDisposition::Normalized, // user message
                 ImageMarkerDisposition::Literal,    // assistant
                 ImageMarkerDisposition::Normalized, // current turn, first tool round
@@ -5294,9 +5292,8 @@ mod tests {
             ]
         );
 
-        // Prompt-mode shape: a `[Tool results]` carrier before the current
-        // turn is Stripped, and the same carriers inside the current turn are
-        // Normalized without opening a new turn.
+        // Prompt-mode shape: a `[Tool results]` carrier is Normalized before
+        // the current turn and inside it, without opening a new turn.
         let prompt_mode = vec![
             ChatMessage::user(format!(
                 "[Tool results]\nearly carrier {}",
@@ -5316,9 +5313,9 @@ mod tests {
         assert_eq!(
             image_marker_dispositions(&prompt_mode),
             vec![
-                ImageMarkerDisposition::Stripped, // carrier before the current turn
+                ImageMarkerDisposition::Normalized, // carrier of an earlier turn (legacy: text)
                 ImageMarkerDisposition::Normalized, // the real user message
-                ImageMarkerDisposition::Literal,  // assistant
+                ImageMarkerDisposition::Literal,    // assistant
                 ImageMarkerDisposition::Normalized, // carrier inside the current turn
                 ImageMarkerDisposition::Normalized, // carrier inside the current turn
             ]
@@ -11226,96 +11223,69 @@ mod tests {
         assert!(!inner.contains("https://example.com/missing.png"));
     }
 
+    /// ZeroLite (prompt-cache-prefix R8): a tool result is prepared the same
+    /// way before and after the next user message, so the request of the
+    /// next turn repeats it byte for byte.
     #[tokio::test]
-    async fn prepare_messages_strips_stale_native_tool_result_images() {
+    async fn a_native_tool_image_is_prepared_the_same_after_the_next_user_message() {
         let temp = tempfile::tempdir().unwrap();
-        let image_path = temp.path().join("stale-native-tool-result.png");
+        let image_path = temp.path().join("native-tool-result.png");
         std::fs::write(&image_path, valid_png()).unwrap();
 
-        let native_tool_content = native_carrier(
-            "tc1",
-            "generated screenshot",
-            &[image_path.display().to_string()],
-        );
-
-        let messages = vec![
-            ChatMessage::tool(native_tool_content),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "I generated the screenshot.".to_string(),
-            },
-            ChatMessage::user("What happened next?".to_string()),
+        let in_turn = vec![
+            ChatMessage::user("Take a screenshot.".to_string()),
+            ChatMessage::tool(native_carrier(
+                "tc1",
+                "generated screenshot",
+                &[image_path.display().to_string()],
+            )),
         ];
+        let mut next_turn = in_turn.clone();
+        next_turn.push(ChatMessage::assistant("I generated the screenshot."));
+        next_turn.push(ChatMessage::user("What happened next?".to_string()));
 
-        let prepared = prepare_messages_for_provider(&messages, &MultimodalConfig::default())
+        let config = MultimodalConfig::default();
+        let sent = prepare_messages_for_provider(&in_turn, &config)
             .await
-            .expect("preparation should strip stale tool images without loading them");
+            .unwrap();
+        let resent = prepare_messages_for_provider(&next_turn, &config)
+            .await
+            .unwrap();
 
-        assert!(
-            !prepared.contains_images,
-            "stale tool-result images should not keep the request in vision mode"
-        );
-
-        let value: serde_json::Value = serde_json::from_str(&prepared.messages[0].content)
-            .expect("stale native tool result should remain valid JSON");
+        assert!(sent.contains_images);
+        assert!(resent.contains_images);
+        assert!(sent.messages[1].content.contains("data:image/png;base64,"));
         assert_eq!(
-            value.get("tool_call_id").and_then(|v| v.as_str()),
-            Some("tc1")
+            resent.messages[1].content, sent.messages[1].content,
+            "the tool result is sent again as it was sent"
         );
-
-        let inner = value
-            .get("content")
-            .and_then(|v| v.as_str())
-            .expect("content should remain a JSON string");
-        assert_eq!(inner, "generated screenshot");
-        let parsed =
-            zeroclaw_api::tool_carrier::parse_native_tool_carrier(&prepared.messages[0].content)
-                .expect("stripped carrier must still parse");
-        assert!(parsed.declared);
-        assert!(
-            parsed.attachments.is_empty(),
-            "the stale strip empties the attachments array at the fixed position"
-        );
-        assert!(!inner.contains("data:image"));
-        assert!(!inner.contains("stale-native-tool-result.png"));
     }
 
     #[tokio::test]
-    async fn prepare_messages_strips_stale_prompt_tool_result_images() {
+    async fn a_prompt_tool_image_is_prepared_the_same_after_the_next_user_message() {
         let temp = tempfile::tempdir().unwrap();
-        let image_path = temp.path().join("stale-prompt-tool-result.png");
+        let image_path = temp.path().join("prompt-tool-result.png");
         std::fs::write(&image_path, valid_png()).unwrap();
 
         let body = "<tool_result name=\"image_gen\">Generated</tool_result>";
-        let messages = vec![
+        let in_turn = vec![
+            ChatMessage::user("Make a picture.".to_string()),
             ChatMessage::user(prompt_carrier(body, &[image_path.display().to_string()])),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "I generated the screenshot.".to_string(),
-            },
-            ChatMessage::user("Continue.".to_string()),
         ];
+        let mut next_turn = in_turn.clone();
+        next_turn.push(ChatMessage::assistant("I generated the picture."));
+        next_turn.push(ChatMessage::user("Continue.".to_string()));
 
-        let prepared = prepare_messages_for_provider(&messages, &MultimodalConfig::default())
+        let config = MultimodalConfig::default();
+        let sent = prepare_messages_for_provider(&in_turn, &config)
             .await
-            .expect("preparation should strip stale prompt-mode tool images");
+            .unwrap();
+        let resent = prepare_messages_for_provider(&next_turn, &config)
+            .await
+            .unwrap();
 
-        assert!(!prepared.contains_images);
-        let parsed =
-            zeroclaw_api::tool_carrier::parse_prompt_tool_carrier(&prepared.messages[0].content)
-                .expect("stripped prompt carrier must still parse");
-        assert!(parsed.declared);
-        assert!(
-            parsed.attachments.is_empty(),
-            "the stale strip rewrites the count header to zero"
-        );
-        assert_eq!(parsed.text, body, "the body survives the stale strip");
-        assert!(!prepared.messages[0].content.contains("data:image"));
-        assert!(
-            !prepared.messages[0]
-                .content
-                .contains("stale-prompt-tool-result.png")
-        );
+        assert!(sent.messages[1].content.contains("data:image/png;base64,"));
+        assert_eq!(resent.messages[1].content, sent.messages[1].content);
     }
 
     #[tokio::test]
@@ -11458,22 +11428,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_messages_strips_stale_tool_image_while_normalizing_current_user_image() {
+    async fn an_earlier_tool_image_and_a_new_user_image_are_both_sent() {
         let temp = tempfile::tempdir().unwrap();
-        let stale_path = temp.path().join("stale-tool-result.png");
+        let tool_path = temp.path().join("earlier-tool-result.png");
         let fresh_path = temp.path().join("fresh-user-image.png");
         let png = valid_png();
-        std::fs::write(&stale_path, &png).unwrap();
+        std::fs::write(&tool_path, &png).unwrap();
         std::fs::write(&fresh_path, &png).unwrap();
 
-        let native_tool_content = native_carrier(
-            "tc1",
-            "generated screenshot",
-            &[stale_path.display().to_string()],
-        );
-
         let messages = vec![
-            ChatMessage::tool(native_tool_content),
+            ChatMessage::tool(native_carrier(
+                "tc1",
+                "generated screenshot",
+                &[tool_path.display().to_string()],
+            )),
             ChatMessage {
                 role: "assistant".to_string(),
                 content: "I generated the screenshot.".to_string(),
@@ -11483,33 +11451,18 @@ mod tests {
 
         let prepared = prepare_messages_for_provider(&messages, &MultimodalConfig::default())
             .await
-            .expect("preparation should strip stale tool images and normalize current user image");
+            .unwrap();
 
         assert!(prepared.contains_images);
-
-        let value: serde_json::Value = serde_json::from_str(&prepared.messages[0].content)
-            .expect("stale native tool result should remain valid JSON");
-        let inner = value
-            .get("content")
-            .and_then(|v| v.as_str())
-            .expect("content should remain a JSON string");
-        assert_eq!(inner, "generated screenshot");
         assert!(
-            carrier_image_targets(&prepared.messages[0].content).is_empty(),
-            "the stale tool image is stripped from the attachments array"
+            prepared.messages[0]
+                .content
+                .contains("data:image/png;base64,")
         );
-        assert!(!inner.contains("data:image"));
-        assert!(!inner.contains("stale-tool-result.png"));
-
         let (cleaned, refs) = parse_image_markers(&prepared.messages[2].content);
         assert_eq!(cleaned, "Now inspect this");
         assert_eq!(refs.len(), 1);
         assert!(refs[0].starts_with("data:image/png;base64,"));
-        assert!(
-            !prepared.messages[2]
-                .content
-                .contains("fresh-user-image.png")
-        );
     }
 
     #[tokio::test]
@@ -11581,78 +11534,44 @@ mod tests {
         );
     }
 
+    /// What still takes an earlier tool image out is the cap, in batches:
+    /// the oldest go first, whichever turn they belong to.
     #[tokio::test]
-    async fn prepare_messages_strips_tool_image_after_next_user_message() {
+    async fn the_image_cap_evicts_the_oldest_tool_images_across_turns() {
         let temp = tempfile::tempdir().unwrap();
-        let image_path = temp.path().join("same-turn-tool-result.png");
-        let png = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
-        std::fs::write(&image_path, png).unwrap();
+        let mut messages = Vec::new();
+        for turn in 0..4 {
+            let path = temp.path().join(format!("shot-{turn}.png"));
+            std::fs::write(&path, valid_png()).unwrap();
+            messages.push(ChatMessage::user(format!("screenshot {turn}")));
+            messages.push(ChatMessage::tool(native_carrier(
+                &format!("tc{turn}"),
+                "captured",
+                &[path.display().to_string()],
+            )));
+            messages.push(ChatMessage::assistant("done"));
+        }
+        messages.push(ChatMessage::user("and now?".to_string()));
 
-        let image_tool_content = native_carrier(
-            "tc_image",
-            "generated screenshot",
-            &[image_path.display().to_string()],
-        );
-        let weather_tool_content = native_carrier("tc_weather", "Sunny, 25C", &[]);
-
-        let messages = vec![
-            ChatMessage::user("Take a screenshot, then check the weather.".to_string()),
-            ChatMessage::assistant(
-                serde_json::json!({
-                    "content": "",
-                    "tool_calls": [
-                        {"id": "tc_image", "name": "screenshot", "arguments": "{}"}
-                    ]
-                })
-                .to_string(),
-            ),
-            ChatMessage::tool(image_tool_content),
-            ChatMessage::assistant(
-                serde_json::json!({
-                    "content": "",
-                    "tool_calls": [
-                        {"id": "tc_weather", "name": "weather", "arguments": "{}"}
-                    ]
-                })
-                .to_string(),
-            ),
-            ChatMessage::tool(weather_tool_content),
-            ChatMessage::user("What did you find?".to_string()),
-        ];
-
-        let prepared = prepare_messages_for_provider(&messages, &MultimodalConfig::default())
+        let config = MultimodalConfig {
+            max_images: 2,
+            ..Default::default()
+        };
+        let prepared = prepare_messages_for_provider(&messages, &config)
             .await
-            .expect("stale tool images should strip without loading them");
-
-        assert!(
-            !prepared.contains_images,
-            "once the next user message arrives the turn's tool images are stale"
-        );
-
-        let value: serde_json::Value = serde_json::from_str(&prepared.messages[2].content)
-            .expect("stale native tool result should remain valid JSON");
-        assert_eq!(
-            value.get("tool_call_id").and_then(|v| v.as_str()),
-            Some("tc_image")
-        );
-        let inner = value
-            .get("content")
-            .and_then(|v| v.as_str())
-            .expect("content should remain a JSON string");
-        assert_eq!(inner, "generated screenshot");
-        assert!(
-            carrier_image_targets(&prepared.messages[2].content).is_empty(),
-            "the turn's tool images are stale once the next user message arrives"
-        );
-        assert!(!inner.contains("data:image"));
-        assert!(!inner.contains("same-turn-tool-result.png"));
-
-        let weather_value: serde_json::Value = serde_json::from_str(&prepared.messages[4].content)
-            .expect("the text-only tool result should remain valid JSON");
-        assert_eq!(
-            weather_value.get("content").and_then(|v| v.as_str()),
-            Some("Sunny, 25C")
-        );
+            .unwrap();
+        let kept: Vec<bool> = [1usize, 4, 7, 10]
+            .iter()
+            .map(|&row| {
+                prepared.messages[row]
+                    .content
+                    .contains("data:image/png;base64,")
+            })
+            .collect();
+        let expected = images_kept_under_cap(4, 2);
+        assert_eq!(kept.iter().filter(|kept| **kept).count(), expected);
+        assert!(kept[3], "the newest tool image is the last to go");
+        assert!(!kept[0], "the oldest goes first");
     }
 
     #[tokio::test]
@@ -11842,12 +11761,12 @@ mod tests {
     }
 
     #[test]
-    fn count_image_markers_ignores_stale_tool_results() {
+    fn count_image_markers_counts_a_tool_result_of_an_earlier_turn() {
         let messages = vec![
             ChatMessage::tool(native_carrier(
                 "tc1",
                 "Generated",
-                &["/tmp/stale-tool.png".to_string()],
+                &["/tmp/earlier-tool.png".to_string()],
             )),
             ChatMessage {
                 role: "assistant".to_string(),
@@ -11856,7 +11775,7 @@ mod tests {
             ChatMessage::user("Next question".to_string()),
         ];
 
-        assert_eq!(count_image_markers(&messages), 0);
+        assert_eq!(count_image_markers(&messages), 1);
 
         let messages = vec![
             ChatMessage::user("Create an image".to_string()),

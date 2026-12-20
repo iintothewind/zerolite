@@ -2166,6 +2166,10 @@ async fn run_tool_call_loop_impl<'a>(
     // One `BudgetWarning` per turn at most (see `announce_budget_warning`).
     let mut budget_warning_sent = false;
 
+    // The tool definitions of the last request sent: the closing summary
+    // repeats them, so it extends that request instead of rewriting the
+    // prompt from the tool block on.
+    let mut last_request_tools: Option<Vec<crate::tools::ToolSpec>> = None;
     for iteration in 0..max_iterations {
         let mut has_new_user_input = iteration == 0;
         // Re-resolved every iteration, against the tools callable *right now*.
@@ -2313,6 +2317,10 @@ async fn run_tool_call_loop_impl<'a>(
                         pending_reported_usage,
                         observer,
                         turn_vision_source,
+                        max_iter::SummaryPrefix {
+                            tools: last_request_tools.as_deref(),
+                            tracker: prefix_tracker,
+                        },
                     )
                     .await;
                     *history_has_trim_breadcrumb = turn_state.crumb_present;
@@ -2998,6 +3006,7 @@ async fn run_tool_call_loop_impl<'a>(
         } else {
             None
         };
+        last_request_tools = request_tools.map(<[crate::tools::ToolSpec]>::to_vec);
         let llm_started_at = announce_llm_request(
             &ctx,
             &provider_request_messages,
@@ -4162,6 +4171,10 @@ async fn run_tool_call_loop_impl<'a>(
         pending_reported_usage,
         observer,
         turn_vision_source,
+        max_iter::SummaryPrefix {
+            tools: last_request_tools.as_deref(),
+            tracker: prefix_tracker,
+        },
     )
     .await;
     *history_has_trim_breadcrumb = turn_state.crumb_present;
