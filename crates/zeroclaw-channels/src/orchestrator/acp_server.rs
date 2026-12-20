@@ -4094,6 +4094,7 @@ fn map_tool_kind(name: &str) -> &'static str {
         | "hardware_memory_map"
         | "hardware_memory_read"
         | "image_info"
+        | "inspect_image"
         | "linkedin"
         | "microsoft365"
         | "model_routing_config"

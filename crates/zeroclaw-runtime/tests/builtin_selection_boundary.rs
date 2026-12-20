@@ -249,6 +249,7 @@ fn full_chat_fixture_names() -> BTreeSet<String> {
         "glob_search",
         "http_request",
         "image_info",
+        "inspect_image",
         "llm_task",
         "memory_export",
         "memory_forget",

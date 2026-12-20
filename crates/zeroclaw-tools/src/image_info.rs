@@ -132,7 +132,7 @@ impl Tool for ImageInfoTool {
     }
 
     fn description(&self) -> &str {
-        "Read image file metadata (format, dimensions, size). The image is also made available to vision-capable models via an inline image marker."
+        "Read image file metadata (format, dimensions, size). To look at the picture itself, call inspect_image with the path and a question."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {

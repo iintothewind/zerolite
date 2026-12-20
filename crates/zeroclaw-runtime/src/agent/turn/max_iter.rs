@@ -70,6 +70,22 @@ async fn emit_summary_attempt_usage(
     }
 }
 
+/// What a tool call the model made in place of the summary is answered with.
+const TOOL_CALL_NOT_RUN_AT_CAP: &str = "Not run: the turn reached its iteration limit before this call, so nothing was executed. Call it again in a later turn if it is still needed.";
+
+/// What makes the closing summary a continuation of the turn's last
+/// request instead of a new prompt.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SummaryPrefix<'a> {
+    /// The tool definitions that request carried. They render at the head of
+    /// the prompt, so a summary sent without them shares no prefix with it
+    /// and the provider reads the whole conversation again.
+    pub tools: Option<&'a [crate::tools::ToolSpec]>,
+    /// The conversation's request tracker, so the summary shows in a trace
+    /// like every other request.
+    pub tracker: Option<&'a crate::agent::prefix_tracker::PrefixTracker>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finish_after_max_iterations(
     injected_memory_preamble: &mut Option<super::MemoryPreamble>,
@@ -99,6 +115,7 @@ pub(crate) async fn finish_after_max_iterations(
     reported_usage: Option<super::ReportedRequestUsage>,
     observer: &dyn crate::observability::Observer,
     vision_source: Option<super::VisionProviderSource<'_>>,
+    prefix: SummaryPrefix<'_>,
 ) -> Result<String> {
     let exhaustion = limit.explanation();
     ::zeroclaw_log::record!(
@@ -120,7 +137,8 @@ pub(crate) async fn finish_after_max_iterations(
         return Err(limit.stop().into());
     }
 
-    // Graceful shutdown: ask the LLM for a final summary without tools
+    // Graceful shutdown: ask the LLM for a final summary. The prompt asks
+    // for text; the tool definitions stay in the request (`SummaryPrefix`).
     ::zeroclaw_log::record!(
         WARN,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -254,13 +272,18 @@ pub(crate) async fn finish_after_max_iterations(
                 );
                 messages.extend(transient_suffix);
             }
-            let (tokens_before, tokens_before_source) =
-                token_counter.measure(crate::agent::history::estimate_history_tokens(&messages));
+            // The request carries the tool schemas, so they count.
+            let schema_tokens = prefix
+                .tools
+                .map_or(0, crate::agent::history::estimate_tool_schema_tokens);
+            let (tokens_before, tokens_before_source) = token_counter
+                .measure(crate::agent::history::estimate_history_tokens(&messages) + schema_tokens);
             let mut dropped_messages = 0;
             let mut dropped_turns = 0;
             loop {
-                let (tokens, tokens_source) = token_counter
-                    .measure(crate::agent::history::estimate_history_tokens(&messages));
+                let (tokens, tokens_source) = token_counter.measure(
+                    crate::agent::history::estimate_history_tokens(&messages) + schema_tokens,
+                );
                 let mut trim = super::trim_whole_turns_for_dispatch(
                     injected_memory_preamble,
                     history,
@@ -354,7 +377,6 @@ pub(crate) async fn finish_after_max_iterations(
                     );
                 }
                 if floor {
-                    // The summary call is tools-free, so the schemas cost nothing here.
                     return Err(super::context_window_exceeded_error(
                         (provider_name, &selected_model),
                         context_limits,
@@ -363,20 +385,30 @@ pub(crate) async fn finish_after_max_iterations(
                         (
                             crate::agent::history::estimate_history_tokens(&messages),
                             crate::agent::history::estimate_system_floor_tokens(&messages),
-                            0,
+                            schema_tokens,
                         ),
                     ));
                 }
                 break;
             }
+            let thinking = zeroclaw_api::NATIVE_THINKING_OVERRIDE
+                .try_with(Clone::clone)
+                .ok()
+                .flatten();
             let summary_request = zeroclaw_providers::ChatRequest {
                 messages: &messages,
-                tools: None, // No tools — force a text response
-                thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                    .try_with(Clone::clone)
-                    .ok()
-                    .flatten(),
+                tools: prefix.tools,
+                thinking,
             };
+            super::provider_call::record_llm_request(
+                model_provider,
+                &messages,
+                prefix.tools,
+                prefix.tracker,
+                &selected_model,
+                turn_id,
+                0,
+            );
             let access = crate::agent::turn::execution::ResolvedModelAccess {
                 model_provider,
                 provider_name,
@@ -395,15 +427,14 @@ pub(crate) async fn finish_after_max_iterations(
             // call. Metering is a no-op when the turn is unscoped. The stream is
             // consumed into a buffer: a long summary over a large prefill must not
             // hit the provider's total non-streaming request timeout.
+            let transport = crate::agent::turn::execution::ModelQueryTransport::BufferedStream {
+                cancellation_token,
+                turn_id,
+            };
+            // A reply that calls a tool instead of writing text is settled
+            // below, without another request.
             access
-                .run_model_query(
-                    summary_request,
-                    crate::agent::turn::execution::ModelQueryTransport::BufferedStream {
-                        cancellation_token,
-                        turn_id,
-                    },
-                    &mut summary_attempts,
-                )
+                .run_model_query(summary_request, transport, &mut summary_attempts)
                 .await
         };
         match pacing.step_timeout_secs {
@@ -495,7 +526,79 @@ pub(crate) async fn finish_after_max_iterations(
         }
     };
 
+    // Graceful shutdown with a visible reason so the user knows why the
+    // agent stopped making progress.
+    let stop_reason = match limit {
+        CompletionLimit::LocalIterations(max_iterations) => {
+            crate::i18n::get_required_cli_string_with_args(
+                "turn-max-iterations-reached",
+                &[("max_iterations", &max_iterations.to_string())],
+            )
+        }
+        CompletionLimit::ExecutionTree => {
+            crate::i18n::get_required_cli_string("turn-execution-tree-budget-reached")
+        }
+    };
+
     let raw_text = resp.text.unwrap_or_default();
+    // ZeroLite (prompt-cache-prefix R8): asked for a summary with the tools
+    // still on offer, the model called one instead. The cap's purpose is that
+    // nothing more runs and the turn ends, and both hold without a summary:
+    // each call is answered as not run, and the turn stops on the notice.
+    // Asking again without tools would send a request with another head.
+    if raw_text.trim().is_empty() && prefix.tools.is_some() && !resp.tool_calls.is_empty() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_category(::zeroclaw_log::EventCategory::Agent)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({
+                    "model": model,
+                    "tool_calls": resp.tool_calls.len(),
+                    "trace_id": turn_id,
+                })),
+            "final summary came back as tool calls; none run, turn ended without a summary"
+        );
+        let from = history.len();
+        history.push(summary_prompt);
+        let not_run: Vec<_> = resp
+            .tool_calls
+            .iter()
+            .map(|call| super::results_collect::ToolRoundResult {
+                tool_call_id: Some(call.id.clone()),
+                output: TOOL_CALL_NOT_RUN_AT_CAP.to_string(),
+                attachments: Vec::new(),
+            })
+            .collect();
+        super::history_append::append_tool_round_to_history(
+            history,
+            super::parse_response::build_native_assistant_history(
+                "",
+                &resp.tool_calls,
+                resp.reasoning_content.as_deref(),
+            ),
+            &resp.tool_calls,
+            &not_run,
+            "",
+            true,
+        );
+        // The turn still ends on an assistant message, as every turn does.
+        history.push(ChatMessage::assistant(stop_reason.clone()));
+        if let Some(out) = &mut new_messages_out {
+            out.extend_from_slice(&history[from..]);
+        }
+        let segment = if accumulated_display_text.trim().is_empty() {
+            stop_reason
+        } else {
+            format!("\n\n{stop_reason}")
+        };
+        super::events::emit_posthoc_turn_chunk(event_tx, &segment).await;
+        if let Some(tx) = on_delta {
+            let _ = tx.send(StreamDelta::Text(segment.clone())).await;
+        }
+        accumulated_display_text.push_str(&segment);
+        return Ok(accumulated_display_text);
+    }
     if raw_text.is_empty() {
         return Err(limit.stop().into());
     }
@@ -505,8 +608,8 @@ pub(crate) async fn finish_after_max_iterations(
     // normalization step. Apply the display hygiene the ordinary final
     // response already gets before anything is emitted -- strip hidden think
     // content and trailing terminal markers, then withhold text that looks
-    // like an internal tool-protocol envelope. The summary call passes
-    // `tools: None`, so the tools-free detector is the matching contract.
+    // like an internal tool-protocol envelope. A summary is text, never a
+    // call, so the tools-free detector is the matching contract.
     let display_text = strip_trailing_terminal_markers(&strip_think_tags(&raw_text));
     let protocol_suppressed =
         super::protocol_detect::detect_internal_protocol_without_tools(&display_text).is_some();
@@ -542,19 +645,6 @@ pub(crate) async fn finish_after_max_iterations(
         out.push(summary_msg.clone());
     }
     history.push(summary_msg);
-    // Graceful shutdown with a visible reason so the user knows why the
-    // agent stopped making progress.
-    let stop_reason = match limit {
-        CompletionLimit::LocalIterations(max_iterations) => {
-            crate::i18n::get_required_cli_string_with_args(
-                "turn-max-iterations-reached",
-                &[("max_iterations", &max_iterations.to_string())],
-            )
-        }
-        CompletionLimit::ExecutionTree => {
-            crate::i18n::get_required_cli_string("turn-execution-tree-budget-reached")
-        }
-    };
     let segment = format!("{display_text}\n\n{stop_reason}");
     // This summary is the turn's only visible output on the max-iteration
     // exit path, and it comes from a buffered call (the stream, if any, is
@@ -573,7 +663,7 @@ pub(crate) async fn finish_after_max_iterations(
 
 #[cfg(test)]
 mod graceful_summary_metering_tests {
-    use super::{CompletionLimit, finish_after_max_iterations};
+    use super::{CompletionLimit, SummaryPrefix, finish_after_max_iterations};
     use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
     use crate::agent::turn::{LoopKnobs, StreamDelta};
     use async_trait::async_trait;
@@ -717,6 +807,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            SummaryPrefix::default(),
         )
         .await
     }
@@ -1180,6 +1271,7 @@ mod graceful_summary_metering_tests {
                 None,
                 &crate::observability::NoopObserver,
                 None,
+                SummaryPrefix::default(),
             )
             .await;
             assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1333,6 +1425,7 @@ mod graceful_summary_metering_tests {
                 None,
                 &crate::observability::NoopObserver,
                 None,
+                SummaryPrefix::default(),
             )
             .await
             .expect("graceful summary succeeds");
@@ -1410,6 +1503,7 @@ mod graceful_summary_metering_tests {
                 None,
                 &crate::observability::NoopObserver,
                 None,
+                SummaryPrefix::default(),
             )
             .await
             .expect_err("summary prompt must be included in the floor decision");
@@ -1498,6 +1592,7 @@ mod graceful_summary_metering_tests {
             }),
             &crate::observability::NoopObserver,
             None,
+            SummaryPrefix::default(),
         )
         .await
         .expect("the summary fits once the old turn is dropped");
@@ -1581,6 +1676,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            SummaryPrefix::default(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1665,6 +1761,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            SummaryPrefix::default(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1764,6 +1861,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            SummaryPrefix::default(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1846,6 +1944,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            SummaryPrefix::default(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1938,6 +2037,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            SummaryPrefix::default(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -1993,6 +2093,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            SummaryPrefix::default(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -2080,6 +2181,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            SummaryPrefix::default(),
         )
         .await
         .expect("graceful summary should succeed");
@@ -2170,6 +2272,7 @@ mod graceful_summary_metering_tests {
             None,
             &crate::observability::NoopObserver,
             None,
+            SummaryPrefix::default(),
         )
         .await
         .expect("graceful summary should succeed");

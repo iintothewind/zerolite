@@ -17,15 +17,29 @@ use parking_lot::Mutex as PlMutex;
 use zeroclaw_memory::MEMORY_CONTEXT_OPEN;
 
 type Requests = Arc<PlMutex<Vec<Vec<ChatMessage>>>>;
+/// The tool names each request offered, `None` for a request without tools.
+type RequestTools = Arc<PlMutex<Vec<Option<Vec<String>>>>>;
 
 /// Answers from a script and records every request's messages.
 struct RecordingProvider {
     responses: PlMutex<Vec<zeroclaw_providers::ChatResponse>>,
     requests: Requests,
+    request_tools: RequestTools,
+    /// Declares native tool calling and vision, as a provider that is sent
+    /// tool definitions and pictures does.
+    wire: bool,
 }
 
 #[async_trait]
 impl ModelProvider for RecordingProvider {
+    fn supports_native_tools(&self) -> bool {
+        self.wire
+    }
+
+    fn supports_vision(&self) -> bool {
+        self.wire
+    }
+
     fn has_stable_request_identity(&self, _model: &str) -> bool {
         true
     }
@@ -47,6 +61,11 @@ impl ModelProvider for RecordingProvider {
         _temperature: Option<f64>,
     ) -> Result<zeroclaw_providers::ChatResponse> {
         self.requests.lock().push(request.messages.to_vec());
+        self.request_tools.lock().push(
+            request
+                .tools
+                .map(|tools| tools.iter().map(|tool| tool.name.clone()).collect()),
+        );
         let mut responses = self.responses.lock();
         if responses.is_empty() {
             return Ok(text("done"));
@@ -115,9 +134,46 @@ impl Tool for ProbeTool {
 }
 zeroclaw_api::mock_tool_attribution!(ProbeTool);
 
+/// A real 1x1 PNG: image preparation drops bytes it cannot decode.
+const ONE_PIXEL_PNG: [u8; 69] = [
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0xC9, 0xFE, 0x92, 0xEF, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+/// A tool whose result carries a picture, as a screenshot tool's does.
+struct ShotTool {
+    path: std::path::PathBuf,
+}
+
+#[async_trait]
+impl Tool for ShotTool {
+    fn name(&self) -> &str {
+        "shot"
+    }
+    fn description(&self) -> &str {
+        "returns a picture"
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+    async fn execute(&self, _args: serde_json::Value) -> Result<crate::tools::ToolResult> {
+        Ok(crate::tools::ToolResult::ok("captured").with_attachment(
+            zeroclaw_api::media::RenderedMarker {
+                target: self.path.display().to_string(),
+                kind: zeroclaw_api::media::MarkerKind::Image,
+            },
+        ))
+    }
+}
+zeroclaw_api::mock_tool_attribution!(ShotTool);
+
 struct Fixture {
     agent: Agent,
     requests: Requests,
+    request_tools: RequestTools,
 }
 
 /// How the fixture's agent speaks tools: the provider's own tool calls, or
@@ -126,6 +182,9 @@ struct Fixture {
 enum Tools {
     Native,
     Prompt,
+    /// Native, on a provider that declares it: requests carry the tool
+    /// definitions and tool-result pictures.
+    Wire,
 }
 
 fn fixture_with(
@@ -137,7 +196,7 @@ fn fixture_with(
     // The agent picks its dispatcher per turn from this setting, so it is
     // what decides how the history is rendered into a request.
     let dispatcher: Box<dyn ToolDispatcher> = match tools {
-        Tools::Native => {
+        Tools::Native | Tools::Wire => {
             resolved.tool_dispatcher = "native".into();
             Box::new(NativeToolDispatcher)
         }
@@ -147,11 +206,14 @@ fn fixture_with(
         }
     };
     let requests: Requests = Arc::default();
+    let request_tools: RequestTools = Arc::default();
     let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
     let agent = Agent::builder()
         .model_provider(Box::new(RecordingProvider {
             responses: PlMutex::new(responses),
             requests: requests.clone(),
+            request_tools: request_tools.clone(),
+            wire: matches!(tools, Tools::Wire),
         }))
         .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
             vec![Box::new(ProbeTool)],
@@ -168,7 +230,11 @@ fn fixture_with(
         })
         .build()
         .expect("agent builder should succeed");
-    Fixture { agent, requests }
+    Fixture {
+        agent,
+        requests,
+        request_tools,
+    }
 }
 
 fn fixture(
@@ -742,6 +808,8 @@ async fn a_trim_inside_the_loop_hands_back_a_history_without_preambles() {
             text("four"),
         ]),
         requests: fx.requests.clone(),
+        request_tools: Arc::default(),
+        wire: false,
     });
     fx.agent.turn("a turn that overflows").await.unwrap();
 
@@ -1140,4 +1208,249 @@ async fn a_shake_note_on_a_deleted_turn_is_owed_again() {
         again.last().unwrap().content
     );
     assert!(!fx.agent.shake_note_pending());
+}
+
+/// A turn that runs out of tool rounds closes with a summary request. That
+/// request repeats the last one, tool definitions included: they render at
+/// the head of the prompt, so a summary sent without them shares no prefix
+/// with the turn and the provider reads the whole conversation again (seen
+/// live: 0 of 28979 tokens reused).
+#[tokio::test]
+async fn the_summary_after_the_last_tool_round_extends_the_turn() {
+    let resolved = zeroclaw_config::schema::ResolvedRuntime {
+        max_tool_iterations: 2,
+        ..Default::default()
+    };
+    let mut fx = fixture_with(
+        Arc::new(KeywordMemory::default()),
+        vec![
+            tool_call("c1"),
+            tool_call("c2"),
+            text("this is where it stands"),
+            text("carrying on"),
+        ],
+        Tools::Wire,
+        resolved,
+    );
+
+    streamed(&mut fx.agent, "probe until you are stopped").await;
+    {
+        let requests = fx.requests.lock();
+        let tools = fx.request_tools.lock();
+        assert_eq!(requests.len(), 3, "two tool rounds and the summary");
+        assert_extends(&requests[1], &requests[2]);
+        assert_eq!(tools[1], Some(vec!["probe".to_string()]));
+        assert_eq!(
+            tools[2], tools[1],
+            "the summary offers what the turn offered"
+        );
+    }
+
+    // The summary is part of the conversation the next turn continues.
+    streamed(&mut fx.agent, "go on").await;
+    let requests = fx.requests.lock();
+    assert_extends(&requests[2], &requests[3]);
+}
+
+/// Asked for text with the tools still on offer, a model may call one
+/// anyway. Nothing runs it and nothing is asked again: the call is answered
+/// as not run, the turn ends on the stop notice, and the next turn extends
+/// the summary request.
+#[tokio::test]
+async fn a_summary_answered_with_a_tool_call_ends_the_turn_without_another_request() {
+    let resolved = zeroclaw_config::schema::ResolvedRuntime {
+        max_tool_iterations: 1,
+        ..Default::default()
+    };
+    let mut fx = fixture_with(
+        Arc::new(KeywordMemory::default()),
+        vec![tool_call("c1"), tool_call("c2"), text("carrying on")],
+        Tools::Wire,
+        resolved,
+    );
+
+    streamed(&mut fx.agent, "probe until you are stopped").await;
+    assert_eq!(fx.requests.lock().len(), 2, "the summary is asked once");
+    assert!(
+        matches!(
+            fx.agent.history.last(),
+            Some(ConversationMessage::Chat(chat))
+                if chat.role == "assistant" && chat.content.contains("maximum tool iterations")
+        ),
+        "the turn ends on the stop notice"
+    );
+    let not_run = fx
+        .agent
+        .history
+        .iter()
+        .filter_map(|message| match message {
+            ConversationMessage::ToolResults(results) => Some(results),
+            _ => None,
+        })
+        .flatten()
+        .find(|result| result.tool_call_id == "c2")
+        .expect("the call made in place of the summary has a result");
+    assert!(not_run.content.starts_with("Not run:"));
+
+    streamed(&mut fx.agent, "carry on").await;
+    let requests = fx.requests.lock();
+    let tools = fx.request_tools.lock();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        tools.iter().all(Option::is_some),
+        "every request keeps the tools"
+    );
+    assert_extends(&requests[0], &requests[1]);
+    assert_extends(&requests[1], &requests[2]);
+}
+
+/// A picture a tool produced reaches the model as a path in the result
+/// text, never as pixels: pixels in a tool result were taken out again by
+/// the image cap or at the end of the turn, which rewrote a message the
+/// provider had cached (seen live: prefix kept 7 of 29, then 26 of 92).
+#[tokio::test]
+async fn a_tool_picture_is_a_path_in_every_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let picture = temp.path().join("shot.png");
+    std::fs::write(&picture, ONE_PIXEL_PNG).unwrap();
+
+    let mut fx = fixture_with(
+        Arc::new(KeywordMemory::default()),
+        vec![
+            zeroclaw_providers::ChatResponse {
+                tool_calls: vec![zeroclaw_providers::ToolCall {
+                    id: "s1".into(),
+                    name: "shot".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                ..tool_call("s1")
+            },
+            text("that is the picture"),
+            text("still the same picture"),
+            text("and again"),
+        ],
+        Tools::Wire,
+        zeroclaw_config::schema::ResolvedRuntime::default(),
+    );
+    fx.agent.tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
+        Box::new(ProbeTool),
+        Box::new(ShotTool { path: picture }),
+    ]);
+
+    streamed(&mut fx.agent, "take a picture").await;
+    streamed(&mut fx.agent, "what does it show").await;
+    streamed(&mut fx.agent, "anything else").await;
+
+    let requests = fx.requests.lock();
+    assert_eq!(requests.len(), 4);
+    for request in requests.iter() {
+        assert!(
+            !request
+                .iter()
+                .any(|message| message.content.contains("data:image")),
+            "no request carries the picture's pixels"
+        );
+    }
+    assert!(
+        requests[1]
+            .iter()
+            .any(|message| message.role == "tool" && message.content.contains("shot.png")),
+        "the result names the file"
+    );
+    for index in 1..requests.len() {
+        assert_extends(&requests[index - 1], &requests[index]);
+    }
+}
+
+/// The loop trims in the middle of a turn and drops a whole turn. The
+/// requests the same turn sends after that extend the trimmed one: seen
+/// live, the request right after such a trim kept 2 of 67 messages.
+async fn requests_after_a_trim_inside_a_turn(tools: Tools, streamed_path: bool) {
+    const WINDOW: usize = 40_000;
+    let mut resolved = zeroclaw_config::schema::ResolvedRuntime {
+        model_context_window: WINDOW,
+        ..Default::default()
+    };
+    // The budget sits at the window: only the loop's own cascade can fire.
+    resolved.context.trim_threshold_percent = 100;
+
+    let padding = "x".repeat(20_000);
+    let mut fx = fixture_with(
+        facts(),
+        // Every earlier turn has a tool round of its own, so the trim first
+        // strips those and then drops a turn.
+        vec![
+            tool_call("early-1"),
+            text(&format!("one {padding}")),
+            tool_call("early-2"),
+            text(&format!("two {padding}")),
+            tool_call("early-3"),
+            text(&format!("three {padding}")),
+        ],
+        tools,
+        resolved,
+    );
+    let wire = matches!(tools, Tools::Wire);
+    for message in ["where do we deploy", "when is the backup", "who owns alpha"] {
+        if streamed_path {
+            streamed(&mut fx.agent, message).await;
+        } else {
+            fx.agent.turn(message).await.unwrap();
+        }
+    }
+    assert!(!fx.agent.history_has_trim_breadcrumb);
+
+    let before = crate::agent::history::estimate_history_tokens(
+        &fx.agent
+            .tool_dispatcher
+            .to_provider_messages(&fx.agent.history),
+    );
+    assert!(before < WINDOW, "the fixture starts under the window");
+    let reply = "y".repeat(4 * (WINDOW + 3_000 - before));
+    fx.agent.model_provider = Box::new(RecordingProvider {
+        responses: PlMutex::new(vec![
+            zeroclaw_providers::ChatResponse {
+                text: Some(reply),
+                ..tool_call("round-1")
+            },
+            tool_call("round-2"),
+            tool_call("round-3"),
+            text("four"),
+        ]),
+        requests: fx.requests.clone(),
+        request_tools: Arc::default(),
+        wire,
+    });
+    let first_of_turn = fx.requests.lock().len();
+    if streamed_path {
+        streamed(&mut fx.agent, "a turn that overflows").await;
+    } else {
+        fx.agent.turn("a turn that overflows").await.unwrap();
+    }
+    assert!(fx.agent.history_has_trim_breadcrumb, "the loop trimmed");
+
+    let requests = fx.requests.lock();
+    assert_eq!(
+        requests.len(),
+        first_of_turn + 4,
+        "four requests in the turn"
+    );
+    // The second request of the turn is the trimmed one.
+    assert!(
+        requests[first_of_turn + 1].len() < requests[first_of_turn].len() + 2,
+        "the second request dropped a turn"
+    );
+    assert_extends(&requests[first_of_turn + 1], &requests[first_of_turn + 2]);
+    assert_extends(&requests[first_of_turn + 2], &requests[first_of_turn + 3]);
+}
+
+#[tokio::test]
+async fn requests_after_a_trim_inside_a_turn_extend_it() {
+    requests_after_a_trim_inside_a_turn(Tools::Native, false).await;
+}
+
+#[tokio::test]
+async fn requests_after_a_trim_inside_a_streamed_turn_extend_it() {
+    requests_after_a_trim_inside_a_turn(Tools::Wire, true).await;
 }

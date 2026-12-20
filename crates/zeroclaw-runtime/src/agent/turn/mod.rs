@@ -2166,6 +2166,10 @@ async fn run_tool_call_loop_impl<'a>(
     // One `BudgetWarning` per turn at most (see `announce_budget_warning`).
     let mut budget_warning_sent = false;
 
+    // The tool definitions of the last request sent: the closing summary
+    // repeats them, so it extends that request instead of rewriting the
+    // prompt from the tool block on.
+    let mut last_request_tools: Option<Vec<crate::tools::ToolSpec>> = None;
     for iteration in 0..max_iterations {
         let mut has_new_user_input = iteration == 0;
         // Re-resolved every iteration, against the tools callable *right now*.
@@ -2313,6 +2317,10 @@ async fn run_tool_call_loop_impl<'a>(
                         pending_reported_usage,
                         observer,
                         turn_vision_source,
+                        max_iter::SummaryPrefix {
+                            tools: last_request_tools.as_deref(),
+                            tracker: prefix_tracker,
+                        },
                     )
                     .await;
                     *history_has_trim_breadcrumb = turn_state.crumb_present;
@@ -2998,6 +3006,7 @@ async fn run_tool_call_loop_impl<'a>(
         } else {
             None
         };
+        last_request_tools = request_tools.map(<[crate::tools::ToolSpec]>::to_vec);
         let llm_started_at = announce_llm_request(
             &ctx,
             &provider_request_messages,
@@ -4162,6 +4171,10 @@ async fn run_tool_call_loop_impl<'a>(
         pending_reported_usage,
         observer,
         turn_vision_source,
+        max_iter::SummaryPrefix {
+            tools: last_request_tools.as_deref(),
+            tracker: prefix_tracker,
+        },
     )
     .await;
     *history_has_trim_breadcrumb = turn_state.crumb_present;
@@ -7185,7 +7198,7 @@ mod active_route_context_tests {
     // `run_tool_call_loop` (rather than trimming a fixture by hand) is
     // what exercises the per-iteration gate.
     #[tokio::test]
-    async fn tool_image_switches_route_and_retrims_before_vision_dispatch() {
+    async fn a_tool_image_does_not_switch_the_route_or_trim() {
         use crate::agent::loop_::{
             ResolvedAgentExecution, ResolvedIo, ResolvedModelAccess, ResolvedRuntimeKnobs, ToolLoop,
         };
@@ -7463,8 +7476,11 @@ vision_model_provider = "custom.vision"
         })
         .await;
 
-        // A HistoryTrimmed event must have fired: proactive trimming ran when
-        // the route switched to the 7.2k vision budget on the second iteration.
+        // ZeroLite (prompt-cache-prefix R9): the tool's image reaches the
+        // model as a path in the result text, so the turn stays on the text
+        // route, whose budget keeps the history: no switch to the 7.2k vision
+        // route, and no trim. (Upstream sent the image as pixels, which moved
+        // the second iteration to the vision route and trimmed for it.)
         let mut trimmed = false;
         while let Ok(ev) = event_rx.try_recv() {
             if matches!(ev, TurnEvent::HistoryTrimmed { .. }) {
@@ -7472,14 +7488,20 @@ vision_model_provider = "custom.vision"
             }
         }
         assert!(
-            trimmed,
-            "switching to the smaller vision route must trigger proactive trimming \
-             before dispatch, even though it happens after iteration 0"
+            !trimmed,
+            "a tool image must not move the turn to a smaller route"
         );
-        assert!(
-            calls.load(Ordering::SeqCst) >= 1,
-            "the text primary must have been called at least once"
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the text primary serves the request after the tool round too"
         );
+        let result = history
+            .iter()
+            .find(|message| message.role == "tool")
+            .expect("the tool result is in the history");
+        assert!(result.content.contains("Image file: "));
+        assert!(result.content.contains("inspect_image"));
     }
 }
 
@@ -8896,7 +8918,15 @@ mod sop_step_reassembly_tests {
             _model: &str,
             _temperature: Option<f64>,
         ) -> Result<ChatResponse> {
-            if request.tools.is_none_or(<[_]>::is_empty) {
+            // The summary request keeps the turn's tools (prompt-cache-prefix
+            // R8); it is told apart by the runtime-written prompt it ends on.
+            let asks_for_summary = request.messages.last().is_some_and(|message| {
+                message.role == "user"
+                    && message
+                        .content
+                        .starts_with(zeroclaw_api::tool_carrier::TOOL_RESULTS_PREFIX)
+            });
+            if asks_for_summary || request.tools.is_none_or(<[_]>::is_empty) {
                 return Ok(ChatResponse {
                     text: Some("local-cap-summary".into()),
                     tool_calls: Vec::new(),

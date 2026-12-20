@@ -38,6 +38,7 @@ import ChatWorkspace from '@/pages/ChatWorkspace';
 import ToolCallCard from '@/components/ToolCallCard';
 import ToolCallGroup from '@/components/ToolCallGroup';
 import ToolCallPreviewCard from '@/components/ToolCallPreviewCard';
+import LiveThinkingTail from '@/components/LiveThinkingTail';
 import { hasChatImage, stepsHaveChatImage } from '@/components/chatImage.logic';
 import { formatMessageId, formatMsgTime, messageTooltip } from '@/lib/messageMeta.logic';
 import { copyText } from '@/lib/clipboard';
@@ -1304,7 +1305,7 @@ export function AgentChatInner({
                   {live.answer.thinking && (
                     <details className="mb-1" open={keepThinkingCollapsed ? undefined : !live.answer.text}>
                       <summary className="text-xs cursor-pointer select-none text-pc-text-muted">{t('agentchat.thinking')}{!live.answer.text && '...'}</summary>
-                      <pre className="text-xs mt-1 whitespace-pre-wrap break-words leading-snug overflow-auto max-h-60 p-1.5 rounded-[var(--radius-sm)] text-pc-text-muted bg-pc-code">{live.answer.thinking}</pre>
+                      <LiveThinkingTail text={live.answer.thinking} />
                     </details>
                   )}
                   {live.answer.text && <p className={`${compact ? 'text-xs' : 'text-sm'} whitespace-pre-wrap break-words leading-snug`}>{live.answer.text}</p>}

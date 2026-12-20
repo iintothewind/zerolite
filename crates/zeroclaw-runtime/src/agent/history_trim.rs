@@ -269,18 +269,11 @@ pub(crate) fn remove_positions<T>(rows: &mut Vec<T>, positions: &[usize]) {
 
 /// Native tool rows of the turn spanning `span` (boundary row excluded):
 /// every `tool` row and every assistant row immediately followed by one.
-/// A prompt-mode turn (a `[Tool results]` user carrier) yields nothing: its
-/// carrier is a chat row, and stripping it would desync durable chat-row
-/// accounting.
+/// A `[Tool results]` user carrier is a chat row and is never one of them:
+/// a prompt-mode turn has no `tool` row, so it yields nothing, and a native
+/// turn that ended on a runtime-written carrier (the round-cap summary
+/// prompt) gives up its native rows and keeps the carrier.
 fn chat_tool_rows_in_turn(history: &[ChatMessage], span: std::ops::Range<usize>) -> Vec<usize> {
-    let rows = &history[span.clone()];
-    if rows.iter().any(|m| {
-        m.role == "user"
-            && m.content
-                .starts_with(zeroclaw_api::tool_carrier::TOOL_RESULTS_PREFIX)
-    }) {
-        return Vec::new();
-    }
     (span.start + 1..span.end)
         .filter(|&i| {
             let role = history[i].role.as_str();
@@ -298,19 +291,6 @@ fn conversation_tool_rows_in_turn(
     history: &[ConversationMessage],
     span: std::ops::Range<usize>,
 ) -> Vec<usize> {
-    let rows = &history[span.clone()];
-    if rows.iter().any(|m| {
-        matches!(
-            m,
-            ConversationMessage::Chat(chat)
-                if chat.role == "user"
-                    && chat
-                        .content
-                        .starts_with(zeroclaw_api::tool_carrier::TOOL_RESULTS_PREFIX)
-        )
-    }) {
-        return Vec::new();
-    }
     (span.start + 1..span.end)
         .filter(|&i| {
             matches!(
@@ -2335,6 +2315,44 @@ mod tests {
         let r = trim_to_fit_with_crumb(h, 5, chat_price(&floor) + 10, 0, false, 0);
         assert_eq!(rows(&r.history), rows(&floor));
         assert_eq!(r.dropped_turns, 1);
+    }
+
+    /// A turn stopped at the round cap ends on a runtime-written
+    /// `[Tool results]` carrier (the summary prompt). Its native tool rows
+    /// are stripped like any other turn's and the carrier stays: such a turn
+    /// used to count as prompt-mode, so a conversation of capped turns lost
+    /// whole turns while their tool output was still there to remove.
+    #[test]
+    fn a_turn_stopped_at_the_round_cap_gives_up_its_tool_rows() {
+        let summary_prompt =
+            user("[Tool results]\n[Tool attachments: 0]\nAgent exceeded maximum tool iterations");
+        let h = vec![
+            sys("system"),
+            user("t1"),
+            native_call("c1"),
+            native_result("c1"),
+            summary_prompt.clone(),
+            asst("summary1"),
+            user("t2"),
+        ];
+        let step = plan_next_chat_trim_step(&h, 5, false).expect("a strip");
+        assert_eq!(step.kind, TrimStepKind::StripToolRounds);
+        assert_eq!(step.removed, vec![2, 3]);
+
+        let kept = vec![
+            sys("system"),
+            user("t1"),
+            summary_prompt,
+            asst("summary1"),
+            user("t2"),
+        ];
+        let r = trim_to_fit_with_crumb(h, 5, chat_price(&kept) + 200, 0, false, 0);
+        assert_eq!(r.dropped_turns, 0);
+        let without_crumb: Vec<_> = rows(&r.history)
+            .into_iter()
+            .filter(|(_, content)| !is_trim_breadcrumb(content))
+            .collect();
+        assert_eq!(without_crumb, rows(&kept));
     }
 
     #[test]

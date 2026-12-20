@@ -7,7 +7,15 @@
 //! `attachments` array in each native envelope (always present, `[]` for
 //! none) and a `[Tool attachments: N]` count line plus N marker lines in the
 //! prompt-mode carrier (N aggregated across the round's tools).
+//!
+//! ZeroLite (prompt-cache-prefix R9): an image a tool produced is never one
+//! of those attachments. It is written into the result text as a path, so
+//! the result is the same bytes in every request that carries it, and the
+//! model looks at the picture with `inspect_image`. A declared tool image
+//! was sent as pixels, and the per-request image cap later took the pixels
+//! out of a message the provider had already cached.
 
+use zeroclaw_api::media::{MarkerKind, RenderedMarker};
 use zeroclaw_api::tool_carrier::{render_native_attachments, render_prompt_tool_carrier};
 use zeroclaw_providers::{ChatMessage, ToolCall};
 
@@ -38,10 +46,14 @@ pub(crate) fn append_tool_round_to_history(
         } else {
             let round_attachments: Vec<_> = individual_results
                 .iter()
+                .flat_map(|result| carried_attachments(&result.attachments))
+                .collect();
+            let round_images: Vec<_> = individual_results
+                .iter()
                 .flat_map(|result| result.attachments.iter().cloned())
                 .collect();
             history.push(ChatMessage::user(render_prompt_tool_carrier(
-                tool_results,
+                &with_image_references(tool_results, &round_images),
                 &round_attachments,
             )));
         }
@@ -68,16 +80,49 @@ pub(crate) fn append_tool_round_to_history(
 fn native_tool_carrier(tool_call_id: Option<&str>, result: &ToolRoundResult) -> String {
     let tool_msg = serde_json::json!({
         "tool_call_id": tool_call_id,
-        "content": result.output,
-        "attachments": render_native_attachments(&result.attachments),
+        "content": with_image_references(&result.output, &result.attachments),
+        "attachments": render_native_attachments(&carried_attachments(&result.attachments)),
     });
     tool_msg.to_string()
+}
+
+/// What a tool declared that still rides the carrier: everything but images.
+fn carried_attachments(attachments: &[RenderedMarker]) -> Vec<RenderedMarker> {
+    attachments
+        .iter()
+        .filter(|marker| marker.kind != MarkerKind::Image)
+        .cloned()
+        .collect()
+}
+
+/// The result text, followed by one line for each image the tool produced.
+/// The line names the file; an image returned as inline data has no file to
+/// name and is only counted.
+fn with_image_references(text: &str, attachments: &[RenderedMarker]) -> String {
+    let mut out = text.to_string();
+    for marker in attachments
+        .iter()
+        .filter(|marker| marker.kind == MarkerKind::Image)
+    {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if marker.target.starts_with("data:") {
+            out.push_str("Image produced as inline data; it is not shown here.");
+        } else {
+            out.push_str("Image file: ");
+            out.push_str(&marker.target);
+            out.push_str(
+                " (not shown here; call inspect_image with this path and a question to look at it)",
+            );
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zeroclaw_api::media::{MarkerKind, RenderedMarker};
 
     fn image(target: &str) -> RenderedMarker {
         RenderedMarker {
@@ -114,10 +159,64 @@ mod tests {
         assert_eq!(history[1].role, "tool");
         let value: serde_json::Value = serde_json::from_str(&history[1].content).unwrap();
         assert_eq!(value["tool_call_id"], "call-1");
-        assert_eq!(value["content"], "File: /tmp/shot.png");
+        assert_eq!(
+            value["content"],
+            "File: /tmp/shot.png\nImage file: /tmp/shot.png (not shown here; call inspect_image with this path and a question to look at it)"
+        );
         assert_eq!(
             value["attachments"],
-            serde_json::json!([{"kind": "image", "target": "/tmp/shot.png"}])
+            serde_json::json!([]),
+            "a tool image is a path in the text, never a declared attachment"
+        );
+    }
+
+    #[test]
+    fn a_document_attachment_still_rides_the_carrier() {
+        let mut history = Vec::new();
+        let document = RenderedMarker {
+            target: "/tmp/report.pdf".to_string(),
+            kind: MarkerKind::Document,
+        };
+        append_tool_round_to_history(
+            &mut history,
+            "assistant text".to_string(),
+            &[],
+            &[result(
+                Some("call-1"),
+                "made both",
+                vec![image("/tmp/shot.png"), document],
+            )],
+            "ignored in native mode",
+            true,
+        );
+
+        let parts = zeroclaw_api::tool_carrier::parse_native_tool_carrier(&history[1].content)
+            .expect("a native carrier");
+        assert_eq!(parts.attachments.len(), 1);
+        assert_eq!(parts.attachments[0].kind, MarkerKind::Document);
+        assert!(parts.text.contains("Image file: /tmp/shot.png"));
+    }
+
+    #[test]
+    fn an_inline_image_is_counted_without_its_bytes() {
+        let mut history = Vec::new();
+        append_tool_round_to_history(
+            &mut history,
+            "assistant text".to_string(),
+            &[],
+            &[result(
+                Some("call-1"),
+                "rendered",
+                vec![image("data:image/png;base64,AAAA")],
+            )],
+            "ignored in native mode",
+            true,
+        );
+
+        let value: serde_json::Value = serde_json::from_str(&history[1].content).unwrap();
+        assert_eq!(
+            value["content"],
+            "rendered\nImage produced as inline data; it is not shown here."
         );
     }
 
@@ -168,8 +267,11 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history[1].role, "user");
         let content = &history[1].content;
-        assert!(content.starts_with("[Tool results]\n[Tool attachments: 1]\n"));
-        assert!(content.contains("[IMAGE:/tmp/a.png]\n"));
+        assert!(content.starts_with("[Tool results]\n[Tool attachments: 0]\n"));
+        assert!(!content.contains("[IMAGE:/tmp/a.png]"));
+        assert!(content.ends_with(
+            "Image file: /tmp/a.png (not shown here; call inspect_image with this path and a question to look at it)"
+        ));
         // Body keeps both outputs verbatim after the marker lines.
         assert!(content.contains("<tool_result name=\"shell\">\nls\n</tool_result>"));
         assert!(content.contains("<tool_result name=\"image_info\">"));
