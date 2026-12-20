@@ -8908,6 +8908,8 @@ const MATRIX_OPTIONAL_SAFE_TOOL_ARGUMENTS: &[(&[&str], &[&str])] = &[
         &["board", "address", "length"],
     ),
     (&["mcp_resources", "mcp_prompts"], &["action"]),
+    // Registered only for an agent with a model provider, like `llm_task`.
+    (&["inspect_image"], &["path", "question"]),
     (
         &[
             "execute_pipeline",

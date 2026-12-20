@@ -1558,7 +1558,6 @@ fn conversation_message_serialization_roundtrip() {
             reasoning_content: None,
         },
         ConversationMessage::ToolResults(vec![ToolResultMessage {
-            attachments: Vec::new(),
             tool_call_id: "tc1".into(),
             content: "ok".into(),
             tool_name: String::new(),
@@ -1745,7 +1744,6 @@ fn xml_dispatcher_converts_history_to_provider_messages() {
             reasoning_content: None,
         },
         ConversationMessage::ToolResults(vec![ToolResultMessage {
-            attachments: Vec::new(),
             tool_call_id: "tc1".into(),
             content: "ok".into(),
             tool_name: String::new(),
@@ -1774,13 +1772,11 @@ fn native_dispatcher_converts_tool_results_to_tool_messages() {
     let dispatcher = NativeToolDispatcher;
     let history = vec![ConversationMessage::ToolResults(vec![
         ToolResultMessage {
-            attachments: Vec::new(),
             tool_call_id: "tc1".into(),
             content: format!("Saved image to {}", image_path.display().to_string()),
             tool_name: String::new(),
         },
         ToolResultMessage {
-            attachments: Vec::new(),
             tool_call_id: "tc2".into(),
             content: "output2".into(),
             tool_name: String::new(),
@@ -1892,7 +1888,6 @@ async fn shake_history_keeps_chat_and_drops_tool_rounds() {
     };
     let result = |id: &str| {
         ConversationMessage::ToolResults(vec![ToolResultMessage {
-            attachments: Vec::new(),
             tool_call_id: id.into(),
             content: "x".repeat(4000),
             tool_name: "shell".into(),

@@ -5103,14 +5103,6 @@ impl Agent {
         let mut placed: Vec<Option<usize>> = vec![None; injected.len()];
         let mut replayed: Vec<ConversationMessage> = Vec::with_capacity(loop_messages.len());
         let mut tool_names = std::collections::HashMap::<String, String>::new();
-        // ZeroLite (prompt-cache-prefix R8): a result keeps what its tool
-        // declared beside the text, so the next request sends the result as
-        // this turn sent it.
-        let declared_attachments = |carrier: &str| {
-            zeroclaw_api::tool_carrier::parse_native_tool_carrier(carrier)
-                .map(|parts| parts.attachments)
-                .unwrap_or_default()
-        };
         let push_tool_results = |replayed: &mut Vec<ConversationMessage>,
                                  results: Vec<ToolResultMessage>| {
             if let Some(ConversationMessage::ToolResults(previous)) = replayed.last_mut() {
@@ -5173,7 +5165,6 @@ impl Agent {
                         .into_iter()
                         .filter_map(|v| {
                             Some(ToolResultMessage {
-                                attachments: declared_attachments(&v.to_string()),
                                 tool_call_id: v.get("tool_call_id")?.as_str()?.to_string(),
                                 content: v
                                     .get("content")
@@ -5194,7 +5185,6 @@ impl Agent {
                 }
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.content) {
                     let result = ToolResultMessage {
-                        attachments: declared_attachments(&msg.content),
                         tool_call_id: v
                             .get("tool_call_id")
                             .and_then(|id| id.as_str())
@@ -15911,7 +15901,6 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
-                attachments: Vec::new(),
                 tool_call_id: "tc-1".into(),
                 content: "ok".into(),
                 tool_name: String::new(),
@@ -15981,7 +15970,6 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
-                attachments: Vec::new(),
                 tool_call_id: "seed-call".into(),
                 content: "result".into(),
                 tool_name: "echo".into(),
@@ -17022,7 +17010,6 @@ mod tests {
         agent
             .history
             .push(ConversationMessage::ToolResults(vec![ToolResultMessage {
-                attachments: Vec::new(),
                 tool_call_id,
                 content: format!("result {index}"),
                 tool_name: "mock".into(),
@@ -23869,15 +23856,15 @@ mod tests {
         );
     }
 
-    // End-to-end route-switch boundary: a text call WITH usage, a tool that
-    // injects an image forcing a switch to a DIFFERENT vision route whose final
-    // call reports NO usage, driven through the real streamed producer path
-    // (`turn_streamed_with_steering_state` -> `run_tool_call_loop` ->
-    // `resolve_vision_provider`). Proves the terminal `TurnEvent::Usage` replaces
-    // the 200k text route with the final 8k vision route's provider/model and
-    // budget/window, rather than retaining the earlier usage-bearing route.
+    // ZeroLite (prompt-cache-prefix R9): a tool's image reaches the model as
+    // a path in the result text, so it does not move the turn to the vision
+    // route. A text call WITH usage, a tool that declares an image, then a
+    // final call with NO usage, driven through the real streamed producer
+    // path: the terminal `TurnEvent::Usage` and the outcome stay on the 200k
+    // text route. (Upstream sent the image as pixels, which switched the
+    // second call to the configured 8k vision route.)
     #[tokio::test]
-    async fn terminal_snapshot_follows_text_to_vision_switch_through_producer() {
+    async fn a_tool_image_keeps_the_turn_on_the_text_route_through_producer() {
         use axum::{Json, Router, routing::post};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -23925,9 +23912,9 @@ vision_model_provider = "custom.vision"
         ))
         .expect("config parses");
 
-        // Text primary: iteration 0 emits a native tool call WITH usage; the tool
-        // injects an image, so iteration 1 routes to the vision endpoint (which
-        // returns no usage) and this provider is not called again.
+        // Text primary: iteration 0 emits a native tool call WITH usage; the
+        // tool declares an image; iteration 1 is served here again and
+        // reports no usage.
         struct TextPrimary {
             calls: Arc<AtomicUsize>,
         }
@@ -23954,7 +23941,14 @@ vision_model_provider = "custom.vision"
                 _model: &str,
                 _t: Option<f64>,
             ) -> Result<zeroclaw_providers::ChatResponse> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Ok(zeroclaw_providers::ChatResponse {
+                        text: Some("text follow-up".into()),
+                        tool_calls: vec![],
+                        usage: None,
+                        reasoning_content: None,
+                    });
+                }
                 Ok(zeroclaw_providers::ChatResponse {
                     text: None,
                     tool_calls: vec![zeroclaw_providers::ToolCall {
@@ -24081,9 +24075,10 @@ vision_model_provider = "custom.vision"
             .await
             .expect("streamed turn should succeed");
 
-        assert!(
-            calls.load(Ordering::SeqCst) >= 1,
-            "the text primary must have served the first call"
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the text primary serves the call after the tool round too"
         );
 
         // Collect usage frames IN ORDER so the transition itself is asserted,
@@ -24110,77 +24105,35 @@ vision_model_provider = "custom.vision"
         }
         assert!(
             usage_frames.len() >= 2,
-            "expected a text-route usage frame followed by the vision terminal snapshot, got {:?}",
+            "expected the text call's usage frame and a terminal snapshot, got {:?}",
             usage_frames
         );
-
         let (first_input, _, first_budget, first_window) = usage_frames[0];
-        assert!(
-            first_input.is_some(),
-            "the first frame is the text call that DID report usage, got {:?}",
-            usage_frames[0]
-        );
-        assert_eq!(
-            first_window,
-            Some(200_000),
-            "the first usage frame must carry the 200k text route it was served on"
-        );
-        // No runtime profile in this config, so the budget is 80% of the
-        // text route's 200k capacity, which is what distinguishes it from the
-        // vision frame below.
-        assert_eq!(
-            first_budget,
-            Some(160_000),
-            "the budget follows the text route's 200k capacity"
-        );
+        assert!(first_input.is_some(), "the first call reported usage");
+        assert_eq!(first_window, Some(200_000));
+        // No runtime profile in this config: the budget is 80% of the window.
+        assert_eq!(first_budget, Some(160_000));
 
         let terminal_index = usage_frames
             .iter()
             .position(|(input, output, _, _)| input.is_none() && output.is_none())
-            .expect(
-                "the usage-less vision call must publish a terminal snapshot even though the \
-                 earlier text call reported usage",
-            );
-        assert!(
-            terminal_index > 0,
-            "the terminal snapshot must come AFTER the text route's usage frame, not before it"
-        );
+            .expect("the usage-less final call must publish a terminal snapshot");
+        assert!(terminal_index > 0);
         let (_, _, budget, window) = usage_frames[terminal_index];
-        // The terminal snapshot must reflect the FINAL served (vision) route:
-        // an 8k window, not the 200k text route it started on.
         assert_eq!(
             window,
-            Some(8_000),
-            "terminal snapshot must carry the final vision route's 8k window, not the text route"
+            Some(200_000),
+            "the terminal snapshot stays on the text route: a tool image is not a reason to switch"
         );
-        assert_eq!(
-            budget,
-            Some(6_400),
-            "the 8k vision capacity clamps the budget to 80% of it"
-        );
+        assert_eq!(budget, Some(160_000));
 
-        // Route IDENTITY on the outcome, not just the numbers: a window that
-        // happened to match would otherwise pass without the vision route
-        // actually having served the final call.
-        assert_eq!(
-            outcome.provider_name, "custom.vision",
-            "the outcome's final provider must be the vision route the switch landed on"
-        );
-        assert_eq!(
-            outcome.model, "vision-model",
-            "the outcome's final model must be the vision route's model"
-        );
+        assert_eq!(outcome.provider_name, "custom.text");
+        assert_eq!(outcome.model, "text-model");
         let final_limits = outcome
             .final_context_limits
             .expect("a served call must publish final limits on the outcome");
-        assert_eq!(
-            final_limits.model_context_window, 8_000,
-            "the outcome's limits must agree with the terminal snapshot's window"
-        );
-        assert_eq!(
-            final_limits.context_token_budget, 6_400,
-            "the outcome's limits must agree with the terminal snapshot's budget"
-        );
+        assert_eq!(final_limits.model_context_window, 200_000);
+        assert_eq!(final_limits.context_token_budget, 160_000);
     }
     /// The WS chat path builds providers through the real alias factory, so every
     /// identity string it publishes (`TurnEvent::Usage.provider_ref`, terminal

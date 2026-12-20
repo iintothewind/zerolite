@@ -64,7 +64,7 @@ fn pairing_violation(messages: &[ChatMessage]) -> Option<String> {
 
 /// A native-tool provider that behaves like a strict OpenAI-compatible
 /// endpoint: a turn whose user row says `LOOKUP` keeps calling a tool, the
-/// tools-free max-iteration summary call gets a summary, and a request with
+/// max-iteration summary call gets a summary, and a request with
 /// broken tool pairing is rejected with a 400.
 #[derive(Default)]
 struct StrictNativeToolProvider {
@@ -113,7 +113,12 @@ impl ModelProvider for StrictNativeToolProvider {
             usage: None,
             reasoning_content: None,
         };
-        if request.tools.is_none() {
+        // The summary request carries the turn's tool definitions
+        // (prompt-cache-prefix R8), so it is told apart by its prompt row.
+        let asks_for_summary = request.messages.last().is_some_and(|message| {
+            message.role == "user" && message.content.contains("maximum tool iterations")
+        });
+        if asks_for_summary || request.tools.is_none() {
             return Ok(text("Summary: the price lookup did not finish."));
         }
         let current = request

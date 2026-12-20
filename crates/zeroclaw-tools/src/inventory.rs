@@ -464,6 +464,12 @@ pub const BUILTIN_TOOLS: &[BuiltinToolSpec] = &[
         tier: ToolTier::Optional,
         compilation: BuiltinToolCompilation::Always,
     },
+    // ZeroLite: how the model looks at an image a tool produced.
+    BuiltinToolSpec {
+        name: "inspect_image",
+        tier: ToolTier::Optional,
+        compilation: BuiltinToolCompilation::Always,
+    },
     // Browser.
     BuiltinToolSpec {
         name: "browser_open",
@@ -645,7 +651,7 @@ pub fn reserved_builtin_tool_names(config: &Config) -> std::collections::BTreeSe
             "a2a_discover" | "a2a_send" | "a2a_get_task" | "a2a_cancel" => {
                 config.a2a.client.enabled
             }
-            "llm_task" => {
+            "llm_task" | "inspect_image" => {
                 config
                     .resolved_model_provider_for_agent("default")
                     .is_some()

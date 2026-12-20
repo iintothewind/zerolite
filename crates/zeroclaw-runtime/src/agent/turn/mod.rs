@@ -7198,7 +7198,7 @@ mod active_route_context_tests {
     // `run_tool_call_loop` (rather than trimming a fixture by hand) is
     // what exercises the per-iteration gate.
     #[tokio::test]
-    async fn tool_image_switches_route_and_retrims_before_vision_dispatch() {
+    async fn a_tool_image_does_not_switch_the_route_or_trim() {
         use crate::agent::loop_::{
             ResolvedAgentExecution, ResolvedIo, ResolvedModelAccess, ResolvedRuntimeKnobs, ToolLoop,
         };
@@ -7476,8 +7476,11 @@ vision_model_provider = "custom.vision"
         })
         .await;
 
-        // A HistoryTrimmed event must have fired: proactive trimming ran when
-        // the route switched to the 7.2k vision budget on the second iteration.
+        // ZeroLite (prompt-cache-prefix R9): the tool's image reaches the
+        // model as a path in the result text, so the turn stays on the text
+        // route, whose budget keeps the history: no switch to the 7.2k vision
+        // route, and no trim. (Upstream sent the image as pixels, which moved
+        // the second iteration to the vision route and trimmed for it.)
         let mut trimmed = false;
         while let Ok(ev) = event_rx.try_recv() {
             if matches!(ev, TurnEvent::HistoryTrimmed { .. }) {
@@ -7485,14 +7488,20 @@ vision_model_provider = "custom.vision"
             }
         }
         assert!(
-            trimmed,
-            "switching to the smaller vision route must trigger proactive trimming \
-             before dispatch, even though it happens after iteration 0"
+            !trimmed,
+            "a tool image must not move the turn to a smaller route"
         );
-        assert!(
-            calls.load(Ordering::SeqCst) >= 1,
-            "the text primary must have been called at least once"
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the text primary serves the request after the tool round too"
         );
+        let result = history
+            .iter()
+            .find(|message| message.role == "tool")
+            .expect("the tool result is in the history");
+        assert!(result.content.contains("Image file: "));
+        assert!(result.content.contains("inspect_image"));
     }
 }
 

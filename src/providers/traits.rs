@@ -139,7 +139,6 @@ mod tests {
         assert!(json.contains("\"type\":\"Chat\""));
 
         let tool_result = ConversationMessage::ToolResults(vec![ToolResultMessage {
-            attachments: Vec::new(),
             tool_call_id: "1".into(),
             content: "done".into(),
             tool_name: String::new(),

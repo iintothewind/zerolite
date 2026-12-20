@@ -86,6 +86,34 @@
   memory is recalled once), and the session file is written from a copy
   without them.
 
+- **R8 — The summary after the round cap is one more request of the same
+  turn.** When a turn uses up `max_tool_iterations` (it counts model
+  requests, not tool calls), the loop asks for a summary. That request
+  carries the tool definitions the turn's last request carried and is logged
+  as an `llm_request` like the others. Tools render at the head of the
+  prompt, so sending it without them made the provider read the whole
+  conversation again (seen live: 28979 tokens, none reused). The summary
+  prompt still asks for text only; a reply that holds tool calls and no text
+  is asked for once more without tools, and only that case pays the miss.
+- **R9 — An image a tool produced is a path in its result, never pixels.**
+  A screenshot, a generated image or an MCP image is written into the result
+  text as `Image file: <path> (…call inspect_image…)` when the tool round is
+  appended (`turn/history_append.rs`); it is not declared on the carrier, so
+  image preparation never loads it. The model looks at such an image with
+  `inspect_image(path, question)`, which sends the image and the question in
+  a request of their own (no tools, no conversation) and returns text. That
+  request goes to the agent's own model when it accepts images, else to
+  `[multimodal] vision_model_provider`; with neither, the tool tells the
+  model to ask the user and accepts the answer as `model_provider`.
+  Why: pixels in a tool result were taken out again later, by the per-request
+  image cap (every few screenshots) or when the turn ended, and each removal
+  rewrote a message the provider had cached (seen live: prefix kept 7 of 29,
+  26 of 92, 63 of 137). A path never changes. The cost is that the model
+  reads an answer about the image instead of seeing it. Images the user
+  attaches stay inline: they are few and sit at the start of their turn; the
+  image cap now counts only those. The declaration a tool makes is unchanged,
+  so channel delivery of produced images is unaffected.
+
 ## Where upstream conflicts
 
 | # | Upstream | ZeroLite (this page) | Grounded in |
@@ -96,6 +124,8 @@
 | 4 | A new agent for a conversation is restored from the session store | It starts from the conversation's in-memory context when that still fits the store | R5 |
 | 5 | A channel turn's request is rebuilt from the transcript cache | It continues the rows the conversation was last sent while the transcript still ends with them | R6 |
 | 6 | The interactive CLI passes no memory state between turns and saves the history as sent | One memory state per session; the session file holds no preamble | R7 |
+| 7 | The summary request after the round cap carries no tool definitions | It carries the turn's tool definitions; a reply with no text is asked again without them | R8 |
+| 8 | A tool's image attachment is declared on the result carrier and sent as pixels for the turn that produced it | It is written into the result text as a path and looked at with `inspect_image` | R9 |
 
 ## Merge notes
 

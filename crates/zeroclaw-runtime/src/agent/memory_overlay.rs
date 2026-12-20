@@ -300,13 +300,11 @@ mod tests {
             },
             ConversationMessage::ToolResults(vec![
                 ToolResultMessage {
-                    attachments: Vec::new(),
                     tool_call_id: "a".into(),
                     content: "one".into(),
                     tool_name: "shell".into(),
                 },
                 ToolResultMessage {
-                    attachments: Vec::new(),
                     tool_call_id: "b".into(),
                     content: "two".into(),
                     tool_name: "shell".into(),

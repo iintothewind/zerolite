@@ -441,12 +441,6 @@ pub struct ToolResultMessage {
     pub content: String,
     #[serde(default)]
     pub tool_name: String,
-    /// What the producing tool declared beside its text (ZeroLite,
-    /// prompt-cache-prefix R8). Kept with the result so the result is sent
-    /// in later requests as it was sent in its own turn. Absent from stored
-    /// history written before the field existed, and left out when empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<crate::media::RenderedMarker>,
 }
 
 /// A message in a multi-turn conversation, including tool interactions.
@@ -1980,7 +1974,6 @@ mod projected_entry_count_tests {
 
     fn result(id: &str) -> ToolResultMessage {
         ToolResultMessage {
-            attachments: Vec::new(),
             tool_call_id: id.into(),
             content: "out".into(),
             tool_name: "shell".into(),

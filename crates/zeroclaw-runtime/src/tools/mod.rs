@@ -100,6 +100,7 @@ pub use zeroclaw_tools::http_request::HttpRequestTool;
 #[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::image_gen::ImageGenTool;
 pub use zeroclaw_tools::image_info::ImageInfoTool;
+pub use zeroclaw_tools::inspect_image::InspectImageTool;
 #[cfg(feature = "tool-jira")]
 pub use zeroclaw_tools::jira_tool::JiraTool;
 pub use zeroclaw_tools::knowledge_tool::KnowledgeTool;
@@ -2465,6 +2466,30 @@ fn all_tools_with_runtime_on_thread(
                 entry.temperature,
                 entry.api_key.clone(),
                 llm_task_runtime_options,
+            ))
+        );
+    }
+
+    // ZeroLite (prompt-cache-prefix R9): images tools produce are paths in
+    // their results; this is how the model looks at one. It asks the agent's
+    // own model when that accepts images, else the configured vision route,
+    // else tells the model to ask the user which configured model to use.
+    if let Some((family, alias, _)) = root_config.resolved_model_provider_for_agent(agent_alias)
+        && select_tool!("inspect_image")
+    {
+        register_tool!(
+            "inspect_image",
+            Arc::new(RateLimitedTool::new(
+                PathGuardedTool::new(
+                    InspectImageTool::new(
+                        security.clone(),
+                        config.clone(),
+                        family.to_string(),
+                        alias.to_string(),
+                    ),
+                    security.clone(),
+                ),
+                security.clone(),
             ))
         );
     }

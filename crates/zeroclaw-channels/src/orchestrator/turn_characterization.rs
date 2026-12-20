@@ -428,7 +428,16 @@ async fn characterize_channel_max_iteration_behaviour() {
         (
             2,
             2,
-            vec![probe_offered.clone(), probe_offered, None],
+            // The summary request carries the turn's tools (prompt-cache-prefix
+            // R8). This provider calls the probe whenever it is offered, so
+            // the summary comes back without text and is asked again without
+            // tools.
+            vec![
+                probe_offered.clone(),
+                probe_offered.clone(),
+                probe_offered,
+                None,
+            ],
             Some(Delivered::Final {
                 to: "char-room".into(),
                 text: format!("{SUMMARY}\n\n{stop_notice}"),

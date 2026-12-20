@@ -1293,12 +1293,12 @@ async fn a_summary_answered_with_a_tool_call_is_asked_again_without_tools() {
     );
 }
 
-/// A tool result with a picture is sent with the picture while its turn
-/// runs. The next turn sends it the same way: dropping the picture once the
-/// turn was over rewrote that message and ended the cached prefix there
-/// (seen live: prefix kept 7 of 29, 32126 tokens read again).
+/// A picture a tool produced reaches the model as a path in the result
+/// text, never as pixels: pixels in a tool result were taken out again by
+/// the image cap or at the end of the turn, which rewrote a message the
+/// provider had cached (seen live: prefix kept 7 of 29, then 26 of 92).
 #[tokio::test]
-async fn a_tool_picture_is_sent_the_same_way_in_the_turns_after_it() {
+async fn a_tool_picture_is_a_path_in_every_request() {
     let temp = tempfile::tempdir().unwrap();
     let picture = temp.path().join("shot.png");
     std::fs::write(&picture, ONE_PIXEL_PNG).unwrap();
@@ -1333,13 +1333,113 @@ async fn a_tool_picture_is_sent_the_same_way_in_the_turns_after_it() {
 
     let requests = fx.requests.lock();
     assert_eq!(requests.len(), 4);
+    for request in requests.iter() {
+        assert!(
+            !request
+                .iter()
+                .any(|message| message.content.contains("data:image")),
+            "no request carries the picture's pixels"
+        );
+    }
     assert!(
         requests[1]
             .iter()
-            .any(|message| message.content.contains("data:image/png;base64,")),
-        "the turn that took the picture sends it"
+            .any(|message| message.role == "tool" && message.content.contains("shot.png")),
+        "the result names the file"
     );
     for index in 1..requests.len() {
         assert_extends(&requests[index - 1], &requests[index]);
     }
+}
+
+/// The loop trims in the middle of a turn and drops a whole turn. The
+/// requests the same turn sends after that extend the trimmed one: seen
+/// live, the request right after such a trim kept 2 of 67 messages.
+async fn requests_after_a_trim_inside_a_turn(tools: Tools, streamed_path: bool) {
+    const WINDOW: usize = 40_000;
+    let mut resolved = zeroclaw_config::schema::ResolvedRuntime {
+        model_context_window: WINDOW,
+        ..Default::default()
+    };
+    // The budget sits at the window: only the loop's own cascade can fire.
+    resolved.context.trim_threshold_percent = 100;
+
+    let padding = "x".repeat(20_000);
+    let mut fx = fixture_with(
+        facts(),
+        // Every earlier turn has a tool round of its own, so the trim first
+        // strips those and then drops a turn.
+        vec![
+            tool_call("early-1"),
+            text(&format!("one {padding}")),
+            tool_call("early-2"),
+            text(&format!("two {padding}")),
+            tool_call("early-3"),
+            text(&format!("three {padding}")),
+        ],
+        tools,
+        resolved,
+    );
+    let wire = matches!(tools, Tools::Wire);
+    for message in ["where do we deploy", "when is the backup", "who owns alpha"] {
+        if streamed_path {
+            streamed(&mut fx.agent, message).await;
+        } else {
+            fx.agent.turn(message).await.unwrap();
+        }
+    }
+    assert!(!fx.agent.history_has_trim_breadcrumb);
+
+    let before = crate::agent::history::estimate_history_tokens(
+        &fx.agent
+            .tool_dispatcher
+            .to_provider_messages(&fx.agent.history),
+    );
+    assert!(before < WINDOW, "the fixture starts under the window");
+    let reply = "y".repeat(4 * (WINDOW + 3_000 - before));
+    fx.agent.model_provider = Box::new(RecordingProvider {
+        responses: PlMutex::new(vec![
+            zeroclaw_providers::ChatResponse {
+                text: Some(reply),
+                ..tool_call("round-1")
+            },
+            tool_call("round-2"),
+            tool_call("round-3"),
+            text("four"),
+        ]),
+        requests: fx.requests.clone(),
+        request_tools: Arc::default(),
+        wire,
+    });
+    let first_of_turn = fx.requests.lock().len();
+    if streamed_path {
+        streamed(&mut fx.agent, "a turn that overflows").await;
+    } else {
+        fx.agent.turn("a turn that overflows").await.unwrap();
+    }
+    assert!(fx.agent.history_has_trim_breadcrumb, "the loop trimmed");
+
+    let requests = fx.requests.lock();
+    assert_eq!(
+        requests.len(),
+        first_of_turn + 4,
+        "four requests in the turn"
+    );
+    // The second request of the turn is the trimmed one.
+    assert!(
+        requests[first_of_turn + 1].len() < requests[first_of_turn].len() + 2,
+        "the second request dropped a turn"
+    );
+    assert_extends(&requests[first_of_turn + 1], &requests[first_of_turn + 2]);
+    assert_extends(&requests[first_of_turn + 2], &requests[first_of_turn + 3]);
+}
+
+#[tokio::test]
+async fn requests_after_a_trim_inside_a_turn_extend_it() {
+    requests_after_a_trim_inside_a_turn(Tools::Native, false).await;
+}
+
+#[tokio::test]
+async fn requests_after_a_trim_inside_a_streamed_turn_extend_it() {
+    requests_after_a_trim_inside_a_turn(Tools::Wire, true).await;
 }

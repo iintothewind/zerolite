@@ -62,6 +62,7 @@ pub mod http_request;
 #[cfg(feature = "tools-external")]
 pub mod image_gen;
 pub mod image_info;
+pub mod inspect_image;
 #[cfg(feature = "tool-jira")]
 pub mod jira_tool;
 pub mod knowledge_tool;
