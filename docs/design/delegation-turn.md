@@ -31,6 +31,8 @@
   consecutive empty reply fails the turn with the explicit semantic-empty
   error. Observed cause: a local model that writes `.` beside every tool
   call ended turns silently whenever the tool call was missing.
+  A *stream* that ends empty in the turn loop is not retried on the same
+  provider entry before the nudge (R7): that retry is a non-streaming replay.
 - **R6 — A message the runtime writes into a turn is never an operator
   turn.** Text the runtime appends in the `user` role mid-turn — the R5
   nudge, the max-iteration / execution-tree summary prompt, the
@@ -57,6 +59,18 @@
   cause: a 45k-token prefill plus a few thousand reasoning tokens took
   longer than 120 s, so the summary and every `spawn_subagent` iteration
   failed three times on `timed out`.
+  A stream that ends cleanly with reasoning only (no answer text, no tool
+  call) is not a stream failure: in the turn loop the entry that streamed
+  it is never replayed through `chat`
+  (`StreamCallSpec::semantic_empty_returns_to_caller`,
+  `reliable.rs::mark_stream_recovery_semantic_empty_without_replay`).
+  Another candidate may still recover the call; with none it ends in the
+  semantic-empty error and the R5 nudge asks again over a stream. The
+  one-shot summary has no nudge behind it and keeps the single `chat`
+  replay.
+  Observed cause: a local model reasoned for 224 s and stopped without an
+  answer; the invisible `chat` replay hit the 120 s deadline, the client's
+  thinking box froze, and the turn failed as a provider timeout.
 
 ## Where upstream conflicts
 
@@ -114,7 +128,12 @@
   `run_model_query_buffered_stream_falls_back_to_chat_and_meters_it`,
   `graceful_summary_consumes_provider_stream_and_emits_once`,
   `streaming_call_honors_step_timeout`,
-  `run_tool_call_loop_consumes_provider_stream_without_sinks`
+  `run_tool_call_loop_consumes_provider_stream_without_sinks`,
+  `run_tool_call_loop_nudges_over_a_stream_after_a_think_only_stream`,
+  `completed_empty_stream_returns_semantic_empty_without_a_chat_replay`
+  (zeroclaw-runtime),
+  `semantic_stream_recovery_without_replay_skips_only_the_failed_entry`
+  (zeroclaw-providers); the others
   (zeroclaw-runtime). Local OpenAI-compatible fixtures answer
   `"stream": true` through `test_support::chat_completion_sse`.
 - **Merge 2026-12 (upstream `8a44ee787`):** #13131's max-iteration summary

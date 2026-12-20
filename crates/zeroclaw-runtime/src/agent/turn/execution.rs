@@ -147,6 +147,9 @@ impl ResolvedModelAccess<'_> {
                         guard_tools: None,
                         image_recovery_messages: None,
                         iteration: None,
+                        // No nudge loop behind a one-shot query: keep the
+                        // one `chat` replay as its only retry.
+                        semantic_empty_returns_to_caller: false,
                         turn_id,
                     },
                     request,
