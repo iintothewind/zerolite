@@ -138,6 +138,10 @@ pub struct StreamTextGuard {
     // positions any later candidate past the start of the message.
     released_bytes: usize,
     released_prose: bool,
+    // Set while `release_through` judges the candidate its re-scan found:
+    // the bare-candidate release is skipped there and taken on the next
+    // push instead, so the re-scan stays iterative.
+    rescanning: bool,
     pub suppress_forwarding: bool,
     pub suppressed_protocol: bool,
     pub suppression: Option<ProtocolSuppressionDiagnostic>,
@@ -304,6 +308,29 @@ fn quoted_result_fence_end(candidate: &str, finalizing: bool) -> Option<(usize, 
     Some((end, body.trim()))
 }
 
+/// The bracket-tag opener the parser reads (`[TOOL_CALL]`), lowercased.
+const BRACKET_TAG_OPENER: &str = "[tool_call]";
+
+/// Text signals that keep a bare-delimiter candidate buffered: quoted keys
+/// a tool-call or tool-result payload carries. The first three are the
+/// stems `find_incomplete_protocol_candidate_start` seeds on, so the exit
+/// below mirrors the seeding rule; the rest are the call-shaped keys
+/// `has_call_shaped_top_level_key` lists.
+const BARE_CANDIDATE_HOLD_SIGNALS: [&str; 6] = [
+    "\"tool",
+    "\"function",
+    "\"call",
+    "\"arguments\"",
+    "\"parameters\"",
+    "\"name\"",
+];
+
+/// A candidate opening with `[` may still be the bracket-tag opener
+/// arriving: it is a prefix of the tag, or already carries it.
+fn may_open_bracket_tag(lower: &str) -> bool {
+    BRACKET_TAG_OPENER.starts_with(lower) || lower.starts_with(BRACKET_TAG_OPENER)
+}
+
 impl StreamTextGuard {
     pub fn new(available_tools: Option<&[String]>) -> Self {
         let available_tools = available_tools.unwrap_or(&[]);
@@ -425,6 +452,10 @@ impl StreamTextGuard {
     ///    its opener.
     /// 8. Complete-fence state and complete non-protocol JSON, on the
     ///    candidate itself.
+    /// 9. Settled bare candidate: while streaming, a candidate opened by
+    ///    a bare `{` or `[` that can no longer be JSON, or whose leading
+    ///    JSON value completed as non-protocol, is released and the
+    ///    remainder re-seeded like a fresh chunk.
     fn evaluate_pending(&mut self, finalizing: bool) -> Option<String> {
         let candidate_start = self.pending_candidate_start.unwrap_or(0);
         let candidate = self.pending.get(candidate_start..).unwrap_or(&self.pending);
@@ -509,7 +540,82 @@ impl StreamTextGuard {
             return Some(self.release_pending());
         }
 
+        // A candidate seeded by a bare `{` or `[` that has settled as not
+        // protocol is released while the stream runs, instead of holding
+        // the rest of the reply until finish. The remainder is re-scanned
+        // like a fresh chunk, so a later candidate is still found. Finish
+        // keeps its own whole-buffer judgement.
+        if !finalizing
+            && !self.rescanning
+            && let Some(boundary) = self.settled_bare_candidate_boundary(candidate)
+        {
+            return self.release_through(candidate_start + boundary, finalizing);
+        }
+
         None
+    }
+
+    /// The byte offset into `candidate` through which a bare-delimiter
+    /// candidate may be released as ordinary text, or `None` while no
+    /// such verdict exists. A bare `{` or `[` is buffered because it may
+    /// open a JSON tool-call or tool-result payload; that is the only
+    /// protocol shape such a candidate can become, so it settles in one
+    /// of two ways:
+    ///
+    /// - Its leading value can no longer be JSON (`[Actor, Judge](url)`,
+    ///   `fn main() {`, `arr[i]`): the delimiter was prose. Released
+    ///   through the delimiter. Refused while the text carries a quoted
+    ///   protocol key, so a payload that turns invalid after its keys
+    ///   arrived (an unescaped quote in an argument) stays buffered for
+    ///   the finish judgement, as before.
+    /// - Its leading value completed and reads as non-protocol JSON on
+    ///   the checks a candidate that is exactly that value already
+    ///   passes (`[1, 2] and then prose`). Released through the value's
+    ///   end, so the verdict no longer depends on the value and the
+    ///   text after it arriving in separate deltas.
+    ///
+    /// A value still arriving (a valid JSON prefix) is never settled. A
+    /// candidate that carries, or may still be spelling, a tag opener
+    /// (`[TOOL_CALL]`, `<tool_call>`) is left to the tag checks.
+    fn settled_bare_candidate_boundary(&self, candidate: &str) -> Option<usize> {
+        let trimmed = candidate.trim_start();
+        if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+            return None;
+        }
+        let lead = candidate.len() - trimmed.len();
+        if may_open_bracket_tag(&trimmed.to_ascii_lowercase()) || contains_tool_call_opener(trimmed)
+        {
+            return None;
+        }
+
+        let mut values =
+            serde_json::Deserializer::from_str(trimmed).into_iter::<serde_json::Value>();
+        match values.next() {
+            Some(Err(error)) if error.is_syntax() => {
+                let lower = trimmed.to_ascii_lowercase();
+                if BARE_CANDIDATE_HOLD_SIGNALS
+                    .iter()
+                    .any(|signal| lower.contains(signal))
+                {
+                    return None;
+                }
+                Some(lead + 1)
+            }
+            Some(Ok(_)) => {
+                let end = values.byte_offset();
+                let value = &trimmed[..end];
+                let tagged = contains_tool_protocol_tag_call(value)
+                    || classify_tool_protocol_envelope(value).is_some_and(|kind| {
+                        matches!(kind, ToolProtocolEnvelopeKind::TaggedToolCall)
+                    });
+                (!tagged
+                    && !contains_parseable_tool_call(value)
+                    && self.protocol_suppression_detector(value, false).is_none()
+                    && complete_non_protocol_json(value, &self.known_tool_names))
+                .then_some(lead + end)
+            }
+            _ => None,
+        }
     }
 
     /// Release the whole pending buffer as ordinary text: the candidate
@@ -622,7 +728,10 @@ impl StreamTextGuard {
                 // prefix wait, a suppression, or a whole-buffer release —
                 // never re-enter `release_through`, so the re-scan stays
                 // iterative no matter how many quoted shapes follow.
-                if let Some(text) = self.evaluate_pending(finalizing) {
+                self.rescanning = true;
+                let judged = self.evaluate_pending(finalizing);
+                self.rescanning = false;
+                if let Some(text) = judged {
                     release.push_str(&text);
                 }
                 return Some(release);
@@ -867,5 +976,165 @@ impl StreamThinkTagStripper {
             return String::new();
         }
         std::mem::take(&mut self.pending)
+    }
+}
+
+#[cfg(test)]
+mod bare_candidate_release_tests {
+    use super::StreamTextGuard;
+
+    fn guard() -> StreamTextGuard {
+        StreamTextGuard::new(Some(&["shell".to_string()]))
+    }
+
+    /// Push every chunk and return what each push forwarded, then what
+    /// finish forwarded.
+    fn run(guard: &mut StreamTextGuard, chunks: &[&str]) -> (Vec<String>, String) {
+        let live = chunks
+            .iter()
+            .map(|chunk| guard.push(chunk).unwrap_or_default())
+            .collect();
+        (live, guard.finish().unwrap_or_default())
+    }
+
+    /// A markdown link in a heading: the `[` seeds a candidate, and the
+    /// first character after it shows the bracket is prose. The reply
+    /// keeps streaming instead of arriving whole at finish.
+    #[test]
+    fn markdown_link_after_heading_streams_live() {
+        let mut guard = guard();
+        let chunks = [
+            "处理）。\n\n",
+            "#",
+            " [",
+            "Actor",
+            ", Judge](https://arxiv.org/abs/1)",
+            "\n\n**后文**",
+        ];
+        let (live, tail) = run(&mut guard, &chunks);
+        assert_eq!(live[2], "", "a lone delimiter waits for one more delta");
+        assert_eq!(live[3], " [Actor");
+        assert_eq!(live[4], chunks[4]);
+        assert_eq!(live[5], chunks[5]);
+        assert_eq!(tail, "");
+        assert_eq!(live.concat(), chunks.concat());
+        assert!(!guard.suppressed_protocol);
+    }
+
+    #[test]
+    fn code_braces_and_index_brackets_stream_live() {
+        for chunks in [
+            &["fn main() ", "{", "\n    let x = 1;", "\n}", "\n完"][..],
+            &["arr", "[i", "] = 0;", " 完"][..],
+            &["- [", "x] 任务", " 完"][..],
+            &["对象 { a: 1 }", " 是 JS 写法", " 完"][..],
+        ] {
+            let mut guard = guard();
+            let (live, tail) = run(&mut guard, chunks);
+            let last = chunks.len() - 1;
+            assert_eq!(
+                live[..last].concat(),
+                chunks[..last].concat(),
+                "everything ahead of the last delta is already delivered: {chunks:?}"
+            );
+            assert_eq!(live.concat() + &tail, chunks.concat());
+            assert!(!guard.suppressed_protocol, "{chunks:?}");
+        }
+    }
+
+    /// A completed non-protocol JSON value is released through its end
+    /// even when the prose after it arrives in the same delta.
+    #[test]
+    fn complete_plain_json_followed_by_prose_streams_live() {
+        let mut guard = guard();
+        let chunks = ["数据 ", "[1, 2", ", 3] 后面的文字", " 继续"];
+        let (live, tail) = run(&mut guard, &chunks);
+        assert_eq!(live[1], "", "a value still arriving stays buffered");
+        assert_eq!(live[2], "[1, 2, 3] 后面的文字");
+        assert_eq!(live.concat() + &tail, chunks.concat());
+        assert!(!guard.suppressed_protocol);
+    }
+
+    /// A JSON value that is still a valid prefix is never settled.
+    #[test]
+    fn json_prefix_still_arriving_stays_buffered() {
+        let mut guard = guard();
+        let chunks = ["配置 ", "{\"a\": 1,", " \"b\": [2,", " 3]}"];
+        let (live, tail) = run(&mut guard, &chunks);
+        assert_eq!(live[1], "");
+        assert_eq!(live[2], "");
+        assert_eq!(live.concat() + &tail, chunks.concat());
+        assert!(!guard.suppressed_protocol);
+    }
+
+    /// A bare JSON call naming a registered tool is withheld exactly as
+    /// before, after a preamble and as the whole message.
+    #[test]
+    fn bare_json_call_is_still_withheld() {
+        let call = [
+            "{",
+            "\"name\": \"shell\", ",
+            "\"arguments\": {\"command\": \"ls\"}}",
+        ];
+        let mut guard = guard();
+        let (live, tail) = run(&mut guard, &call);
+        assert_eq!(live.concat() + &tail, "");
+        assert!(guard.suppressed_protocol);
+
+        let mut guard = self::guard();
+        let mut chunks = vec!["好的 "];
+        chunks.extend(call);
+        let (live, tail) = run(&mut guard, &chunks);
+        assert_eq!(live.concat() + &tail, "好的 ");
+        assert!(guard.suppressed_protocol);
+    }
+
+    /// A call payload that stops being valid JSON after its keys arrived
+    /// (an invalid escape in an argument) is not released mid-stream: it
+    /// waits for the finish judgement like before.
+    #[test]
+    fn call_turning_invalid_after_its_keys_is_not_released_live() {
+        let mut guard = guard();
+        let chunks = [
+            "{",
+            "\"name\": \"shell\", \"arguments\": {\"command\": \"echo \\'hi",
+            "\\'\"}}",
+        ];
+        for chunk in chunks {
+            assert_eq!(guard.push(chunk), None, "{chunk:?}");
+        }
+    }
+
+    /// The bracket-tag opener arriving in pieces is not mistaken for a
+    /// prose bracket.
+    #[test]
+    fn bracket_tag_call_split_across_deltas_is_still_withheld() {
+        let mut guard = guard();
+        let chunks = [
+            "说明 ",
+            "[TOOL",
+            "_CALL]{tool => \"shell\", args => {--command \"ls\"}}[/TOOL_CALL]",
+        ];
+        let (live, tail) = run(&mut guard, &chunks);
+        assert_eq!(live.concat() + &tail, "说明 ");
+        assert!(guard.suppressed_protocol);
+    }
+
+    /// Releasing a prose bracket does not switch the guard off: a call
+    /// later in the same reply is still found and withheld.
+    #[test]
+    fn call_after_a_released_bracket_is_still_withheld() {
+        let prefix = ["见 [", "文档](u) 然后 "];
+        for call in [
+            &["{", "\"name\": \"shell\", ", "\"arguments\": {}}"][..],
+            &["<tool_call>{\"name\": \"shell\", \"arguments\": {}}</tool_call>"][..],
+        ] {
+            let mut guard = guard();
+            let mut chunks = prefix.to_vec();
+            chunks.extend(call);
+            let (live, tail) = run(&mut guard, &chunks);
+            assert_eq!(live.concat() + &tail, prefix.concat(), "{call:?}");
+            assert!(guard.suppressed_protocol, "{call:?}");
+        }
     }
 }
