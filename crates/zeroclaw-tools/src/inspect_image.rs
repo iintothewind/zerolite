@@ -132,10 +132,17 @@ impl InspectImageTool {
             return Ok((provider, route));
         }
 
+        // A failure to build the agent's own provider does not end the search:
+        // the configured vision route may still work. The error is kept for
+        // the final message if it does not.
+        let mut agent_error = None;
         if let Some(route) = self.route(&self.agent_family, &self.agent_alias, None) {
-            let provider = self.build_model_provider(&route).await?;
-            if provider.capabilities_for_model(&route.model).vision {
-                return Ok((provider, route));
+            match self.build_model_provider(&route).await {
+                Ok(provider) if provider.capabilities_for_model(&route.model).vision => {
+                    return Ok((provider, route));
+                }
+                Ok(_) => {}
+                Err(error) => agent_error = Some(format!("{}: {error}", route.reference())),
             }
         }
 
@@ -154,10 +161,13 @@ impl InspectImageTool {
             }
         }
 
+        let agent_note = agent_error
+            .map(|error| format!(" The current model's provider could not be built ({error})."))
+            .unwrap_or_default();
         Err(format!(
-            "The current model cannot look at images and no vision model is configured. Ask the \
-             user which model to use, then call inspect_image again with `model_provider` set to \
-             their choice. {}",
+            "The current model cannot look at images and no vision model is configured.{agent_note} \
+             Ask the user which model to use, then call inspect_image again with \
+             `model_provider` set to their choice. {}",
             self.configured_entries()
         ))
     }
