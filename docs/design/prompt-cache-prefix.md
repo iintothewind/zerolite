@@ -119,6 +119,48 @@
   on the result carrier; the cap's scan of tool-result carriers still
   applies to older histories that declared one. The declaration a tool
   makes is unchanged, so channel delivery of produced images is unaffected.
+  Known limit: the request is independent in what it sends, not in where it
+  runs. When it goes to the same single-slot backend as the conversation
+  (a local engine with one KV slot, `total_slots: 1` on `/props`), the
+  backend's one cached prefix is replaced by the image request, and the
+  next conversation request re-reads its whole prompt even though
+  `prefix_kept` shows the sent prefix intact (seen live on a local Strata
+  engine: 8 of 44 requests, each right after an `inspect_image`, each
+  re-reading 42K to 83K tokens, 19 to 23 s at about 3.7K tok/s). A request
+  fingerprint cannot show this; `cached_input_tokens` of 0 on a request
+  whose `prefix_kept >= prev_messages_count` does. It is accepted, not
+  fixed, for a single-slot backend. A backend that keeps more than one
+  cached prefix (several slots with enough context each, a conversation
+  cache with room to park the conversation, a hosted API that caches by
+  prefix hash) leaves the conversation's cache alone, and then the tool
+  needs no change. With a conversation cache, parking can still be refused
+  for free RAM (Strata: the park size plus `--conversation-cache-min-free-mib`,
+  default 2560 MiB, must fit in the RAM available; the engine log says
+  `skip parking (physical RAM admission …)`). The parked-conversation count
+  is a second limit: Strata's default is 4 (`--conversation-cache-slots`),
+  and a short image request takes one of them and can push a long
+  conversation out of RAM (to its SSD tier, or out entirely) even with a
+  large `--conversation-cache-mib`. A deployment that serves `inspect_image`
+  from the conversation's engine should raise the slot count and set
+  `--conversation-cache-min-tokens` above the image request's size
+  (about 1K image tokens plus the question) so that request is not parked.
+  Applied on 2026-12-21 to the two local Strata engines behind the load
+  balancer (12 slots, minimum 4000 tokens); whether that removes the
+  `cached_input_tokens` 0 cases is not yet verified.
+  Which backend the image request reaches depends on the gateway in front of
+  the backends, and that setting lives outside this repository and changes.
+  When analysing a cache loss, check the gateway's current settings (whether
+  it pins a conversation to one backend, and by what key: an affinity
+  header, the client address or the API key) and whether this request
+  carries the same key as the conversation's requests; read the current
+  provider code for the second. The effects:
+  - Same backend as the conversation: with enough parked-conversation room
+    the conversation's cache survives; without it the image request replaces
+    it.
+  - Another backend: the conversation's cache is untouched, and the other
+    backend's own parked conversations take the pressure.
+  - No pinning: the backend varies request to request, so the loss shows up
+    only on some `inspect_image` calls.
 
 ## Where upstream conflicts
 
