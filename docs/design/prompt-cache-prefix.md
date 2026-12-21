@@ -146,10 +146,21 @@
   (about 1K image tokens plus the question) so that request is not parked.
   Applied on 2026-12-21 to the two local Strata engines behind the load
   balancer (12 slots, minimum 4000 tokens); whether that removes the
-  `cached_input_tokens` 0 cases is not yet verified. Not verified: the affinity
-  header (`session_header`) carries the conversation's token on this
-  request too; a backend that picks a slot from it would pin the image
-  request to the conversation's slot.
+  `cached_input_tokens` 0 cases is not yet verified.
+  Which backend the image request reaches depends on the gateway in front of
+  the backends, and that setting lives outside this repository and changes.
+  When analysing a cache loss, check the gateway's current settings (whether
+  it pins a conversation to one backend, and by what key: an affinity
+  header, the client address or the API key) and whether this request
+  carries the same key as the conversation's requests; read the current
+  provider code for the second. The effects:
+  - Same backend as the conversation: with enough parked-conversation room
+    the conversation's cache survives; without it the image request replaces
+    it.
+  - Another backend: the conversation's cache is untouched, and the other
+    backend's own parked conversations take the pressure.
+  - No pinning: the backend varies request to request, so the loss shows up
+    only on some `inspect_image` calls.
 
 ## Where upstream conflicts
 
