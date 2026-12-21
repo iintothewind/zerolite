@@ -136,7 +136,17 @@
   needs no change. With a conversation cache, parking can still be refused
   for free RAM (Strata: the park size plus `--conversation-cache-min-free-mib`,
   default 2560 MiB, must fit in the RAM available; the engine log says
-  `skip parking (physical RAM admission …)`). Not verified: the affinity
+  `skip parking (physical RAM admission …)`). The parked-conversation count
+  is a second limit: Strata's default is 4 (`--conversation-cache-slots`),
+  and a short image request takes one of them and can push a long
+  conversation out of RAM (to its SSD tier, or out entirely) even with a
+  large `--conversation-cache-mib`. A deployment that serves `inspect_image`
+  from the conversation's engine should raise the slot count and set
+  `--conversation-cache-min-tokens` above the image request's size
+  (about 1K image tokens plus the question) so that request is not parked.
+  Applied on 2026-12-21 to the two local Strata engines behind the load
+  balancer (12 slots, minimum 4000 tokens); whether that removes the
+  `cached_input_tokens` 0 cases is not yet verified. Not verified: the affinity
   header (`session_header`) carries the conversation's token on this
   request too; a backend that picks a slot from it would pin the image
   request to the conversation's slot.
