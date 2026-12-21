@@ -119,6 +119,27 @@
   on the result carrier; the cap's scan of tool-result carriers still
   applies to older histories that declared one. The declaration a tool
   makes is unchanged, so channel delivery of produced images is unaffected.
+  Known limit: the request is independent in what it sends, not in where it
+  runs. When it goes to the same single-slot backend as the conversation
+  (a local engine with one KV slot, `total_slots: 1` on `/props`), the
+  backend's one cached prefix is replaced by the image request, and the
+  next conversation request re-reads its whole prompt even though
+  `prefix_kept` shows the sent prefix intact (seen live on a local Strata
+  engine: 8 of 44 requests, each right after an `inspect_image`, each
+  re-reading 42K to 83K tokens, 19 to 23 s at about 3.7K tok/s). A request
+  fingerprint cannot show this; `cached_input_tokens` of 0 on a request
+  whose `prefix_kept >= prev_messages_count` does. It is accepted, not
+  fixed, for a single-slot backend. A backend that keeps more than one
+  cached prefix (several slots with enough context each, a conversation
+  cache with room to park the conversation, a hosted API that caches by
+  prefix hash) leaves the conversation's cache alone, and then the tool
+  needs no change. With a conversation cache, parking can still be refused
+  for free RAM (Strata: the park size plus `--conversation-cache-min-free-mib`,
+  default 2560 MiB, must fit in the RAM available; the engine log says
+  `skip parking (physical RAM admission …)`). Not verified: the affinity
+  header (`session_header`) carries the conversation's token on this
+  request too; a backend that picks a slot from it would pin the image
+  request to the conversation's slot.
 
 ## Where upstream conflicts
 
