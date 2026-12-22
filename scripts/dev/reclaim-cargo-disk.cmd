@@ -27,6 +27,9 @@ REM (scripts/dev/lib/host-env.sh, zc_cargo_store). Absent volumes are skipped.
 for %%V in (zeroclaw-test-target zeroclaw-cargo-home zeroclaw-build-target) do (
   docker volume inspect %%V >nul 2>nul && docker volume rm %%V >nul
 )
+REM Kiri host: freed space inside the sparse vhdx only returns to NTFS after
+REM fstrim (reclaim-cargo-disk.sh does the same; mirrors C:\tools\clean_kiri.ps1).
+if exist "%LOCALAPPDATA%\Kiri\wsl\kiri\ext4.vhdx" wsl -d kiri -u root fstrim -v / >nul 2>nul
 echo disk reclaim complete
 exit /b 0
 

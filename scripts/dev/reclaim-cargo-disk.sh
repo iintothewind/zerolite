@@ -158,6 +158,22 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   done
 fi
 
+# 5b) Kiri host: docker runs inside the WSL distro `kiri`, whose disk is a
+# sparse vhdx (%LOCALAPPDATA%\Kiri\wsl\kiri\ext4.vhdx). Freed blocks inside
+# the ext4 only return to NTFS after fstrim, so without this the space the
+# volumes/temps just freed stays allocated. Mirrors C:\tools\clean_kiri.ps1
+# (docker prune + fstrim); this script only trims, never prunes.
+if [ -n "${LOCALAPPDATA:-}" ] \
+  && [ -e "$LOCALAPPDATA/Kiri/wsl/kiri/ext4.vhdx" ] \
+  && command -v wsl >/dev/null 2>&1; then
+  echo "==> Kiri host: fstrim -v / (returns freed vhdx blocks to NTFS)"
+  if wsl -d kiri -u root fstrim -v / >/dev/null 2>&1; then
+    removed_any=1
+  else
+    echo "    (fstrim failed; run C:\\tools\\clean_kiri.ps1 to reclaim)" >&2
+  fi
+fi
+
 # Host npm cache used only as a Windows sandbox workaround during web build.
 wipe_path "$REPO_ROOT/.cache/npm" "repo .cache/npm"
 if [ -d "$REPO_ROOT/.cache" ] && [ -z "$(find "$REPO_ROOT/.cache" -mindepth 1 -print -quit 2>/dev/null)" ]; then
