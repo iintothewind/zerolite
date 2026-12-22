@@ -504,7 +504,6 @@ model_provider = "anthropic.default"
 [multimodal]
 allow_remote_fetch = false
 max_image_size_mb = 5
-max_images = 4
 
 [nodes]
 

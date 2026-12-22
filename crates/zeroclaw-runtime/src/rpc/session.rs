@@ -4284,10 +4284,8 @@ mod tests {
         // A live refresh swaps the provider alongside a tightened
         // `[multimodal]` policy; the agent-side preparation pass must see the
         // same snapshot the provider boundary was built from, or a refresh
-        // that lowers the caps leaves the agent counting against the old,
-        // looser limits.
+        // that lowers the size limit leaves the agent on the old, looser one.
         let refreshed = zeroclaw_config::schema::MultimodalConfig {
-            max_images: 1,
             max_image_size_mb: 1,
             ..Default::default()
         };
@@ -4303,11 +4301,6 @@ mod tests {
 
         let agent = store.get_agent("s").await.unwrap();
         let guard = agent.lock().await;
-        assert_eq!(
-            guard.multimodal_config_for_test().max_images,
-            1,
-            "max_images must be refreshed on the captured agent"
-        );
         assert_eq!(
             guard.multimodal_config_for_test().max_image_size_mb,
             1,

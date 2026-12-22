@@ -7839,37 +7839,21 @@ impl Default for PipelineConfig {
 /// tools that declare image attachments over personal or sensitive files
 /// should be aware of the upload semantics.
 ///
-/// `max_images` (and the `trim_old_images` LRU policy) bounds the per-request
-/// image budget. See `docs/book/src/contributing/privacy.md` for the
+/// No setting limits how many images a request holds: an image is part of the
+/// conversation, is charged to the context estimate, and leaves with the
+/// message that holds it when the context is trimmed. See `docs/book/src/contributing/privacy.md` for the
 /// project's privacy stance.
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "multimodal"]
 pub struct MultimodalConfig {
-    /// Maximum number of image attachments accepted per request.
-    ///
-    /// Caps the total number of `[IMAGE:...]` markers that survive into the
-    /// provider request after multimodal preprocessing. Older images are
-    /// dropped first. When a new image takes the count past the limit, the
-    /// oldest images are removed in one batch, down to half the limit
-    /// rounded up (4 -> 2, 8 -> 4, 16 -> 8); the count then grows back to the
-    /// limit before the next batch. Removing an image changes the message
-    /// that held it, which can invalidate a provider's cached prefix from
-    /// that message onward; batching means a session past the limit pays
-    /// that once every `max_images / 2 + 1` new images rather than on every
-    /// one. Right after a batch the model sees fewer older images than the
-    /// limit allows. A larger limit delays the first batch and makes each
-    /// one less frequent. Acts as the upper bound on per-turn upload cost
-    /// when tool outputs surface local image paths.
-    #[serde(default = "default_multimodal_max_images")]
-    pub max_images: usize,
     /// Maximum image payload size in MiB before base64 encoding.
     ///
     /// Measured on decoded bytes, so the encoded request payload is about a
     /// third larger. Applies to every image entering the pipeline: channel
     /// attachments, tool outputs that surface local image paths, and the web
     /// dashboard upload. Defaults to the 20 MiB ceiling that
-    /// [`MultimodalConfig::effective_limits`] clamps to, so an ordinary photo
+    /// [`MultimodalConfig::effective_max_image_size_mb`] clamps to, so an ordinary photo
     /// is accepted without configuration; lower it to bound per-turn upload
     /// cost or gateway buffering.
     ///
@@ -7884,11 +7868,10 @@ pub struct MultimodalConfig {
     /// turns back from the end of history are stripped before the request is
     /// sent to the provider. This prevents a single screenshot from being
     /// re-encoded and re-uploaded on every subsequent turn indefinitely.
-    /// Tool-result images are already managed by the stale-tool-result
-    /// mechanism and are not affected by this setting.
+    /// Images in tool results are not affected by this setting.
     ///
-    /// `0` (the default) disables age-based trimming entirely — images are
-    /// only evicted by the `max_images` count cap.
+    /// `0` (the default) disables age-based trimming entirely — an image then
+    /// leaves only with its message, when the context is trimmed.
     #[serde(default)]
     pub max_image_turns: usize,
     /// Allow fetching remote image URLs (http/https). Disabled by default.
@@ -7908,16 +7891,12 @@ pub struct MultimodalConfig {
     pub vision_model: Option<String>,
 }
 
-fn default_multimodal_max_images() -> usize {
-    4
-}
-
 fn default_multimodal_max_image_size_mb() -> usize {
     20
 }
 
 impl MultimodalConfig {
-    /// Clamp configured values to safe runtime bounds.
+    /// The image size limit in MiB, clamped to safe runtime bounds.
     ///
     /// The 20 MiB image ceiling is the lowest common per-image or per-request
     /// bound across the supported vision APIs (OpenAI accepts about 20 MB per
@@ -7925,17 +7904,14 @@ impl MultimodalConfig {
     /// with a tighter per-image limit its own client enforces). Images are
     /// buffered whole and grow by about a third under base64, so the ceiling
     /// also bounds gateway memory per upload.
-    pub fn effective_limits(&self) -> (usize, usize) {
-        let max_images = self.max_images.clamp(1, 16);
-        let max_image_size_mb = self.max_image_size_mb.clamp(1, 20);
-        (max_images, max_image_size_mb)
+    pub fn effective_max_image_size_mb(&self) -> usize {
+        self.max_image_size_mb.clamp(1, 20)
     }
 }
 
 impl Default for MultimodalConfig {
     fn default() -> Self {
         Self {
-            max_images: default_multimodal_max_images(),
             max_image_size_mb: default_multimodal_max_image_size_mb(),
             max_image_turns: 0,
             allow_remote_fetch: false,
@@ -34024,27 +34000,25 @@ untrusted_outbound_redact = false
     async fn multimodal_defaults_sit_at_the_effective_ceiling() {
         // The default is deliberately the clamp ceiling: an operator who never
         // configures `[multimodal]` should be able to send an ordinary photo.
-        // If either number moves, move it here too rather than incidentally.
+        // If the number moves, move it here too rather than incidentally.
         let cfg = MultimodalConfig::default();
         assert_eq!(cfg.max_image_size_mb, 20);
-        assert_eq!(cfg.effective_limits(), (4, 20));
+        assert_eq!(cfg.effective_max_image_size_mb(), 20);
     }
 
     #[test]
-    async fn multimodal_effective_limits_clamp_out_of_range_values() {
+    async fn multimodal_image_size_limit_clamps_out_of_range_values() {
         let cfg = MultimodalConfig {
-            max_images: 99,
             max_image_size_mb: 512,
             ..MultimodalConfig::default()
         };
-        assert_eq!(cfg.effective_limits(), (16, 20));
+        assert_eq!(cfg.effective_max_image_size_mb(), 20);
 
         let cfg = MultimodalConfig {
-            max_images: 0,
             max_image_size_mb: 0,
             ..MultimodalConfig::default()
         };
-        assert_eq!(cfg.effective_limits(), (1, 1));
+        assert_eq!(cfg.effective_max_image_size_mb(), 1);
     }
 
     #[test]

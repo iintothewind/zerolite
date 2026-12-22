@@ -7149,6 +7149,7 @@ mod tests {
         );
 
         let result = ConversationMessage::ToolResults(vec![ToolResultMessage {
+            attachments: Vec::new(),
             tool_call_id: "tc-replay".into(),
             content: " M acp_server.rs".into(),
             tool_name: "shell".into(),
@@ -8194,6 +8195,7 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                attachments: Vec::new(),
                 tool_call_id: "toolu_read_1".to_string(),
                 content: "port = 8080".to_string(),
                 tool_name: "read_file".to_string(),
@@ -8282,6 +8284,7 @@ mod tests {
                 reasoning_content: None,
             }),
             seed_row(ConversationMessage::ToolResults(vec![ToolResultMessage {
+                attachments: Vec::new(),
                 tool_call_id: "toolu_ok".to_string(),
                 content: "done".to_string(),
                 tool_name: "shell".to_string(),
@@ -8299,6 +8302,7 @@ mod tests {
         })];
         partial.push(seed_row(ConversationMessage::ToolResults(vec![
             ToolResultMessage {
+                attachments: Vec::new(),
                 tool_call_id: "toolu_ok".to_string(),
                 content: "done".to_string(),
                 tool_name: "shell".to_string(),

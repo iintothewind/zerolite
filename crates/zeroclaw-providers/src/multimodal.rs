@@ -94,10 +94,11 @@ tokio::task_local! {
     static BASE64_DECODE_CALLS: std::sync::atomic::AtomicUsize;
     /// Counts candidate bytes the parser took ownership of (one add per
     /// collected `refs` entry). Counting and selection passes must run without
-    /// owning candidate bodies — only the chosen set may materialize — so a
-    /// production-path test can observe this counter to prove no pass before
-    /// the cap decision collected attacker-sized spans.
+    /// owning candidate bodies, so a production-path test can observe this
+    /// counter to prove only normalization collected them.
     static CANDIDATE_OWNERSHIP_BYTES: std::sync::atomic::AtomicUsize;
+    /// Turns on [`ValidatedImages`] for the test that sets it.
+    static REMEMBER_VALIDATED_IMAGES: bool;
 }
 
 /// Records one decode against the ambient counter, if a test installed one.
@@ -248,9 +249,6 @@ impl ProviderImageId {
 
 #[derive(Debug, thiserror::Error)]
 pub enum MultimodalError {
-    #[error("multimodal image limit exceeded: max_images={max_images}, found={found}")]
-    TooManyImages { max_images: usize, found: usize },
-
     #[error(
         "multimodal image size limit exceeded for '{input}': {size_bytes} bytes > {max_bytes} bytes"
     )]
@@ -624,12 +622,6 @@ struct ParsedImageMarkers {
     rejected_count: usize,
     /// Bytes retained as text before the cleaned output's outer trim.
     text_bytes: usize,
-    /// Byte offsets `(marker_start, end)` of each under-ceiling loadable
-    /// marker, in document order. Positions into the borrowed input, not
-    /// owned bodies — they let a caller select a subset of the loadable set
-    /// (the per-image cap trim keeps the newest `k`) without the parser
-    /// having materialized any of them.
-    loadable_spans: Vec<(usize, usize)>,
 }
 
 /// What a [`parse_image_markers_inner`] call may own.
@@ -637,15 +629,14 @@ struct ParsedImageMarkers {
 /// Classification always runs on borrowed spans, so the counting passes in
 /// [`ParseMode::Scan`] never materialize candidate bodies — a message full of
 /// large-but-under-ceiling markers cannot allocate through a count, no matter
-/// how many counting rounds run before the cap is applied. Callers that only
+/// how many counting rounds run. Callers that only
 /// rewrite text (stale-history stripping, age trimming) use
 /// [`ParseMode::RewriteOnly`] for the same reason: the rewritten text carries
 /// no attacker-sized copies either. Only normalization, which must hand the
-/// reference downstream, collects candidates — and by then the cap has
-/// already chosen the surviving set.
+/// reference downstream, collects candidates.
 enum ParseMode {
     /// Count loadable and rejected markers. Builds no text and owns no
-    /// candidate bodies — it records only borrowed span offsets.
+    /// candidate bodies.
     Scan,
     /// Rewrite the text — loadable markers removed, over-ceiling markers
     /// replaced — but collect no candidate bodies.
@@ -703,7 +694,6 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
     let mut rejected_count = 0usize;
     let mut text_bytes = 0usize;
     let mut retained_ends_with_whitespace = None;
-    let mut loadable_spans: Vec<(usize, usize)> = Vec::new();
     let mut cursor = 0usize;
 
     while let Some(rel_start) = content[cursor..].find(IMAGE_MARKER_PREFIX) {
@@ -784,7 +774,7 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
 
         // Classify on the borrowed span here as well — the same boundary the
         // over-ceiling check above relies on — so counting and rewriting
-        // never pay for a candidate the cap might not keep. `refs` receives
+        // never pay for a candidate body. `refs` receives
         // the collapsed body only when the caller will actually normalize it;
         // because both decisions share one classifier, a count can never
         // disagree with the later selection over the same span. An
@@ -815,7 +805,6 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
             }
             MarkerSpanClass::Loadable => {
                 loadable_count += 1;
-                loadable_spans.push((marker_start, end));
                 if collect_refs {
                     let candidate = collapse_wrapped_marker(&content[marker_start..end]);
                     #[cfg(test)]
@@ -848,7 +837,6 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
         loadable_count,
         rejected_count,
         text_bytes,
-        loadable_spans,
     }
 }
 
@@ -920,9 +908,7 @@ pub fn image_marker_summary(content: &str) -> ImageMarkerSummary {
 /// at the fixed position) contributes no images at all. A carrier's
 /// `text_bytes` is its retained body length: the envelope's `content` string
 /// for a native carrier, and the carrier text with its image attachment
-/// lines lifted (non-image lines retained) for a prompt carrier. That is
-/// what a current-turn dispatch delivers; a stale carrier is priced as its
-/// bytes by the estimator instead (see `ImageMarkerDisposition::Stripped`).
+/// lines lifted (non-image lines retained) for a prompt carrier.
 /// Every other message falls back to the text-level [`image_marker_summary`]
 /// scan of its content.
 pub fn message_image_summary(message: &ChatMessage) -> ImageMarkerSummary {
@@ -963,8 +949,7 @@ pub fn message_image_summary(message: &ChatMessage) -> ImageMarkerSummary {
 }
 
 pub fn count_image_markers(messages: &[ChatMessage]) -> usize {
-    let current_turn_tool_indices = current_turn_tool_result_indices(messages);
-    count_image_markers_with_current_turn_tool_results(messages, &current_turn_tool_indices)
+    scan_image_marker_counts(messages).0
 }
 
 /// One non-owning pass over the messages the provider would normalize,
@@ -973,39 +958,17 @@ pub fn count_image_markers(messages: &[ChatMessage]) -> usize {
 /// Both counts feed the fast-path decision at the top of
 /// [`prepare_messages_inner`], so they are collected together: two separate
 /// counting rounds would double the parse work on every request for no
-/// benefit. Per message the pair comes from
-/// [`message_image_marker_counts`], the counting twin of
-/// [`count_message_images`]: a carrier counts its declared attachments and
-/// never parses its body, and only a non-carrier message reports the
-/// scanner's rejected count for its text.
-fn scan_image_marker_counts_with_current_turn_tool_results(
-    messages: &[ChatMessage],
-    current_turn_tool_result_indices: &HashSet<usize>,
-) -> (usize, usize) {
-    messages
-        .iter()
-        .enumerate()
-        .filter(|(index, message)| {
-            should_normalize_message_images(*index, message, current_turn_tool_result_indices)
-        })
-        .map(|(_, message)| message_image_marker_counts(message))
-        .fold(
-            (0, 0),
-            |(loadable, rejected), (more_loadable, more_rejected)| {
-                (loadable + more_loadable, rejected + more_rejected)
-            },
-        )
-}
-
-fn count_image_markers_with_current_turn_tool_results(
-    messages: &[ChatMessage],
-    current_turn_tool_result_indices: &HashSet<usize>,
-) -> usize {
-    scan_image_marker_counts_with_current_turn_tool_results(
-        messages,
-        current_turn_tool_result_indices,
+/// benefit. Per message the pair comes from [`message_image_marker_counts`]:
+/// a carrier counts its declared attachments and never parses its body, and
+/// only a non-carrier message reports the scanner's rejected count for its
+/// text.
+fn scan_image_marker_counts(messages: &[ChatMessage]) -> (usize, usize) {
+    messages.iter().map(message_image_marker_counts).fold(
+        (0, 0),
+        |(loadable, rejected), (more_loadable, more_rejected)| {
+            (loadable + more_loadable, rejected + more_rejected)
+        },
     )
-    .0
 }
 
 pub fn contains_image_markers(messages: &[ChatMessage]) -> bool {
@@ -1644,16 +1607,8 @@ pub fn extract_ollama_image_payload(image_ref: &str) -> Option<String> {
     }
 }
 
-/// Count the images a message contributes to the outbound request: a carrier
-/// counts its declared image attachments (its body is never scanned); a user
-/// message counts its text markers; everything else counts zero.
-fn count_message_images(message: &ChatMessage) -> usize {
-    message_image_marker_counts(message).0
-}
-
 /// The `(images, rejected-markers)` pair a message contributes to the counts
-/// [`scan_image_marker_counts_with_current_turn_tool_results`] collects:
-/// the counting twin of [`count_message_images`]. A carrier counts its
+/// [`scan_image_marker_counts`] collects. A carrier counts its
 /// declared image attachments (a legacy carrier declares none, so it counts
 /// nothing) and never parses its body, so a marker in a carrier body is text
 /// under the attachment-identity contract and contributes to neither count.
@@ -1745,108 +1700,46 @@ fn warn_on_legacy_carrier_markers(messages: &[ChatMessage]) {
     );
 }
 
-/// Indices of every tool-result carrier in the CURRENT user turn: the
-/// carriers after the most recent user message that is not itself a
-/// prompt-mode tool-result carrier. If no such user message exists, every
-/// tool-result carrier qualifies. Tool images stay live for the user turn
-/// that produced them; they are stripped once the next user message
-/// arrives, so a tool image is never replayed on every later request
-/// forever.
-fn current_turn_tool_result_indices(messages: &[ChatMessage]) -> HashSet<usize> {
-    let current_turn_start = messages.iter().rposition(|message| {
-        message.role == "user" && !is_tool_result_carrier(&message.role, &message.content)
-    });
-
-    let mut indices = HashSet::new();
-    for (index, message) in messages.iter().enumerate() {
-        if current_turn_start.is_some_and(|start| index < start) {
-            continue;
-        }
-        if is_tool_result_carrier(&message.role, &message.content) {
-            indices.insert(index);
-        }
-    }
-    indices
-}
-
-fn should_normalize_message_images(
-    index: usize,
-    message: &ChatMessage,
-    current_turn_tool_result_indices: &HashSet<usize>,
-) -> bool {
-    if is_tool_result_carrier(&message.role, &message.content) {
-        return current_turn_tool_result_indices.contains(&index);
-    }
-
-    message.role == "user"
+/// Whether preparation loads a message's images: user messages and every
+/// tool-result carrier in the history.
+///
+/// ZeroLite (prompt-cache-prefix R9): upstream kept a tool image live only
+/// for the user turn that produced it, and evicted the oldest images of the
+/// whole history past a per-request count. Both rewrote a message the
+/// provider had already cached. A message now keeps the images it was sent
+/// with for as long as it is in the history; the context trim and `/shake`
+/// are what remove it.
+fn should_normalize_message_images(message: &ChatMessage) -> bool {
+    message.role == "user" || is_tool_result_carrier(&message.role, &message.content)
 }
 
 /// How multimodal preparation will treat the `[IMAGE:...]` markers in a
 /// message at its position in the history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageMarkerDisposition {
-    /// Loadable markers become provider image blocks: user messages and the
-    /// tool-result carriers in the current user turn. A carrier contributes
-    /// its declared attachments; a legacy carrier contributes none.
+    /// Loadable markers become provider image blocks: user messages and
+    /// tool-result carriers. A carrier contributes its declared attachments;
+    /// a legacy carrier contributes none.
     Normalized,
-    /// Markers are stripped before dispatch: tool-result carriers before the
-    /// current user turn.
-    Stripped,
     /// Content is dispatched verbatim as text: system and assistant messages.
     Literal,
 }
 
-/// One disposition per message, computed with the same predicates preparation
-/// uses (`is_tool_result_carrier`, `current_turn_tool_result_indices`,
-/// `should_normalize_message_images`). Dispositions do not model the
-/// config-dependent image limits (`max_images`, `max_image_turns`), which can
-/// strip or cap images preparation would otherwise dispatch.
+/// One disposition per message, computed with the predicate preparation uses
+/// ([`should_normalize_message_images`]). Dispositions do not model
+/// `max_image_turns`, which can strip images preparation would otherwise
+/// dispatch.
 pub fn image_marker_dispositions(messages: &[ChatMessage]) -> Vec<ImageMarkerDisposition> {
-    let current_turn_indices = current_turn_tool_result_indices(messages);
     messages
         .iter()
-        .enumerate()
-        .map(|(index, message)| {
-            if should_normalize_message_images(index, message, &current_turn_indices) {
+        .map(|message| {
+            if should_normalize_message_images(message) {
                 ImageMarkerDisposition::Normalized
-            } else if is_tool_result_carrier(&message.role, &message.content) {
-                ImageMarkerDisposition::Stripped
             } else {
                 ImageMarkerDisposition::Literal
             }
         })
         .collect()
-}
-
-fn strip_tool_result_image_markers(message: &ChatMessage) -> ChatMessage {
-    // A declared carrier empties its attachment list at the fixed position;
-    // the body was never scanned, so it stays verbatim. Every other carrier
-    // is legacy and is delivered as its bytes: nothing is stripped from it.
-    // (Non-carriers never reach this helper; the replay path calls it only
-    // for carriers.)
-    let Some(parts) = classify(&message.role, &message.content).filter(|parts| parts.declared)
-    else {
-        return message.clone();
-    };
-    let emptied: Vec<RenderedMarker> = Vec::new();
-    ChatMessage {
-        role: message.role.clone(),
-        content: rebuild_carrier(&message.role, &message.content, &parts, &emptied),
-    }
-}
-
-fn replay_message_without_stale_tool_images(
-    index: usize,
-    message: &ChatMessage,
-    current_turn_tool_result_indices: &HashSet<usize>,
-) -> ChatMessage {
-    if is_tool_result_carrier(&message.role, &message.content)
-        && !current_turn_tool_result_indices.contains(&index)
-    {
-        strip_tool_result_image_markers(message)
-    } else {
-        message.clone()
-    }
 }
 
 /// Normalize a declared carrier's image attachments into data URIs at the
@@ -1991,72 +1884,45 @@ async fn prepare_messages_inner(
     let sanitized = sanitize_audio_markers(messages);
     let messages: &[ChatMessage] = &sanitized;
 
-    let (max_images, max_image_size_mb) = config.effective_limits();
-    let max_bytes = max_image_size_mb.saturating_mul(1024 * 1024);
+    let max_bytes = config
+        .effective_max_image_size_mb()
+        .saturating_mul(1024 * 1024);
 
     warn_on_legacy_carrier_markers(messages);
 
-    let current_turn_tool_indices = current_turn_tool_result_indices(messages);
-    let (total_images, total_rejected) = scan_image_marker_counts_with_current_turn_tool_results(
-        messages,
-        &current_turn_tool_indices,
-    );
+    let (total_images, total_rejected) = scan_image_marker_counts(messages);
 
     if total_images == 0 && total_rejected == 0 {
         return Ok(PreparedMessages {
-            messages: messages
-                .iter()
-                .enumerate()
-                .map(|(index, message)| {
-                    replay_message_without_stale_tool_images(
-                        index,
-                        message,
-                        &current_turn_tool_indices,
-                    )
-                })
-                .collect(),
+            messages: messages.to_vec(),
             contains_images: false,
             submitted_image_ids: Vec::new(),
             newest_user_image_ids: Vec::new(),
         });
     }
 
-    // Apply per-request image cap and age trimming *before* normalization to
-    // bound the number of candidates we decode. Full pixel validation is now
-    // CPU and memory intensive (unlike the prior header-only sniff), so
-    // decoding every candidate in a long history would create an unbounded
-    // resource sink even though only `max_images` are sent to the provider.
+    // ZeroLite (prompt-cache-prefix R9): there is no cap on the number of
+    // images. The context estimate charges every one of them and the context
+    // trim removes what does not fit; the decode budget below bounds the work
+    // spent on images not validated before.
     //
-    // Trade-off: a failed newer image can now consume budget and evict an
-    // older valid one. This is acceptable because (1) the aggregate decode
-    // budget further bounds total work, (2) most images that pass the
-    // encoded-byte check will decode successfully, and (3) preventing the
-    // resource exhaustion hazard takes precedence over the marginal UX loss.
-    // First pass: apply age-based trimming when configured.
-    let age_trimmed = if config.max_image_turns > 0 {
-        let before = count_image_markers_with_current_turn_tool_results(
-            messages,
-            &current_turn_tool_indices,
-        );
+    // Age-based trimming runs before normalization, when configured.
+    let candidate_messages = if config.max_image_turns > 0 {
         let trimmed = trim_images_by_age(messages, config.max_image_turns);
-        let after = count_image_markers_with_current_turn_tool_results(
-            &trimmed,
-            &current_turn_tool_indices,
-        );
-        if after < before {
+        let after = count_image_markers(&trimmed);
+        if after < total_images {
             // Indices into the sanitized input list of this preparation,
-            // the list the trims now consume directly, zero-based, system
-            // message included: the span the age trim rewrote in this
-            // request, relative to that same input.
+            // zero-based, system message included: the span the age trim
+            // rewrote in this request, relative to that same input.
             let span = trimmed_span(messages, &trimmed);
             ::zeroclaw_log::record!(
                 INFO,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_attrs(::serde_json::json!({
                         "max_image_turns": config.max_image_turns,
-                        "images_before": before,
+                        "images_before": total_images,
                         "images_after": after,
-                        "images_dropped": before - after,
+                        "images_dropped": total_images - after,
                         "first_trimmed_index": span.map(|s| s.0),
                         "last_trimmed_index": span.map(|s| s.1),
                     })),
@@ -2068,66 +1934,22 @@ async fn prepare_messages_inner(
         messages.to_vec()
     };
 
-    // Second pass: apply per-request image cap before normalization.
-    // The trim runs before the event so its attrs can name the span of
-    // messages this request's trim rewrote; see `trimmed_span` for what the
-    // indices mean and how consecutive events relate.
-    let images_before_cap = count_image_markers_with_current_turn_tool_results(
-        &age_trimmed,
-        &current_turn_tool_indices,
-    );
-    let candidate_messages = if images_before_cap > max_images {
-        let trimmed = trim_old_images(&age_trimmed, max_images);
-        // Indices into the sanitized input list of this preparation, the
-        // list the trims now consume directly, zero-based, system message
-        // included: the span the cap trim rewrote in this request, relative
-        // to that same input.
-        let span = trimmed_span(&age_trimmed, &trimmed);
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                .with_attrs(::serde_json::json!({
-                    "images_before_cap": images_before_cap,
-                    "max_images": max_images,
-                    "first_trimmed_index": span.map(|s| s.0),
-                    "last_trimmed_index": span.map(|s| s.1),
-                    "images_evicted": images_before_cap
-                        - count_image_markers_with_current_turn_tool_results(
-                            &trimmed,
-                            &current_turn_tool_indices,
-                        ),
-                })),
-            "multimodal: image cap exceeded, trimming oldest images"
-        );
-        trimmed
-    } else {
-        age_trimmed
-    };
-
     // Track aggregate decode budget across all normalization in this call.
     let mut remaining_decode_budget = AGGREGATE_DECODE_BUDGET_BYTES;
 
     // Walk newest-first so the budget is spent on the most recent images and
     // exhaustion sheds the oldest ones. Iterating oldest-first would let stale
-    // history consume the budget and drop the image the user just sent, which
-    // also contradicts `trim_old_images`. Message order is restored below;
-    // `index` remains the original position, so the age/tool-replay decisions
-    // keyed on it are unaffected by the traversal direction.
+    // history consume the budget and drop the image the user just sent.
+    // Message order is restored below.
     let mut normalized_messages = Vec::with_capacity(candidate_messages.len());
     for (index, message) in candidate_messages.iter().enumerate().rev() {
-        if !should_normalize_message_images(index, message, &current_turn_tool_indices) {
-            normalized_messages.push(replay_message_without_stale_tool_images(
-                index,
-                message,
-                &current_turn_tool_indices,
-            ));
+        if !should_normalize_message_images(message) {
+            normalized_messages.push(message.clone());
             continue;
         }
 
         if is_tool_result_carrier(&message.role, &message.content) {
-            // Current-turn carrier: normalize the declared attachments at the
-            // fixed position. Legacy and text-only carriers pass through with
+            // Normalize the declared attachments at the fixed position. Legacy and text-only carriers pass through with
             // the body untouched — a carrier body is never scanned for
             // markers.
             match normalize_carrier_attachments(
@@ -2204,11 +2026,6 @@ async fn prepare_messages_inner(
     normalized_messages.reverse();
     note_text_only_followups(messages, &mut normalized_messages);
 
-    // No post-normalization trim: both the age trim and the per-request cap
-    // already ran above, before any decode. Normalization emits at most one
-    // marker per *successful* reference, so the marker count can only shrink
-    // from here — re-running either trim would be a guaranteed no-op.
-
     let submitted_image_ids = provider_image_ids(&normalized_messages);
     let newest_user_image_ids = normalized_messages
         .iter()
@@ -2240,14 +2057,10 @@ fn provider_image_ids_in_message(message: &ChatMessage) -> Vec<ProviderImageId> 
 
 /// Return normalized image identities in provider wire order.
 pub fn provider_image_ids(messages: &[ChatMessage]) -> Vec<ProviderImageId> {
-    let current_turn_tool_indices = current_turn_tool_result_indices(messages);
     messages
         .iter()
-        .enumerate()
-        .filter(|(index, message)| {
-            should_normalize_message_images(*index, message, &current_turn_tool_indices)
-        })
-        .flat_map(|(_, message)| provider_image_ids_in_message(message))
+        .filter(|message| should_normalize_message_images(message))
+        .flat_map(provider_image_ids_in_message)
         .collect()
 }
 
@@ -2322,11 +2135,12 @@ pub fn omit_provider_image_ids(
         })
         .collect()
 }
+
 /// Strip image markers from user messages older than `max_turns` conversation
 /// turns, where a turn opens at a user message that is not a prompt-mode
 /// tool-result carrier. Carriers never advance the turn count and are never
-/// stripped here; the stale-tool rule and the post-normalization image cap
-/// govern their lifetime, as the `max_image_turns` schema doc documents.
+/// stripped here: a tool image leaves with its message (context trim,
+/// `/shake`), as the `max_image_turns` schema doc documents.
 fn trim_images_by_age(messages: &[ChatMessage], max_turns: usize) -> Vec<ChatMessage> {
     // Count real user turns from the end to find the cutoff index.
     let mut user_turn_count = 0usize;
@@ -2374,99 +2188,11 @@ fn trim_images_by_age(messages: &[ChatMessage], max_turns: usize) -> Vec<ChatMes
         .collect()
 }
 
-/// How many of `total` images survive the per-request cap of `max_images`.
-///
-/// Under the cap every image survives. Past it, eviction drops to a low-water
-/// mark of `max_images - max_images / 2` (4 -> 2, 8 -> 4, 16 -> 8), then lets
-/// the count climb back to the cap before the next eviction. Evicting an image
-/// rewrites the message that held it, which invalidates a provider's cached
-/// prompt prefix from that message on; evicting in batches means a session
-/// past the cap pays that rewrite once every `max_images / 2 + 1` new images
-/// instead of on every one.
-///
-/// The result depends only on `total`, never on earlier requests: while the
-/// count stays within one batch, the same oldest images are evicted and the
-/// earlier messages of the request are unchanged.
-fn images_kept_under_cap(total: usize, max_images: usize) -> usize {
-    if total <= max_images {
-        return total;
-    }
-    let low_water = max_images - max_images / 2;
-    let batch = max_images / 2 + 1;
-    low_water + (total - max_images - 1) % batch
-}
-
-/// Strip image markers from older messages (oldest first) until the total
-/// image count is down to [`images_kept_under_cap`]. Keeps the text content of
-/// each message.
-///
-/// Eviction is per image, not per message: exactly the oldest
-/// `total - images_kept_under_cap(total, max_images)` images are dropped, so a
-/// message holding more images than remain to drop keeps its newest ones
-/// instead of losing all of them.
-fn trim_old_images(messages: &[ChatMessage], max_images: usize) -> Vec<ChatMessage> {
-    let current_turn_tool_indices = current_turn_tool_result_indices(messages);
-    // Find which messages (by index) contain images, oldest first.
-    let image_positions: Vec<(usize, usize)> = messages
-        .iter()
-        .enumerate()
-        .filter(|(index, message)| {
-            should_normalize_message_images(*index, message, &current_turn_tool_indices)
-        })
-        .filter_map(|(i, m)| {
-            let count = count_message_images(m);
-            if count > 0 { Some((i, count)) } else { None }
-        })
-        .collect();
-
-    // Determine how many images to drop (from the oldest messages).
-    let total: usize = image_positions.iter().map(|(_, c)| c).sum();
-    let mut to_drop = total - images_kept_under_cap(total, max_images);
-
-    // Record how many images to drop per message, oldest first. A message is
-    // only partially trimmed when it holds more images than remain to drop:
-    // marking the whole message would evict images the budget still allows and
-    // leave the request under the kept count (a single message holding more
-    // than `max_images` would otherwise lose all of them).
-    let mut drop_counts = std::collections::HashMap::new();
-    for &(idx, count) in &image_positions {
-        if to_drop == 0 {
-            break;
-        }
-        let drop_here = to_drop.min(count);
-        drop_counts.insert(idx, drop_here);
-        to_drop -= drop_here;
-    }
-
-    // Images cut from the message the user just sent are named in it (fork,
-    // provider-compat row 26); older messages lose theirs silently, as the
-    // history policy expects.
-    let newest_user = messages.iter().rposition(|m| m.role == "user");
-    messages
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            let Some(&drop_here) = drop_counts.get(&i) else {
-                return replay_message_without_stale_tool_images(i, m, &current_turn_tool_indices);
-            };
-
-            trim_message_images(m, drop_here, Some(i) == newest_user)
-        })
-        .collect()
-}
-
-/// First and last index whose role or content differs between a trim's
-/// stage input and its stage output, or `None` when the trim changed
-/// nothing. Both indices are into this preparation's sanitized input
-/// list, the list the trims now consume directly (the cap trim's stage
-/// input is the age-trimmed view of that list, position for position),
-/// zero-based, system message included: the span names what the trim
-/// rewrote in THIS request, relative to that same request's own untrimmed
-/// input. The comparison never touches the previous request, and the event
-/// itself does not know it. Consecutive events for one conversation can
-/// still be compared by a reader: a `last_trimmed_index` that grew alongside
-/// a grown `images_evicted` marks the request whose new image moved the
-/// eviction frontier, while an unchanged pair means no new rewrite.
+/// First and last index whose role or content differs between the age trim's
+/// input and its output, or `None` when it changed nothing. Zero-based into
+/// this preparation's sanitized input list, system message included: the span
+/// names what the trim rewrote in this request, relative to that same
+/// request's own untrimmed input, never to the previous request.
 fn trimmed_span(before: &[ChatMessage], after: &[ChatMessage]) -> Option<(usize, usize)> {
     let differs = |(a, b): (&ChatMessage, &ChatMessage)| a.role != b.role || a.content != b.content;
     before
@@ -2474,125 +2200,6 @@ fn trimmed_span(before: &[ChatMessage], after: &[ChatMessage]) -> Option<(usize,
         .zip(after.iter())
         .position(differs)
         .zip(before.iter().zip(after.iter()).rposition(differs))
-}
-
-/// Drop the `drop_here` oldest image markers from `text`, keeping the newest.
-///
-/// The retained set is selected from the borrowed span offsets the rewrite
-/// pass records while stripping every marker from the cleaned text; only the
-/// retained references are then collapsed into owned strings. A message
-/// holding many more images than the budget allows must not materialize the
-/// bodies being evicted — ownership is reserved for the surviving set, the
-/// same contract the counting passes keep.
-fn trim_image_markers(text: &str, drop_here: usize, note_dropped: bool) -> String {
-    let parsed = parse_image_markers_inner(text, ParseMode::RewriteOnly);
-    // Newest images within the message survive, matching the oldest-first
-    // eviction order across messages.
-    let retained_spans = parsed.loadable_spans.get(drop_here..).unwrap_or(&[]);
-    let dropped = drop_here.min(parsed.loadable_spans.len());
-    if retained_spans.is_empty() && parsed.cleaned.trim().is_empty() {
-        return IMAGE_REMOVED_PLACEHOLDER.to_string();
-    }
-    // Say what went, so the model does not take the images left for all the
-    // user sent (it would otherwise report the others as never received).
-    let cleaned = if note_dropped {
-        with_images_omitted_note(&parsed.cleaned, dropped)
-    } else {
-        parsed.cleaned
-    };
-    if retained_spans.is_empty() {
-        cleaned
-    } else {
-        let retained: Vec<String> = retained_spans
-            .iter()
-            .map(|&(start, end)| {
-                let candidate = collapse_wrapped_marker(&text[start..end]);
-                #[cfg(test)]
-                record_candidate_ownership(candidate.len());
-                candidate.into_owned()
-            })
-            .collect();
-        compose_multimodal_message(&cleaned, &retained)
-    }
-}
-
-/// `text` followed by a note that `dropped` of its images were left out by the
-/// per-request image cap; `text` unchanged when none were.
-fn with_images_omitted_note(text: &str, dropped: usize) -> String {
-    if dropped == 0 {
-        return text.to_string();
-    }
-    let note = if dropped == 1 {
-        "[1 image omitted here: over the image limit for one request (multimodal.max_images)]"
-            .to_string()
-    } else {
-        format!(
-            "[{dropped} images omitted here: over the image limit for one request (multimodal.max_images)]"
-        )
-    };
-    let body = text.trim_end();
-    if body.is_empty() {
-        note
-    } else {
-        format!("{body}\n{note}")
-    }
-}
-
-/// Apply [`trim_image_markers`] to a message, keeping a native tool-result JSON
-/// envelope intact.
-///
-/// A `role = "tool"` message may carry a serialized `{"tool_call_id": ..,
-/// "content": ..}` object. Trimming the serialized form would strip markers out
-/// of the JSON *and* append the retained ones after the closing brace, leaving
-/// text that no longer parses — the provider serializers then lose
-/// `tool_call_id` and cannot emit a native tool result. Unwrap first, trim the
-/// inner `content`, and re-serialize with the rest of the envelope untouched,
-/// mirroring [`strip_tool_result_image_markers`] and
-/// [`normalize_carrier_attachments`].
-fn trim_message_images(message: &ChatMessage, drop_here: usize, note_dropped: bool) -> ChatMessage {
-    // A declared carrier drops its oldest image attachments at the fixed
-    // position; the body is never touched. Non-image attachments always
-    // survive the image cap.
-    if let Some(parts) = classify(&message.role, &message.content)
-        && parts.declared
-    {
-        let mut dropped = 0usize;
-        let retained: Vec<RenderedMarker> = parts
-            .attachments
-            .iter()
-            .filter(|marker| {
-                if marker.kind == MarkerKind::Image && dropped < drop_here {
-                    dropped += 1;
-                    false
-                } else {
-                    true
-                }
-            })
-            .cloned()
-            .collect();
-        return ChatMessage {
-            role: message.role.clone(),
-            content: rebuild_carrier(&message.role, &message.content, &parts, &retained),
-        };
-    }
-
-    if message.role == "tool"
-        && let Ok(serde_json::Value::Object(mut obj)) =
-            serde_json::from_str::<serde_json::Value>(&message.content)
-        && let Some(serde_json::Value::String(inner)) = obj.get("content").cloned()
-    {
-        let trimmed = trim_image_markers(&inner, drop_here, false);
-        obj.insert("content".to_string(), serde_json::Value::String(trimmed));
-        return ChatMessage {
-            role: message.role.clone(),
-            content: serde_json::Value::Object(obj).to_string(),
-        };
-    }
-
-    ChatMessage {
-        role: message.role.clone(),
-        content: trim_image_markers(&message.content, drop_here, note_dropped),
-    }
 }
 
 fn compose_multimodal_message(text: &str, data_uris: &[String]) -> String {
@@ -2835,7 +2442,6 @@ fn image_reference_kind(reference: &str) -> &'static str {
 
 fn multimodal_error_kind(error: &anyhow::Error) -> &'static str {
     match error.downcast_ref::<MultimodalError>() {
-        Some(MultimodalError::TooManyImages { .. }) => "too_many_images",
         Some(MultimodalError::ImageTooLarge { .. }) => "image_too_large",
         Some(MultimodalError::UnsupportedMime { .. }) => "unsupported_mime",
         Some(MultimodalError::RemoteFetchDisabled { .. }) => "remote_fetch_disabled",
@@ -4628,6 +4234,75 @@ fn validate_animation_frames(
     Ok(cumulative.saturating_add(persistent_scratch).max(peak))
 }
 
+/// Digests of images that passed validation in this process, oldest first.
+///
+/// ZeroLite (prompt-cache-prefix R9). Every request prepares every image of
+/// the conversation again, and the provider boundary does so without the
+/// [`LocalImageCache`]. Charging the decode budget each time made the images
+/// of a long conversation use it up between them, which dropped the oldest
+/// one from a message the provider had cached: a handful of phone photos is
+/// enough. An image already proven decodable needs no second decode, so it
+/// is not charged and the budget bounds new images only.
+#[derive(Default)]
+struct ValidatedImages {
+    keys: HashSet<[u8; 32]>,
+    order: std::collections::VecDeque<[u8; 32]>,
+}
+
+const VALIDATED_IMAGES_MAX_ENTRIES: usize = 4096;
+
+impl ValidatedImages {
+    fn insert(&mut self, key: [u8; 32]) {
+        if !self.keys.insert(key) {
+            return;
+        }
+        self.order.push_back(key);
+        if self.order.len() > VALIDATED_IMAGES_MAX_ENTRIES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.keys.remove(&oldest);
+        }
+    }
+}
+
+static VALIDATED_IMAGES: std::sync::LazyLock<std::sync::Mutex<ValidatedImages>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn validated_images() -> std::sync::MutexGuard<'static, ValidatedImages> {
+    VALIDATED_IMAGES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn validated_image_key(mime: &str, bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(mime.as_bytes());
+    hasher.update([0]);
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+/// Whether the memory is in use. This crate's own tests assert exact decode
+/// counts and charges over images they share, so a test opts in.
+fn remembers_validated_images() -> bool {
+    #[cfg(test)]
+    return REMEMBER_VALIDATED_IMAGES
+        .try_with(|enabled| *enabled)
+        .unwrap_or(false);
+    #[cfg(not(test))]
+    true
+}
+
+fn validated_before(key: &[u8; 32]) -> bool {
+    remembers_validated_images() && validated_images().keys.contains(key)
+}
+
+fn remember_validated(key: [u8; 32]) {
+    if remembers_validated_images() {
+        validated_images().insert(key);
+    }
+}
+
 /// Validate `bytes` against the aggregate decode budget, then decode.
 ///
 /// The per-image cap and the aggregate gate are checked in that order before
@@ -4638,14 +4313,21 @@ fn validate_animation_frames(
 /// that point the request has genuinely run out of decode headroom.
 ///
 /// Callers walk candidates newest-first, so exhaustion drops the *oldest*
-/// images — matching [`trim_old_images`], which also sheds oldest-first when
-/// the per-request image cap is exceeded.
+/// images. An image validated before in this process is not charged again
+/// ([`ValidatedImages`]).
 async fn validate_within_budget(
     source: &str,
     mime: &str,
     bytes: &[u8],
     remaining_budget: &mut u64,
 ) -> anyhow::Result<u64> {
+    // Before the exhaustion check: history images must survive a request
+    // whose new images used the whole allowance.
+    let image_key = validated_image_key(mime, bytes);
+    if validated_before(&image_key) {
+        return Ok(0);
+    }
+
     if *remaining_budget == 0 {
         return Err(aggregate_budget_failure(source, mime, 0).error);
     }
@@ -4692,14 +4374,14 @@ async fn validate_within_budget(
             // also covered decoder scratch that is invisible from out here
             // (the WebP RGBA/alpha temporaries, the animation canvas, and the
             // adapter's RGB->RGBA conversion). Debiting only the visible
-            // buffer would let this counter drift below real consumption: with
-            // up to 16 candidates permitted, a sequence of valid sub-cap WebPs
-            // would each reserve their full peak here and refund most of it,
-            // so the request could decode far more than the aggregate envelope
-            // claims. The real figure still wins whenever it is larger, which
+            // buffer would let this counter drift below real consumption: a
+            // sequence of valid sub-cap WebPs would each reserve their full
+            // peak here and refund most of it, so the request could decode
+            // far more than the aggregate envelope claims. The real figure still wins whenever it is larger, which
             // is what keeps a high-bit-depth PNG honestly charged.
             let charge = allocation.max(projected_allocation);
             *remaining_budget = budget_before_decode.saturating_sub(charge);
+            remember_validated(image_key);
             Ok(charge)
         }
         Err(failure) => {
@@ -4711,7 +4393,6 @@ async fn validate_within_budget(
                     // A header-only refusal: no decoder ran, so there is no
                     // work to charge. The check that produced it is bounded by
                     // the header parse already paid for by `projected_allocation`,
-                    // and the per-request image cap bounds how often it can run,
                     // so leaving the allowance intact cannot be used to repeat
                     // real decode work.
                 }
@@ -5258,8 +4939,8 @@ mod tests {
             format!("[IMAGE:{}]", path.display())
         };
 
-        // Native shape: the tool carrier before the current user turn is
-        // Stripped, both tool rounds inside the current turn stay Normalized,
+        // Native shape: every tool carrier is Normalized, the one before the
+        // current user turn included (ZeroLite, prompt-cache-prefix R9),
         // and the assistant's marker is Literal (dispatched verbatim). The
         // first current-turn round declares its image at the fixed position;
         // the second is a legacy carrier whose body marker is text.
@@ -5285,7 +4966,7 @@ mod tests {
                 ImageMarkerDisposition::Literal,    // system
                 ImageMarkerDisposition::Normalized, // user message
                 ImageMarkerDisposition::Literal,    // assistant: verbatim text
-                ImageMarkerDisposition::Stripped,   // tool carrier before the current turn
+                ImageMarkerDisposition::Normalized, // tool carrier of an earlier turn (legacy: text)
                 ImageMarkerDisposition::Normalized, // user message
                 ImageMarkerDisposition::Literal,    // assistant
                 ImageMarkerDisposition::Normalized, // current turn, first tool round
@@ -5294,9 +4975,8 @@ mod tests {
             ]
         );
 
-        // Prompt-mode shape: a `[Tool results]` carrier before the current
-        // turn is Stripped, and the same carriers inside the current turn are
-        // Normalized without opening a new turn.
+        // Prompt-mode shape: a `[Tool results]` carrier is Normalized before
+        // the current turn and inside it, without opening a new turn.
         let prompt_mode = vec![
             ChatMessage::user(format!(
                 "[Tool results]\nearly carrier {}",
@@ -5316,21 +4996,18 @@ mod tests {
         assert_eq!(
             image_marker_dispositions(&prompt_mode),
             vec![
-                ImageMarkerDisposition::Stripped, // carrier before the current turn
+                ImageMarkerDisposition::Normalized, // carrier of an earlier turn (legacy: text)
                 ImageMarkerDisposition::Normalized, // the real user message
-                ImageMarkerDisposition::Literal,  // assistant
+                ImageMarkerDisposition::Literal,    // assistant
                 ImageMarkerDisposition::Normalized, // carrier inside the current turn
                 ImageMarkerDisposition::Normalized, // carrier inside the current turn
             ]
         );
 
-        // Dispositions do not model the config-dependent cap or age trim, so
-        // the fixture stays under the cap and the age trim stays off; what
-        // preparation does to each message must then match its disposition.
-        let config = MultimodalConfig {
-            max_images: 8,
-            ..Default::default()
-        };
+        // Dispositions do not model the config-dependent age trim, so it
+        // stays off; what preparation does to each message must then match
+        // its disposition.
+        let config = MultimodalConfig::default();
 
         for (name, history) in [("native", &native), ("prompt_mode", &prompt_mode)] {
             let dispositions = image_marker_dispositions(history);
@@ -5377,18 +5054,6 @@ mod tests {
                                 "{name}[{index}] Normalized must not replay the raw path"
                             );
                         }
-                    }
-                    ImageMarkerDisposition::Stripped => {
-                        assert!(
-                            !inline_image,
-                            "{name}[{index}] Stripped must not dispatch an image block"
-                        );
-                        // Both stale carriers in these fixtures are legacy:
-                        // replay delivers the body verbatim, marker and all.
-                        assert!(
-                            content.contains(".png"),
-                            "{name}[{index}] a stale legacy carrier is delivered as its bytes"
-                        );
                     }
                     ImageMarkerDisposition::Literal => {
                         assert!(
@@ -6037,8 +5702,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn legacy_carriers_cross_every_seam_as_their_bytes() {
+    #[tokio::test]
+    async fn legacy_carriers_cross_every_seam_as_their_bytes() {
         // A legacy carrier (nothing declared at the fixed position) is
         // delivered, replayed, and priced as its bytes: no seam sweeps,
         // strips, or rewrites its body, marker syntax and data URIs
@@ -6069,9 +5734,8 @@ mod tests {
                 _ => panic!("a legacy carrier must not trigger the image seam"),
             }
 
-            // The stale replay path delivers it verbatim: a history whose
-            // latest user turn is past the carrier, so replay, not
-            // normalization, is the route it takes.
+            // Preparation delivers it verbatim, before and after the next
+            // user turn.
             let history = vec![
                 ChatMessage::system("s"),
                 ChatMessage::user("u"),
@@ -6079,10 +5743,11 @@ mod tests {
                 carrier.clone(),
                 ChatMessage::user("next"),
             ];
-            let current_turn = current_turn_tool_result_indices(&history);
-            let replayed = replay_message_without_stale_tool_images(3, carrier, &current_turn);
-            assert_eq!(replayed.content, carrier.content);
-            assert_eq!(replayed.role, carrier.role);
+            let prepared = prepare_messages_for_provider(&history, &MultimodalConfig::default())
+                .await
+                .unwrap();
+            assert_eq!(prepared.messages[3].content, carrier.content);
+            assert_eq!(prepared.messages[3].role, carrier.role);
         }
 
         // Pricing follows the same rule: a legacy carrier contributes no
@@ -7243,10 +6908,8 @@ mod tests {
         // before and after this fix and proves nothing. `BASE64_DECODE_CALLS`
         // is incremented immediately before `STANDARD.decode`, so it is zero
         // only if the encoded-length ceiling refused the payload first.
-        // `effective_limits()` returns `(max_images, max_image_size_mb)` — the
-        // second value is MEGABYTES, not bytes.
         let cfg = MultimodalConfig::default();
-        let (_, max_mb) = cfg.effective_limits();
+        let max_mb = cfg.effective_max_image_size_mb();
         let max_bytes = max_mb * 1024 * 1024;
 
         // Comfortably above `ceil(max_bytes / 3) * 4 + slack`. All-`A` is valid
@@ -7369,24 +7032,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn counting_and_cap_selection_do_not_materialize_uncalled_candidates() {
-        // Production-path counterpart of the scan tests: every counting,
-        // trimming, and selection pass runs, and the ownership counter
-        // observes exactly what those passes own. Three under-ceiling markers
-        // with a one-image cap means only the newest message's candidate may
-        // ever be materialized — the counts, the cap trim, and the
-        // stale-replay strip must all classify on borrowed spans.
+    async fn counting_passes_do_not_materialize_candidates() {
+        // Production-path counterpart of the scan tests: every counting pass
+        // runs, and the ownership counter observes what those passes own.
+        // Only normalization may own a candidate body, once per candidate.
         //
-        // The payloads are over the (clamped, ≤ 20 MiB) encoded ceiling, so
-        // the surviving candidate is refused at the normalize entry guard:
-        // the test observes ownership, not decode work.
+        // The payloads are over the encoded ceiling, so each candidate is
+        // refused at the normalize entry guard: the test observes ownership,
+        // not decode work.
         let payload_bytes = 30 * 1024 * 1024;
         let payload = "A".repeat(payload_bytes);
-        let config = MultimodalConfig {
-            max_images: 1,
-            ..MultimodalConfig::default()
-        };
-        let messages: Vec<ChatMessage> = (0..3)
+        let config = MultimodalConfig::default();
+        let messages: Vec<ChatMessage> = (0..2)
             .map(|i| {
                 ChatMessage::user(format!(
                     "message {i} [IMAGE:data:image/png;base64,{payload}]"
@@ -7413,19 +7070,11 @@ mod tests {
             "the encoded ceiling must refuse before base64 decoding"
         );
         assert_eq!(pixel_decodes, 0, "nothing reaches a pixel decode");
-        // No pass before or during selection owned more than the one chosen
-        // candidate body. Before the counting paths went non-owning, the
-        // first count alone owned all three.
         assert!(
-            owned_bytes < 2 * payload_bytes,
-            "counting and cap selection must not materialize every candidate \
+            owned_bytes < 3 * payload_bytes,
+            "each candidate is owned once, by normalization \
              (owned {owned_bytes} bytes for {payload_bytes}-byte payloads)"
         );
-
-        // The chosen-set semantics are visible in the output: the two oldest
-        // messages were stripped as units and keep only their prose, the
-        // newest kept its prose plus the refusal note, and no raw marker
-        // survives anywhere.
         assert!(!result.contains_images);
         for (index, message) in result.messages.iter().enumerate() {
             assert!(
@@ -7433,16 +7082,9 @@ mod tests {
                     && !message.content.contains(&payload[..128]),
                 "message {index}: the raw marker must not reach provider-visible content"
             );
+            assert!(message.content.contains(&format!("message {index}")));
+            assert!(message.content.contains("could not be loaded"));
         }
-        assert!(
-            result.messages[0].content.contains("message 0"),
-            "the trimmed messages keep their text, losing only the image"
-        );
-        assert!(
-            result.messages[2].content.contains("message 2")
-                && result.messages[2].content.contains("could not be loaded"),
-            "the surviving candidate is refused by the encoded ceiling, not dropped silently"
-        );
     }
 
     #[tokio::test]
@@ -7461,7 +7103,7 @@ mod tests {
         // before `source.find(',')` or `header.contains(";base64")` is
         // evaluated, so no error branch can copy the full oversized source.
         let cfg = MultimodalConfig::default();
-        let (_, max_mb) = cfg.effective_limits();
+        let max_mb = cfg.effective_max_image_size_mb();
         let max_bytes = max_mb * 1024 * 1024;
         let filler = "A".repeat(max_bytes / 3 * 4 + 4096);
 
@@ -7625,17 +7267,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn many_candidates_are_trimmed_before_any_decode_runs() {
-        // Pre-selection keeps decode cost proportional to `max_images` rather
-        // than to history length. Twelve older bombs, one per message, with
-        // `max_images = 1`: only the newest message survives the cap, so only
-        // its single image is ever decoded. Without pre-selection all twelve
-        // bombs would be decoded first and only then discarded.
-        //
-        // Note the trim granularity is per *message*, not per image
-        // (`trim_old_images` strips a message's images as a unit), so the
-        // bombs are spread across messages the way real history accumulates
-        // them rather than crammed into one turn.
+    async fn a_wall_of_bombs_is_refused_without_decoding_them() {
+        // Twelve older bombs, one per message, and one good image. The bombs
+        // are refused from their headers, so only the good one is decoded.
         let temp = tempfile::tempdir().unwrap();
         let mut history = Vec::new();
         for i in 0..12 {
@@ -7654,13 +7288,13 @@ mod tests {
             good.display()
         )));
 
-        let config = MultimodalConfig {
-            max_images: 1,
-            ..MultimodalConfig::default()
-        };
-        let prepared = prepare_messages_for_provider(&history, &config)
-            .await
-            .expect("a wall of bombs must not fail preparation");
+        let (prepared, decodes) = counting_decodes(async {
+            prepare_messages_for_provider(&history, &MultimodalConfig::default())
+                .await
+                .expect("a wall of bombs must not fail preparation")
+        })
+        .await;
+        assert_eq!(decodes, 1, "only the good image reaches a decoder");
 
         let newest = &prepared
             .messages
@@ -7669,21 +7303,14 @@ mod tests {
             .content;
         assert!(
             prepared.contains_images,
-            "the newest valid image must survive the trim: {newest}"
-        );
-        assert!(
-            !prepared
-                .messages
-                .iter()
-                .any(|m| m.content.contains("could not be loaded")),
-            "trimmed-away bombs must never be decoded, so nothing is reported as skipped"
+            "the valid image is sent: {newest}"
         );
         assert!(
             prepared
                 .messages
                 .iter()
                 .any(|m| m.content.contains("old 0")),
-            "trimmed messages keep their text, losing only the image"
+            "refused messages keep their text, losing only the image"
         );
     }
 
@@ -7702,10 +7329,7 @@ mod tests {
         }
         let history = vec![ChatMessage::user(format!("batch{markers}"))];
 
-        let config = MultimodalConfig {
-            max_images: 4,
-            ..MultimodalConfig::default()
-        };
+        let config = MultimodalConfig::default();
         let prepared = prepare_messages_for_provider(&history, &config)
             .await
             .expect("a batch within budget must prepare cleanly");
@@ -7914,8 +7538,7 @@ mod tests {
     async fn budget_exhaustion_sheds_oldest_images() {
         // Mirrors what the newest-first traversal does to a shared budget: the
         // candidates arrive newest-first, and the budget fits only one 1 MiB
-        // image. The newest must be the one that survives — matching
-        // `trim_old_images`, which also sheds oldest-first. An oldest-first walk
+        // image. The newest must be the one that survives. An oldest-first walk
         // would invert this and drop the image the user just sent.
         let bytes = real_png(512, 512);
 
@@ -10099,9 +9722,8 @@ mod tests {
         // 1000x1000 RGB16 PNG is 6_000_000 bytes decoded (6 bytes/pixel for
         // ImageRgb16), well under the per-image cap, so it is accepted. The
         // old success path returned width*height*4 = 4_000_000, undercharging
-        // the shared aggregate budget by 1.5x on every such image. With
-        // max_images as high as 16, repeated undercharging lets a request
-        // decode substantially more than the 256 MiB the accounting claims.
+        // the shared aggregate budget by 1.5x on every such image. Repeated
+        // undercharging lets a request decode substantially more than the 256 MiB the accounting claims.
         let png = {
             let mut buf = std::io::Cursor::new(Vec::new());
             image::DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(
@@ -11016,83 +10638,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_messages_keeps_native_tool_result_json_valid_when_over_the_image_cap() {
-        // Regression: partial trimming used to parse markers out of the whole
-        // serialized envelope and append the retained ones after the closing
-        // brace, so the tool result stopped being JSON and the provider
-        // serializers lost `tool_call_id`. Five images against the default cap
-        // of four is enough to force a partial trim.
-        let temp = tempfile::tempdir().unwrap();
-        let mut marker_paths = Vec::new();
-        for index in 0..5 {
-            let image_path = temp.path().join(format!("shot-{index}.png"));
-            // A real decodable PNG: content validation rejects bytes that
-            // only carry the magic signature, so the retained images must
-            // actually load for the assertions below to hold.
-            std::fs::write(&image_path, valid_png()).unwrap();
-            marker_paths.push(image_path.display().to_string());
-        }
-
-        let attachments: Vec<_> = marker_paths
-            .iter()
-            .map(|t| image_marker(t.clone()))
-            .collect();
-        let native_tool_content = serde_json::json!({
-            "tool_call_id": "tc-overflow",
-            "tool_name": "screenshot",
-            "content": "captured five screenshots",
-            "attachments": zeroclaw_api::tool_carrier::render_native_attachments(&attachments),
-        })
-        .to_string();
-
-        let config = MultimodalConfig::default();
-        let prepared =
-            prepare_messages_for_provider(&[ChatMessage::tool(native_tool_content)], &config)
-                .await
-                .expect("preparation should succeed for an over-cap native tool result");
-
-        assert_eq!(prepared.messages[0].role, "tool");
-        let value: serde_json::Value = serde_json::from_str(&prepared.messages[0].content)
-            .expect("an over-cap tool result must still be valid JSON");
-
-        assert_eq!(
-            value.get("tool_call_id").and_then(|v| v.as_str()),
-            Some("tc-overflow"),
-            "tool_call_id must survive trimming so the provider can emit a native tool result"
-        );
-        assert_eq!(
-            value.get("tool_name").and_then(|v| v.as_str()),
-            Some("screenshot"),
-            "other envelope metadata must survive trimming"
-        );
-
-        let inner = value
-            .get("content")
-            .and_then(|v| v.as_str())
-            .expect("content must remain a JSON string");
-        assert!(
-            inner.contains("captured five"),
-            "surrounding text must survive trimming"
-        );
-        assert_eq!(
-            inner, "captured five screenshots",
-            "the body is never rewritten by normalization or trimming"
-        );
-
-        let refs = carrier_image_targets(&prepared.messages[0].content);
-        assert_eq!(
-            refs.len(),
-            images_kept_under_cap(5, config.max_images),
-            "exactly the budgeted images are retained, in the attachments array"
-        );
-        assert!(
-            refs.iter()
-                .all(|reference| reference.starts_with("data:image/png;base64,")),
-            "retained images stay normalized data URIs"
-        );
-    }
-
-    #[tokio::test]
     async fn prepare_messages_preserves_native_tool_result_json_shape() {
         let temp = tempfile::tempdir().unwrap();
         let image_path = temp.path().join("native-tool-result.png");
@@ -11226,96 +10771,69 @@ mod tests {
         assert!(!inner.contains("https://example.com/missing.png"));
     }
 
+    /// ZeroLite (prompt-cache-prefix R9): a tool result is prepared the same
+    /// way before and after the next user message, so the request of the
+    /// next turn repeats it byte for byte.
     #[tokio::test]
-    async fn prepare_messages_strips_stale_native_tool_result_images() {
+    async fn a_native_tool_image_is_prepared_the_same_after_the_next_user_message() {
         let temp = tempfile::tempdir().unwrap();
-        let image_path = temp.path().join("stale-native-tool-result.png");
+        let image_path = temp.path().join("native-tool-result.png");
         std::fs::write(&image_path, valid_png()).unwrap();
 
-        let native_tool_content = native_carrier(
-            "tc1",
-            "generated screenshot",
-            &[image_path.display().to_string()],
-        );
-
-        let messages = vec![
-            ChatMessage::tool(native_tool_content),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "I generated the screenshot.".to_string(),
-            },
-            ChatMessage::user("What happened next?".to_string()),
+        let in_turn = vec![
+            ChatMessage::user("Take a screenshot.".to_string()),
+            ChatMessage::tool(native_carrier(
+                "tc1",
+                "generated screenshot",
+                &[image_path.display().to_string()],
+            )),
         ];
+        let mut next_turn = in_turn.clone();
+        next_turn.push(ChatMessage::assistant("I generated the screenshot."));
+        next_turn.push(ChatMessage::user("What happened next?".to_string()));
 
-        let prepared = prepare_messages_for_provider(&messages, &MultimodalConfig::default())
+        let config = MultimodalConfig::default();
+        let sent = prepare_messages_for_provider(&in_turn, &config)
             .await
-            .expect("preparation should strip stale tool images without loading them");
+            .unwrap();
+        let resent = prepare_messages_for_provider(&next_turn, &config)
+            .await
+            .unwrap();
 
-        assert!(
-            !prepared.contains_images,
-            "stale tool-result images should not keep the request in vision mode"
-        );
-
-        let value: serde_json::Value = serde_json::from_str(&prepared.messages[0].content)
-            .expect("stale native tool result should remain valid JSON");
+        assert!(sent.contains_images);
+        assert!(resent.contains_images);
+        assert!(sent.messages[1].content.contains("data:image/png;base64,"));
         assert_eq!(
-            value.get("tool_call_id").and_then(|v| v.as_str()),
-            Some("tc1")
+            resent.messages[1].content, sent.messages[1].content,
+            "the tool result is sent again as it was sent"
         );
-
-        let inner = value
-            .get("content")
-            .and_then(|v| v.as_str())
-            .expect("content should remain a JSON string");
-        assert_eq!(inner, "generated screenshot");
-        let parsed =
-            zeroclaw_api::tool_carrier::parse_native_tool_carrier(&prepared.messages[0].content)
-                .expect("stripped carrier must still parse");
-        assert!(parsed.declared);
-        assert!(
-            parsed.attachments.is_empty(),
-            "the stale strip empties the attachments array at the fixed position"
-        );
-        assert!(!inner.contains("data:image"));
-        assert!(!inner.contains("stale-native-tool-result.png"));
     }
 
     #[tokio::test]
-    async fn prepare_messages_strips_stale_prompt_tool_result_images() {
+    async fn a_prompt_tool_image_is_prepared_the_same_after_the_next_user_message() {
         let temp = tempfile::tempdir().unwrap();
-        let image_path = temp.path().join("stale-prompt-tool-result.png");
+        let image_path = temp.path().join("prompt-tool-result.png");
         std::fs::write(&image_path, valid_png()).unwrap();
 
         let body = "<tool_result name=\"image_gen\">Generated</tool_result>";
-        let messages = vec![
+        let in_turn = vec![
+            ChatMessage::user("Make a picture.".to_string()),
             ChatMessage::user(prompt_carrier(body, &[image_path.display().to_string()])),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "I generated the screenshot.".to_string(),
-            },
-            ChatMessage::user("Continue.".to_string()),
         ];
+        let mut next_turn = in_turn.clone();
+        next_turn.push(ChatMessage::assistant("I generated the picture."));
+        next_turn.push(ChatMessage::user("Continue.".to_string()));
 
-        let prepared = prepare_messages_for_provider(&messages, &MultimodalConfig::default())
+        let config = MultimodalConfig::default();
+        let sent = prepare_messages_for_provider(&in_turn, &config)
             .await
-            .expect("preparation should strip stale prompt-mode tool images");
+            .unwrap();
+        let resent = prepare_messages_for_provider(&next_turn, &config)
+            .await
+            .unwrap();
 
-        assert!(!prepared.contains_images);
-        let parsed =
-            zeroclaw_api::tool_carrier::parse_prompt_tool_carrier(&prepared.messages[0].content)
-                .expect("stripped prompt carrier must still parse");
-        assert!(parsed.declared);
-        assert!(
-            parsed.attachments.is_empty(),
-            "the stale strip rewrites the count header to zero"
-        );
-        assert_eq!(parsed.text, body, "the body survives the stale strip");
-        assert!(!prepared.messages[0].content.contains("data:image"));
-        assert!(
-            !prepared.messages[0]
-                .content
-                .contains("stale-prompt-tool-result.png")
-        );
+        assert!(sent.messages[1].content.contains("data:image/png;base64,"));
+        assert_eq!(resent.messages[1].content, sent.messages[1].content);
     }
 
     #[tokio::test]
@@ -11458,22 +10976,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_messages_strips_stale_tool_image_while_normalizing_current_user_image() {
+    async fn an_earlier_tool_image_and_a_new_user_image_are_both_sent() {
         let temp = tempfile::tempdir().unwrap();
-        let stale_path = temp.path().join("stale-tool-result.png");
+        let tool_path = temp.path().join("earlier-tool-result.png");
         let fresh_path = temp.path().join("fresh-user-image.png");
         let png = valid_png();
-        std::fs::write(&stale_path, &png).unwrap();
+        std::fs::write(&tool_path, &png).unwrap();
         std::fs::write(&fresh_path, &png).unwrap();
 
-        let native_tool_content = native_carrier(
-            "tc1",
-            "generated screenshot",
-            &[stale_path.display().to_string()],
-        );
-
         let messages = vec![
-            ChatMessage::tool(native_tool_content),
+            ChatMessage::tool(native_carrier(
+                "tc1",
+                "generated screenshot",
+                &[tool_path.display().to_string()],
+            )),
             ChatMessage {
                 role: "assistant".to_string(),
                 content: "I generated the screenshot.".to_string(),
@@ -11483,33 +10999,18 @@ mod tests {
 
         let prepared = prepare_messages_for_provider(&messages, &MultimodalConfig::default())
             .await
-            .expect("preparation should strip stale tool images and normalize current user image");
+            .unwrap();
 
         assert!(prepared.contains_images);
-
-        let value: serde_json::Value = serde_json::from_str(&prepared.messages[0].content)
-            .expect("stale native tool result should remain valid JSON");
-        let inner = value
-            .get("content")
-            .and_then(|v| v.as_str())
-            .expect("content should remain a JSON string");
-        assert_eq!(inner, "generated screenshot");
         assert!(
-            carrier_image_targets(&prepared.messages[0].content).is_empty(),
-            "the stale tool image is stripped from the attachments array"
+            prepared.messages[0]
+                .content
+                .contains("data:image/png;base64,")
         );
-        assert!(!inner.contains("data:image"));
-        assert!(!inner.contains("stale-tool-result.png"));
-
         let (cleaned, refs) = parse_image_markers(&prepared.messages[2].content);
         assert_eq!(cleaned, "Now inspect this");
         assert_eq!(refs.len(), 1);
         assert!(refs[0].starts_with("data:image/png;base64,"));
-        assert!(
-            !prepared.messages[2]
-                .content
-                .contains("fresh-user-image.png")
-        );
     }
 
     #[tokio::test]
@@ -11578,80 +11079,6 @@ mod tests {
             !prepared.messages[2]
                 .content
                 .contains("same-turn-tool-result.png")
-        );
-    }
-
-    #[tokio::test]
-    async fn prepare_messages_strips_tool_image_after_next_user_message() {
-        let temp = tempfile::tempdir().unwrap();
-        let image_path = temp.path().join("same-turn-tool-result.png");
-        let png = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
-        std::fs::write(&image_path, png).unwrap();
-
-        let image_tool_content = native_carrier(
-            "tc_image",
-            "generated screenshot",
-            &[image_path.display().to_string()],
-        );
-        let weather_tool_content = native_carrier("tc_weather", "Sunny, 25C", &[]);
-
-        let messages = vec![
-            ChatMessage::user("Take a screenshot, then check the weather.".to_string()),
-            ChatMessage::assistant(
-                serde_json::json!({
-                    "content": "",
-                    "tool_calls": [
-                        {"id": "tc_image", "name": "screenshot", "arguments": "{}"}
-                    ]
-                })
-                .to_string(),
-            ),
-            ChatMessage::tool(image_tool_content),
-            ChatMessage::assistant(
-                serde_json::json!({
-                    "content": "",
-                    "tool_calls": [
-                        {"id": "tc_weather", "name": "weather", "arguments": "{}"}
-                    ]
-                })
-                .to_string(),
-            ),
-            ChatMessage::tool(weather_tool_content),
-            ChatMessage::user("What did you find?".to_string()),
-        ];
-
-        let prepared = prepare_messages_for_provider(&messages, &MultimodalConfig::default())
-            .await
-            .expect("stale tool images should strip without loading them");
-
-        assert!(
-            !prepared.contains_images,
-            "once the next user message arrives the turn's tool images are stale"
-        );
-
-        let value: serde_json::Value = serde_json::from_str(&prepared.messages[2].content)
-            .expect("stale native tool result should remain valid JSON");
-        assert_eq!(
-            value.get("tool_call_id").and_then(|v| v.as_str()),
-            Some("tc_image")
-        );
-        let inner = value
-            .get("content")
-            .and_then(|v| v.as_str())
-            .expect("content should remain a JSON string");
-        assert_eq!(inner, "generated screenshot");
-        assert!(
-            carrier_image_targets(&prepared.messages[2].content).is_empty(),
-            "the turn's tool images are stale once the next user message arrives"
-        );
-        assert!(!inner.contains("data:image"));
-        assert!(!inner.contains("same-turn-tool-result.png"));
-
-        let weather_value: serde_json::Value = serde_json::from_str(&prepared.messages[4].content)
-            .expect("the text-only tool result should remain valid JSON");
-        assert_eq!(
-            weather_value.get("content").and_then(|v| v.as_str()),
-            Some("Sunny, 25C")
         );
     }
 
@@ -11742,7 +11169,6 @@ mod tests {
         ];
 
         let config = MultimodalConfig {
-            max_images: 4,
             max_image_turns: 1,
             ..Default::default()
         };
@@ -11842,12 +11268,12 @@ mod tests {
     }
 
     #[test]
-    fn count_image_markers_ignores_stale_tool_results() {
+    fn count_image_markers_counts_a_tool_result_of_an_earlier_turn() {
         let messages = vec![
             ChatMessage::tool(native_carrier(
                 "tc1",
                 "Generated",
-                &["/tmp/stale-tool.png".to_string()],
+                &["/tmp/earlier-tool.png".to_string()],
             )),
             ChatMessage {
                 role: "assistant".to_string(),
@@ -11856,7 +11282,7 @@ mod tests {
             ChatMessage::user("Next question".to_string()),
         ];
 
-        assert_eq!(count_image_markers(&messages), 0);
+        assert_eq!(count_image_markers(&messages), 1);
 
         let messages = vec![
             ChatMessage::user("Create an image".to_string()),
@@ -12326,670 +11752,115 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_messages_trims_excess_images_from_older_messages() {
-        // 3 messages, each with 1 image — max is 2.
-        // Past the cap the count drops to the low-water mark of 1, so the two
-        // oldest images are stripped.
-        let messages = vec![
-            ChatMessage::user("[IMAGE:/tmp/old.png]\nOld caption".to_string()),
-            ChatMessage::user("[IMAGE:/tmp/mid.png]\nMid caption".to_string()),
-            ChatMessage::user("[IMAGE:/tmp/new.png]\nNew caption".to_string()),
-        ];
-
-        // Should not error — instead trims oldest. (Will error on
-        // normalize_image_reference for the surviving image since
-        // /tmp/new.png doesn't exist, but the trimming itself should
-        // succeed.)
-        let trimmed = trim_old_images(&messages, 2);
-        assert_eq!(trimmed.len(), 3);
-
-        // Oldest message should have image stripped
-        let (_, refs0) = parse_image_markers(&trimmed[0].content);
-        assert!(refs0.is_empty(), "oldest image should be stripped");
-        assert!(trimmed[0].content.contains("Old caption"));
-
-        // The middle image goes in the same batch; only the newest survives.
-        let (_, refs1) = parse_image_markers(&trimmed[1].content);
-        assert!(refs1.is_empty(), "middle image should be stripped");
-        assert!(trimmed[1].content.contains("Mid caption"));
-        let (_, refs2) = parse_image_markers(&trimmed[2].content);
-        assert_eq!(refs2.len(), 1);
-    }
-
-    #[test]
-    fn trim_old_images_replaces_image_only_message() {
-        // A message with only an image and no text should get a placeholder.
-        let messages = vec![
-            ChatMessage::user("[IMAGE:/tmp/old.png]".to_string()),
-            ChatMessage::user("[IMAGE:/tmp/new.png]\nKeep this".to_string()),
-        ];
-
-        let trimmed = trim_old_images(&messages, 1);
-        assert_eq!(trimmed[0].content, "[image removed from history]");
-        assert!(trimmed[1].content.contains("[IMAGE:/tmp/new.png]"));
-    }
-
-    #[test]
-    fn trim_old_images_partially_trims_a_multi_image_message() {
-        // A single message has 3 images and the budget is 1, so exactly 2 must
-        // be dropped. Evicting the message as a unit would remove all three and
-        // leave zero images, spending none of the budget the operator allowed.
-        let messages = vec![
-            ChatMessage::user(
-                "[IMAGE:/tmp/a.png]\n[IMAGE:/tmp/b.png]\n[IMAGE:/tmp/c.png]\nThree pics"
-                    .to_string(),
-            ),
-            ChatMessage::user("Just text, no images".to_string()),
-        ];
-
-        let trimmed = trim_old_images(&messages, 1);
-        assert_eq!(trimmed.len(), 2);
-        // The newest image in the message survives; the two older ones go.
-        let (_, refs0) = parse_image_markers(&trimmed[0].content);
-        assert_eq!(refs0, vec!["/tmp/c.png".to_string()]);
-        assert!(trimmed[0].content.contains("Three pics"));
-        // Second message unchanged
-        assert_eq!(trimmed[1].content, "Just text, no images");
-    }
-
-    #[test]
-    fn trim_old_images_says_how_many_images_of_a_message_were_left_out() {
-        // Two canvas regions sent in one message under a cap of 1: the model
-        // must learn that one went, not take the one left for all it got.
-        let messages = vec![ChatMessage::user(
-            "Add lotus flowers here\n[IMAGE:/tmp/r1.jpg] [IMAGE:/tmp/r2.jpg]".to_string(),
-        )];
-        let trimmed = trim_old_images(&messages, 1);
-        let (text, refs) = parse_image_markers(&trimmed[0].content);
-        assert_eq!(refs, vec!["/tmp/r2.jpg".to_string()]);
-        assert!(text.contains("Add lotus flowers here"), "{text}");
-        assert!(
-            text.contains("[1 image omitted here: over the image limit for one request (multimodal.max_images)]"),
-            "{text}"
-        );
-
-        // Several cut from the newest message: the note gives the count.
-        // An older message loses its images without a note (history policy).
-        let messages = vec![
-            ChatMessage::user("old [IMAGE:/tmp/a.png] and text".to_string()),
-            ChatMessage::assistant("seen".to_string()),
-            ChatMessage::user(
-                "new [IMAGE:/tmp/b.png] [IMAGE:/tmp/c.png] [IMAGE:/tmp/d.png]".to_string(),
-            ),
-        ];
-        let trimmed = trim_old_images(&messages, 1);
-        let (old_text, old_refs) = parse_image_markers(&trimmed[0].content);
-        assert!(old_refs.is_empty());
-        assert!(!old_text.contains("omitted"), "{old_text}");
-        let (text, refs) = parse_image_markers(&trimmed[2].content);
-        assert_eq!(refs, vec!["/tmp/d.png".to_string()]);
-        assert!(text.contains("[2 images omitted here:"), "{text}");
-    }
-
-    #[test]
-    fn images_kept_under_cap_evicts_in_batches_down_to_the_low_water_mark() {
-        // Under or at the cap nothing is evicted.
-        for total in 0..=4 {
-            assert_eq!(images_kept_under_cap(total, 4), total);
-        }
-        // Past a cap of 4 the count drops to 2, climbs back to 4, and drops
-        // again: one eviction per three new images.
-        let kept: Vec<usize> = (5..=11).map(|t| images_kept_under_cap(t, 4)).collect();
-        assert_eq!(kept, vec![2, 3, 4, 2, 3, 4, 2]);
-        // A cap of 1 has no room for a batch: every new image evicts one.
-        for total in 1..=6 {
-            assert_eq!(images_kept_under_cap(total, 1), 1);
-        }
-        // The largest cap the config allows: 17 -> 8, back up to 16 at 25.
-        assert_eq!(images_kept_under_cap(17, 16), 8);
-        assert_eq!(images_kept_under_cap(25, 16), 16);
-        assert_eq!(images_kept_under_cap(26, 16), 8);
-        // Odd caps round the mark up: 3 -> 2, 5 -> 3.
-        assert_eq!(images_kept_under_cap(4, 3), 2);
-        assert_eq!(images_kept_under_cap(6, 5), 3);
-    }
-
-    #[test]
-    fn trim_old_images_keeps_exactly_the_low_water_count() {
-        // Whatever the per-message distribution, the survivors equal
-        // `images_kept_under_cap`: the trim neither overshoots nor undershoots
-        // the batch rule.
-        let messages = vec![
-            ChatMessage::user("[IMAGE:/tmp/a.png]\n[IMAGE:/tmp/b.png]\nPair".to_string()),
-            ChatMessage::user("[IMAGE:/tmp/c.png]\nSingle".to_string()),
-            ChatMessage::user("[IMAGE:/tmp/d.png]\n[IMAGE:/tmp/e.png]\nAnother pair".to_string()),
-        ];
-
-        for (max_images, expected) in [(1, 1), (2, 1), (3, 3), (4, 2), (5, 5)] {
-            let trimmed = trim_old_images(&messages, max_images);
-            assert_eq!(
-                count_image_markers(&trimmed),
-                expected,
-                "max_images={max_images} over five images must keep {expected}"
-            );
-        }
-    }
-
-    #[test]
-    fn trim_old_images_keeps_the_newest_images_across_messages() {
-        // Four images against a cap of 3 drop to the mark of 2: the two oldest
-        // go, one of them partway through the first message.
-        let messages = vec![
-            ChatMessage::user(
-                "[IMAGE:/tmp/a.png]\n[IMAGE:/tmp/b.png]\n[IMAGE:/tmp/c.png]\nOld".to_string(),
-            ),
-            ChatMessage::user("[IMAGE:/tmp/d.png]\nNew".to_string()),
-        ];
-
-        let trimmed = trim_old_images(&messages, 3);
-
-        let (_, refs0) = parse_image_markers(&trimmed[0].content);
-        assert_eq!(refs0, vec!["/tmp/c.png".to_string()]);
-        let (_, refs1) = parse_image_markers(&trimmed[1].content);
-        assert_eq!(refs1, vec!["/tmp/d.png".to_string()]);
-    }
-
-    #[test]
-    fn trim_old_images_skips_assistant_messages() {
-        // Assistant messages with image markers should not be counted or stripped.
-        let messages = vec![
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "[IMAGE:/tmp/assistant.png]\nAssistant generated".to_string(),
-            },
-            ChatMessage::user("[IMAGE:/tmp/user1.png]\nFirst".to_string()),
-            ChatMessage::user("[IMAGE:/tmp/user2.png]\nSecond".to_string()),
-        ];
-
-        let trimmed = trim_old_images(&messages, 1);
-        // Assistant message untouched (not counted toward limit)
-        assert!(trimmed[0].content.contains("[IMAGE:/tmp/assistant.png]"));
-        // Oldest user image stripped
-        let (_, refs1) = parse_image_markers(&trimmed[1].content);
-        assert!(refs1.is_empty());
-        assert!(trimmed[1].content.contains("First"));
-        // Newest user image kept
-        let (_, refs2) = parse_image_markers(&trimmed[2].content);
-        assert_eq!(refs2.len(), 1);
-    }
-
-    #[test]
-    fn trim_old_images_counts_latest_tool_messages() {
-        let messages = vec![
-            ChatMessage::user("[IMAGE:/tmp/user-old.png]\nOldest".to_string()),
-            ChatMessage::tool(native_carrier(
-                "tc1",
-                "Generated",
-                &["/tmp/tool-new.png".to_string()],
-            )),
-        ];
-
-        let trimmed = trim_old_images(&messages, 1);
-        let (_, refs0) = parse_image_markers(&trimmed[0].content);
-        assert!(refs0.is_empty(), "oldest user image should be stripped");
-        assert!(trimmed[0].content.contains("Oldest"));
-
-        assert_eq!(
-            carrier_image_targets(&trimmed[1].content),
-            vec!["/tmp/tool-new.png".to_string()],
-            "the newest image, on a carrier, survives the cap"
-        );
-        let parsed =
-            zeroclaw_api::tool_carrier::parse_native_tool_carrier(&trimmed[1].content).unwrap();
-        assert_eq!(parsed.text, "Generated", "the carrier body is untouched");
-    }
-
-    #[test]
-    fn trim_old_images_no_trimming_when_under_limit() {
-        let messages = vec![
-            ChatMessage::user("[IMAGE:/tmp/a.png]\nCaption A".to_string()),
-            ChatMessage::user("[IMAGE:/tmp/b.png]\nCaption B".to_string()),
-        ];
-
-        let trimmed = trim_old_images(&messages, 5);
-        // Nothing should change — both images are under the limit
-        assert_eq!(trimmed[0].content, messages[0].content);
-        assert_eq!(trimmed[1].content, messages[1].content);
-    }
-
-    #[test]
-    fn trim_old_images_no_trimming_when_exactly_at_limit() {
-        let messages = vec![
-            ChatMessage::user("[IMAGE:/tmp/a.png]\nA".to_string()),
-            ChatMessage::user("[IMAGE:/tmp/b.png]\nB".to_string()),
-        ];
-
-        let trimmed = trim_old_images(&messages, 2);
-        assert_eq!(trimmed[0].content, messages[0].content);
-        assert_eq!(trimmed[1].content, messages[1].content);
-    }
-
-    #[test]
-    fn trim_old_images_empty_messages() {
-        let trimmed = trim_old_images(&[], 4);
-        assert!(trimmed.is_empty());
-    }
-
-    #[test]
-    fn trim_old_images_interleaved_roles() {
-        // Realistic conversation: user sends image, assistant replies, user sends
-        // another image, etc. Only user messages should be candidates for trimming.
-        let messages = vec![
-            ChatMessage::user("[IMAGE:/tmp/1.png]\nLook at this".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "I see a photo.".to_string(),
-            },
-            ChatMessage::user("[IMAGE:/tmp/2.png]\nWhat about this?".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "That's a chart.".to_string(),
-            },
-            ChatMessage::user("[IMAGE:/tmp/3.png]\nAnd this one".to_string()),
-        ];
-
-        let trimmed = trim_old_images(&messages, 2);
-        assert_eq!(trimmed.len(), 5);
-        // Three images against a cap of 2 drop to the mark of 1: both older
-        // user images stripped, their text kept.
-        let (_, refs0) = parse_image_markers(&trimmed[0].content);
-        assert!(refs0.is_empty());
-        assert!(trimmed[0].content.contains("Look at this"));
-        let (_, refs2) = parse_image_markers(&trimmed[2].content);
-        assert!(refs2.is_empty());
-        assert!(trimmed[2].content.contains("What about this?"));
-        // Assistant messages untouched
-        assert_eq!(trimmed[1].content, "I see a photo.");
-        assert_eq!(trimmed[3].content, "That's a chart.");
-        // Newest user image kept
-        let (_, refs4) = parse_image_markers(&trimmed[4].content);
-        assert_eq!(refs4.len(), 1);
-    }
-
-    #[test]
-    fn trim_old_images_strips_multiple_oldest_messages() {
-        // 5 user images, max 1 — should strip the first 4 messages' images.
-        let messages: Vec<ChatMessage> = (1..=5)
-            .map(|i| ChatMessage::user(format!("[IMAGE:/tmp/{i}.png]\nCaption {i}")))
+    async fn one_message_sends_every_image_it_holds() {
+        let temp = tempfile::tempdir().unwrap();
+        let markers: String = (0..20)
+            .map(|index| {
+                let path = write_png(temp.path(), &format!("img{index}.png"));
+                format!(" [IMAGE:{}]", path.display())
+            })
             .collect();
+        let messages = [ChatMessage::user(format!("compare{markers}"))];
 
-        let trimmed = trim_old_images(&messages, 1);
-        assert_eq!(trimmed.len(), 5);
-        for (i, msg) in trimmed.iter().enumerate().take(4) {
-            let (_, refs) = parse_image_markers(&msg.content);
-            assert!(refs.is_empty(), "message {i} should have images stripped");
-            assert!(msg.content.contains(&format!("Caption {}", i + 1)));
-        }
-        // Only the last message keeps its image
-        let (_, refs_last) = parse_image_markers(&trimmed[4].content);
-        assert_eq!(refs_last.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn prepare_messages_trims_then_normalizes_surviving_images() {
-        // End-to-end: 3 images, max 2. The cap drops to the low-water mark of
-        // 1, and the surviving newest image is normalized (base64-encoded).
-        let temp = tempfile::tempdir().unwrap();
-        let mut paths = Vec::new();
-        for name in ["old.png", "mid.png", "new.png"] {
-            let p = temp.path().join(name);
-            std::fs::write(&p, valid_png()).unwrap();
-            paths.push(p);
-        }
-
-        let messages = vec![
-            ChatMessage::user(format!("[IMAGE:{}]\nOld", paths[0].display())),
-            ChatMessage::user(format!("[IMAGE:{}]\nMid", paths[1].display())),
-            ChatMessage::user(format!("[IMAGE:{}]\nNew", paths[2].display())),
-        ];
-
-        let config = MultimodalConfig {
-            max_images: 2,
-            max_image_size_mb: 5,
-            allow_remote_fetch: false,
-            ..Default::default()
-        };
-
-        let result = prepare_messages_for_provider(&messages, &config)
-            .await
-            .expect("should succeed after trimming");
-
-        assert!(result.contains_images);
-        assert_eq!(result.messages.len(), 3);
-        // First message should have image stripped, text preserved
-        assert!(!result.messages[0].content.contains("data:image"));
-        assert!(result.messages[0].content.contains("Old"));
-        // Second goes in the same batch; only the third is base64-encoded
-        assert!(!result.messages[1].content.contains("data:image"));
-        assert!(result.messages[1].content.contains("Mid"));
-        assert!(result.messages[2].content.contains("data:image"));
-    }
-
-    #[tokio::test]
-    async fn prepare_messages_caps_to_newest_successful_images() {
-        let temp = tempfile::tempdir().unwrap();
-        let png_data = valid_png();
-
-        // Nine distinct valid image files across nine user messages, max 4.
-        let mut messages = Vec::new();
-        for i in 0..9 {
-            let p = temp.path().join(format!("img{i}.png"));
-            std::fs::write(&p, &png_data).unwrap();
-            messages.push(ChatMessage::user(format!(
-                "[IMAGE:{}]\nImage {i}",
-                p.display()
-            )));
-        }
-
-        let config = MultimodalConfig {
-            max_images: 4,
-            max_image_size_mb: 5,
-            allow_remote_fetch: false,
-            max_image_turns: 0, // disable age-based trimming to isolate the cap
-            ..Default::default()
-        };
-
-        let result = prepare_messages_for_provider(&messages, &config)
+        let result = prepare_messages_for_provider(&messages, &MultimodalConfig::default())
             .await
             .expect("should succeed");
 
-        // Nine images against a cap of 4: the batch rule keeps
-        // 2 + (9 - 5) % 3 = 3.
-        let surviving = result
-            .messages
-            .iter()
-            .filter(|m| m.content.contains("data:image"))
-            .count();
-        assert_eq!(surviving, 3, "output should keep the batch-rule count");
+        assert_eq!(result.submitted_image_ids.len(), 20);
         assert_eq!(
             result.submitted_image_ids,
             provider_image_ids(&result.messages)
         );
-        assert_eq!(result.submitted_image_ids.len(), 3);
-        assert_eq!(
-            result.newest_user_image_ids,
-            provider_image_ids_in_message(&result.messages[8])
-        );
-
-        // ...and it is the newest three that survive; the oldest six are stripped.
-        for (i, m) in result.messages.iter().enumerate() {
-            if i < 6 {
-                assert!(
-                    !m.content.contains("data:image"),
-                    "oldest message {i} should be capped out"
-                );
-                assert!(m.content.contains(&format!("Image {i}")));
-            } else {
-                assert!(
-                    m.content.contains("data:image"),
-                    "newest message {i} should survive the cap"
-                );
-            }
-        }
+        assert_eq!(result.newest_user_image_ids, result.submitted_image_ids);
+        assert!(!result.messages[0].content.contains("could not be loaded"));
     }
 
-    /// Past the cap, a new image evicts down to the low-water mark in one
-    /// bounded mutation of the oldest image-bearing messages; an image-free
-    /// follow-up produces a byte-identical provider view; the next two new
-    /// images change no earlier message; the one after that evicts the next
-    /// batch. With `max_images = 4` that is one cache rewrite per three new
-    /// images. This pins the deterministic eviction the cap events report, for
-    /// persistent user images with age trimming disabled and no tool-result
-    /// images. Outside that scope, a current-turn tool image going stale
-    /// lowers the count on the next turn and can restore an evicted user
-    /// image, and `max_image_turns` can age out an image on an image-free
-    /// turn.
+    /// ZeroLite (prompt-cache-prefix R9): no number of images takes an
+    /// earlier one out. Uploads and tool images, over many turns: every
+    /// request repeats the previous one and adds to it.
     #[tokio::test]
-    async fn image_cap_eviction_is_bounded_and_prefix_stable() {
+    async fn images_over_many_turns_never_change_an_earlier_message() {
         let temp = tempfile::tempdir().unwrap();
-        let png_data = valid_png();
-        let config = MultimodalConfig {
-            max_images: 4,
-            max_image_size_mb: 5,
-            allow_remote_fetch: false,
-            max_image_turns: 0,
-            ..Default::default()
-        };
-        let img = |i: usize| {
-            let p = temp.path().join(format!("img{i}.png"));
-            std::fs::write(&p, &png_data).unwrap();
-            p
-        };
-        // Four image turns (one image-only, three with captions), each answered.
+        let config = MultimodalConfig::default();
         let mut history = vec![ChatMessage::system("sys")];
-        for i in 0..4 {
-            let p = img(i);
-            let content = if i == 1 {
-                format!("[IMAGE:{}]", p.display())
-            } else {
-                format!("[IMAGE:{}]\ncaption {i}", p.display())
-            };
-            history.push(ChatMessage::user(content));
-            history.push(ChatMessage::assistant(format!("saw {i}")));
+        let mut previous: Option<PreparedMessages> = None;
+        for turn in 0..20 {
+            let upload = write_png(temp.path(), &format!("upload-{turn}.png"));
+            let viewed = write_png(temp.path(), &format!("viewed-{turn}.png"));
+            history.push(ChatMessage::user(format!(
+                "[IMAGE:{}]\ncaption {turn}",
+                upload.display()
+            )));
+            history.push(ChatMessage::tool(native_carrier(
+                &format!("tc{turn}"),
+                "looked",
+                &[viewed.display().to_string()],
+            )));
+            let prepared = prepare_messages_for_provider(&history, &config)
+                .await
+                .unwrap();
+            assert_eq!(prepared.submitted_image_ids.len(), 2 * (turn + 1));
+            if let Some(previous) = previous {
+                assert_eq!(
+                    trimmed_span(&previous.messages, &prepared.messages),
+                    None,
+                    "turn {turn} changed an earlier message"
+                );
+            }
+            previous = Some(prepared);
+            history.push(ChatMessage::assistant(format!("saw {turn}")));
         }
-        let p0 = prepare_messages_for_provider(&history, &config)
-            .await
-            .unwrap();
-
-        // Fifth image arrives: the count drops to the mark of two in one
-        // mutation of the three oldest image messages. Captioned ones keep
-        // their caption; the image-only one becomes the removal placeholder.
-        history.push(ChatMessage::user(format!(
-            "[IMAGE:{}]\ncaption 4",
-            img(4).display()
-        )));
-        let p1 = prepare_messages_for_provider(&history, &config)
-            .await
-            .unwrap();
-        // The fixtures must decode: a rejected image would still be trimmed by
-        // marker count but never reach the provider, and the contract below
-        // would pass without a single image block in play.
-        let inlined = |p: &PreparedMessages| {
-            p.messages
-                .iter()
-                .filter(|m| m.content.contains("data:image"))
-                .count()
-        };
-        assert_eq!(inlined(&p0), 4, "all four fixtures inline before the cap");
-        assert_eq!(inlined(&p1), 2, "the cap evicts down to the mark of two");
-        let changed1: Vec<usize> = p0
-            .messages
-            .iter()
-            .zip(p1.messages.iter())
-            .enumerate()
-            .filter(|(_, (x, y))| x.content != y.content)
-            .map(|(i, _)| i)
-            .collect();
-        assert_eq!(
-            changed1,
-            vec![1, 3, 5],
-            "fifth image mutates only the three oldest image messages"
-        );
-        assert!(p1.messages[1].content.contains("caption 0"));
-        assert!(!p1.messages[1].content.contains("data:image"));
-        assert_eq!(p1.messages[3].content, "[image removed from history]");
-        assert!(p1.messages[5].content.contains("caption 2"));
-        assert!(!p1.messages[5].content.contains("data:image"));
-
-        // Following image-free request: the provider view is byte-stable.
-        history.push(ChatMessage::assistant("saw 4"));
-        history.push(ChatMessage::user("no image this time"));
-        let p2 = prepare_messages_for_provider(&history, &config)
-            .await
-            .unwrap();
-        let prefix_equal = p1
-            .messages
-            .iter()
-            .zip(p2.messages.iter())
-            .all(|(x, y)| x.role == y.role && x.content == y.content);
-        assert!(prefix_equal, "image-free follow-up must be byte-stable");
-
-        // Sixth and seventh images fit under the cap again: neither changes
-        // an earlier message.
-        history.push(ChatMessage::assistant("ok"));
-        history.push(ChatMessage::user(format!(
-            "[IMAGE:{}]\ncaption 5",
-            img(5).display()
-        )));
-        let p3 = prepare_messages_for_provider(&history, &config)
-            .await
-            .unwrap();
-        assert_eq!(inlined(&p3), 3);
-        assert_eq!(
-            trimmed_span(&p2.messages, &p3.messages),
-            None,
-            "sixth image changes no earlier message"
-        );
-        history.push(ChatMessage::assistant("saw 5"));
-        history.push(ChatMessage::user(format!(
-            "[IMAGE:{}]\ncaption 6",
-            img(6).display()
-        )));
-        let p4 = prepare_messages_for_provider(&history, &config)
-            .await
-            .unwrap();
-        assert_eq!(inlined(&p4), 4);
-        assert_eq!(
-            trimmed_span(&p3.messages, &p4.messages),
-            None,
-            "seventh image changes no earlier message"
-        );
-
-        // Eighth image takes the count past the cap again: the next batch,
-        // images 3, 4 and 5, is evicted in one mutation.
-        history.push(ChatMessage::assistant("saw 6"));
-        history.push(ChatMessage::user(format!(
-            "[IMAGE:{}]\ncaption 7",
-            img(7).display()
-        )));
-        let p5 = prepare_messages_for_provider(&history, &config)
-            .await
-            .unwrap();
-        assert_eq!(inlined(&p5), 2);
-        assert_eq!(
-            trimmed_span(&p4.messages, &p5.messages),
-            Some((7, 13)),
-            "eighth image evicts the next batch, from image 3 to image 5"
-        );
     }
 
+    /// The decode budget bounds images not seen before. Eight images of
+    /// about 36 MB decoded each are over the 256 MiB budget together, but
+    /// each arrives in a request of its own, so none is dropped: not by the
+    /// runtime's pass and not by the provider boundary, which prepares the
+    /// already inlined messages again without a cache.
     #[tokio::test]
-    async fn image_cap_eviction_event_names_the_rewritten_message() {
-        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
-        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
-        zeroclaw_log::try_install_capture_subscriber();
-        let mut rx = zeroclaw_log::subscribe_or_install();
-        while rx.try_recv().is_ok() {}
-
-        // A failing assertion must not skip the hook cleanup, so the clear
-        // lives in a drop guard rather than a trailing call.
-        struct HookCleanup;
-        impl Drop for HookCleanup {
-            fn drop(&mut self) {
-                zeroclaw_log::clear_broadcast_hook();
-            }
-        }
-        let _cleanup = HookCleanup;
-
+    async fn images_already_validated_do_not_use_the_decode_budget() {
         let temp = tempfile::tempdir().unwrap();
-        let png_data = valid_png();
-        let img = |i: usize| {
-            let p = temp.path().join(format!("img{i}.png"));
-            std::fs::write(&p, &png_data).unwrap();
-            p
-        };
-        // One image-only turn (i == 1), captioned turns otherwise, each
-        // answered; the image-only message becomes the removal placeholder
-        // once its image is evicted.
-        let history_with = |turns: usize| {
-            let mut history = vec![ChatMessage::system("sys")];
-            for i in 0..turns {
-                let content = if i == 1 {
-                    format!("[IMAGE:{}]", img(i).display())
-                } else {
-                    format!("[IMAGE:{}]\ncaption {i}", img(i).display())
-                };
-                history.push(ChatMessage::user(content));
-                history.push(ChatMessage::assistant(format!("saw {i}")));
-            }
-            history
-        };
+        let config = MultimodalConfig::default();
+        REMEMBER_VALIDATED_IMAGES
+            .scope(true, async {
+                let mut history = Vec::new();
+                for index in 0u32..8 {
+                    let path = temp.path().join(format!("photo-{index}.png"));
+                    image::RgbaImage::from_pixel(3000, 3000 + index, image::Rgba([9, 9, 9, 255]))
+                        .save(&path)
+                        .unwrap();
+                    history.push(ChatMessage::user(format!("[IMAGE:{}]", path.display())));
+                    let prepared = prepare_messages_for_provider(&history, &config)
+                        .await
+                        .unwrap();
+                    let boundary = prepare_messages_for_provider(&prepared.messages, &config)
+                        .await
+                        .unwrap();
+                    let expected = index as usize + 1;
+                    assert_eq!(prepared.submitted_image_ids.len(), expected);
+                    assert_eq!(boundary.submitted_image_ids.len(), expected);
+                    history.push(ChatMessage::assistant("seen"));
+                }
+            })
+            .await;
+    }
 
-        // Scenario 1: four images against `max_images: 3`. The
-        // (`max_images`, `images_before_cap`) pair (3, 4) is
-        // unique to this invocation among the crate's tests, so another
-        // test's frame can never be selected here.
-        let config = MultimodalConfig {
-            max_images: 3,
-            max_image_size_mb: 5,
-            allow_remote_fetch: false,
-            max_image_turns: 0,
-            ..Default::default()
+    #[test]
+    fn validated_images_forget_the_oldest_past_the_limit() {
+        let key = |n: usize| {
+            let mut key = [0u8; 32];
+            key[..8].copy_from_slice(&n.to_le_bytes());
+            key
         };
-        let history = history_with(4);
-        let _ = prepare_messages_for_provider(&history, &config)
-            .await
-            .unwrap();
-
-        // Other tests in this process emit into the same channel; select on
-        // the message text plus both values, never just the first frame.
-        let mut found = None;
-        while let Ok(value) = rx.try_recv() {
-            let attrs = &value["attributes"];
-            if value["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("image cap exceeded"))
-                && value["severity_text"] == "WARN"
-                && attrs["max_images"] == 3
-                && attrs["images_before_cap"] == 4
-            {
-                found = Some(value);
-                break;
-            }
+        let mut images = ValidatedImages::default();
+        for n in 0..=VALIDATED_IMAGES_MAX_ENTRIES {
+            images.insert(key(n));
+            images.insert(key(n));
         }
-        let frame = found.expect("cap WARN frame with max_images 3 and images_before_cap 4");
-        // Four images against a cap of 3 drop to the mark of 2: the two oldest
-        // image messages are rewritten.
-        assert_eq!(frame["attributes"]["first_trimmed_index"], 1);
-        assert_eq!(frame["attributes"]["last_trimmed_index"], 3);
-        assert_eq!(frame["attributes"]["images_evicted"], 2);
-
-        // Scenario 2: five images against `max_images: 2` evicts several
-        // images in one trim; the pair (2, 5) is likewise unique to this
-        // invocation.
-        let config = MultimodalConfig {
-            max_images: 2,
-            max_image_size_mb: 5,
-            allow_remote_fetch: false,
-            max_image_turns: 0,
-            ..Default::default()
-        };
-        let history = history_with(5);
-        let _ = prepare_messages_for_provider(&history, &config)
-            .await
-            .unwrap();
-
-        let mut found = None;
-        while let Ok(value) = rx.try_recv() {
-            let attrs = &value["attributes"];
-            if value["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("image cap exceeded"))
-                && value["severity_text"] == "WARN"
-                && attrs["max_images"] == 2
-                && attrs["images_before_cap"] == 5
-            {
-                found = Some(value);
-                break;
-            }
-        }
-        let frame = found.expect("cap WARN frame with max_images 2 and images_before_cap 5");
-        // The span covers every message the trim rewrote: first is the
-        // oldest image message, last the newest evicted one. Five images
-        // against a cap of 2 keep 1 + (5 - 3) % 2 = 1, so four go.
-        assert_eq!(frame["attributes"]["first_trimmed_index"], 1);
-        assert_eq!(frame["attributes"]["last_trimmed_index"], 7);
-        assert_eq!(frame["attributes"]["images_evicted"], 4);
+        assert_eq!(images.keys.len(), VALIDATED_IMAGES_MAX_ENTRIES);
+        assert_eq!(images.order.len(), VALIDATED_IMAGES_MAX_ENTRIES);
+        assert!(!images.keys.contains(&key(0)));
+        assert!(images.keys.contains(&key(VALIDATED_IMAGES_MAX_ENTRIES)));
     }
 
     #[tokio::test]
@@ -13030,7 +11901,6 @@ mod tests {
             image_path.display()
         ))];
         let config = MultimodalConfig {
-            max_images: 4,
             max_image_size_mb: 1,
             allow_remote_fetch: false,
             ..Default::default()
@@ -13088,24 +11958,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_images_consume_budget_under_pre_normalization_trim() {
-        // BEHAVIOR CHANGE: the per-request image cap is now applied
-        // *before* normalization, so a newer image that fails to load does
-        // consume budget and can evict an older valid one.
-        //
-        // Rationale: full pixel validation is CPU/memory intensive, unlike the
-        // prior header-only sniff. Normalizing every candidate in a long
-        // history before capping created an unbounded resource sink — a
-        // history of N images forced N full decodes even though only
-        // `max_images` are ever sent. Bounding decode work takes precedence
-        // over preserving an older image when a newer reference is broken.
-        //
-        // The aggregate decode budget (`AGGREGATE_DECODE_BUDGET_BYTES`)
-        // provides the second bound for images that survive the cap.
+    async fn a_broken_newer_image_leaves_an_older_one_alone() {
         let temp = tempfile::tempdir().unwrap();
-        let image_path = temp.path().join("older-valid.png");
-        std::fs::write(&image_path, valid_png()).unwrap();
-
+        let image_path = write_png(temp.path(), "older-valid.png");
         let messages = vec![
             ChatMessage::user(format!(
                 "Older valid image [IMAGE:{}]",
@@ -13115,36 +11970,17 @@ mod tests {
                 "Newer broken image [IMAGE:https://example.com/missing.png]".to_string(),
             ),
         ];
-        let config = MultimodalConfig {
-            max_images: 1,
-            max_image_size_mb: 5,
-            allow_remote_fetch: false,
-            ..Default::default()
-        };
 
-        let result = prepare_messages_for_provider(&messages, &config)
+        let result = prepare_messages_for_provider(&messages, &MultimodalConfig::default())
             .await
             .expect("a broken newer image must not fail the whole turn");
 
-        // The cap kept only the newest marker, which then failed to load, so
-        // no image survives — but the turn still succeeds and the model is
-        // told what happened.
-        assert!(
-            !result.contains_images,
-            "newest marker failed to load, so no image should be inlined: {:?}",
-            result.messages
-        );
-        assert!(result.submitted_image_ids.is_empty());
+        assert_eq!(result.submitted_image_ids.len(), 1);
         assert!(result.newest_user_image_ids.is_empty());
         assert!(
-            result.messages[0].content.contains("Older valid image"),
-            "older message text must survive the cap"
-        );
-        assert!(
-            !result.messages[0]
+            result.messages[0]
                 .content
-                .contains("data:image/png;base64,"),
-            "older image was capped out before normalization"
+                .contains("data:image/png;base64,")
         );
         assert!(result.messages[1].content.contains("Newer broken image"));
         assert!(
@@ -13877,39 +12713,6 @@ mod tests {
         );
     }
 
-    /// The note is decided from the input, not from what the cap leaves: a
-    /// follow-up keeps its note after the image it followed is evicted.
-    #[tokio::test]
-    async fn earlier_images_note_survives_eviction_of_the_earlier_image() {
-        let temp = tempfile::tempdir().unwrap();
-        let [a, b] = ["a.png", "b.png"].map(|name| write_png(temp.path(), name));
-        let config = MultimodalConfig {
-            max_images: 1,
-            ..Default::default()
-        };
-        let mut history = vec![
-            ChatMessage::user(format!("[IMAGE:{}]", a.display())),
-            ChatMessage::assistant("one"),
-            ChatMessage::user("follow-up"),
-        ];
-        let first = prepare_messages_for_provider(&history, &config)
-            .await
-            .unwrap();
-
-        history.push(ChatMessage::assistant("two"));
-        history.push(ChatMessage::user(format!("[IMAGE:{}]", b.display())));
-        let second = prepare_messages_for_provider(&history, &config)
-            .await
-            .unwrap();
-
-        assert_eq!(second.messages[0].content, IMAGE_REMOVED_PLACEHOLDER);
-        assert_eq!(
-            first.messages[2].content,
-            format!("follow-up\n\n{EARLIER_IMAGES_NOTE}")
-        );
-        assert_eq!(first.messages[2].content, second.messages[2].content);
-    }
-
     /// The same holds when the age limit strips the earlier image.
     #[tokio::test]
     async fn earlier_images_note_survives_the_age_trim_of_the_earlier_image() {
@@ -14088,8 +12891,10 @@ mod tests {
             ChatMessage::assistant("three"),
             ChatMessage::user("and this one?"),
         ];
+        // The age trim takes the first image out, the way an earlier pass may
+        // leave a message behind.
         let config = MultimodalConfig {
-            max_images: 2,
+            max_image_turns: 2,
             ..Default::default()
         };
 
@@ -14102,7 +12907,7 @@ mod tests {
 
         assert_eq!(contents(&once), contents(&twice));
         assert_eq!(once.messages[1].content, IMAGE_REMOVED_PLACEHOLDER);
-        assert_eq!(once.messages[3].content, "caption");
+        assert!(!once.messages[3].content.contains("data:image"));
         assert_eq!(
             once.messages[7].content,
             format!("and this one?\n\n{EARLIER_IMAGES_NOTE}")

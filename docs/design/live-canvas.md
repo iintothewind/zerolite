@@ -98,9 +98,8 @@ rendered.
   text) are sandboxed `allow-same-origin` without `allow-scripts`, so the
   window reads it directly (no script can run in them either way). Selection
   and screenshot are separate: a region used to travel as an image
-  attachment, and several in one message were cut by
-  `multimodal.max_images` (conversation 582c8aff) while carrying no
-  position at all. This never blocks the agent.
+  attachment, and several in one message were cut by the image count limit
+  of that time (conversation 582c8aff) while carrying no position at all. This never blocks the agent.
   The text ends with a hint that the boxes' content is not attached and how
   to see it: `canvas screenshot` takes `region: [x, y, width, height]` in
   page CSS px (the selection's `page` numbers), and the viewer captures only

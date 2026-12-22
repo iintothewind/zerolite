@@ -17,6 +17,9 @@ use zeroclaw_providers::ProviderDispatch;
 
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
+/// The last choice offered when the user picks the viewing model.
+const TYPE_ANOTHER: &str = "Type another one";
+
 const VIEWER_INSTRUCTIONS: &str = "You are looking at one image on behalf of an assistant that \
 cannot see it. Answer the question from what is visible in the image. Be specific about \
 positions, shapes, colours and text. If the image does not show what the question asks about, \
@@ -106,7 +109,7 @@ impl InspectImageTool {
     /// The model that looks at the image, in this order: the one the caller
     /// named; the agent's own model when it accepts images; the configured
     /// `[multimodal] vision_model_provider`. With none of these the caller
-    /// is told which entries are configured, so it can ask the user.
+    /// is told how to ask the user, with the choices to offer.
     async fn viewer(
         &self,
         requested: Option<&str>,
@@ -115,18 +118,19 @@ impl InspectImageTool {
             let route = reference
                 .split_once('.')
                 .and_then(|(family, alias)| self.route(family, alias, None))
-                .ok_or_else(|| {
-                    format!(
-                        "No configured model provider '{reference}'. {}",
-                        self.configured_entries()
-                    )
-                })?;
+                .or_else(|| self.route_for_model(reference));
+            let Some(route) = route else {
+                return Err(format!(
+                    "No configured model provider or model '{reference}'. {}",
+                    self.how_to_ask().await
+                ));
+            };
             let provider = self.build_model_provider(&route).await?;
             if !provider.capabilities_for_model(&route.model).vision {
                 return Err(format!(
                     "'{reference}' ({}) cannot look at images. {}",
                     route.model,
-                    self.configured_entries()
+                    self.how_to_ask().await
                 ));
             }
             return Ok((provider, route));
@@ -166,29 +170,59 @@ impl InspectImageTool {
             .unwrap_or_default();
         Err(format!(
             "The current model cannot look at images and no vision model is configured.{agent_note} \
-             Ask the user which model to use, then call inspect_image again with \
-             `model_provider` set to their choice. {}",
-            self.configured_entries()
+             {}",
+            self.how_to_ask().await
         ))
     }
 
-    /// The configured entries a caller may name, for an error it can act on.
-    fn configured_entries(&self) -> String {
-        let entries: Vec<String> = self
+    /// The first configured entry whose model is `model`: a user who types an
+    /// answer may give the model's name instead of `family.alias`.
+    fn route_for_model(&self, model: &str) -> Option<Route> {
+        let (family, alias, _) = self
             .config
             .providers
             .models
             .iter_entries()
-            .filter_map(|(family, alias, entry)| {
-                let model = entry.model.as_deref()?;
-                Some(format!("{family}.{alias} ({model})"))
-            })
+            .find(|(_, _, entry)| entry.model.as_deref() == Some(model))?;
+        self.route(family, alias, None)
+    }
+
+    /// The configured entries that declare vision, as `family.alias (model)`.
+    /// An entry whose provider cannot be built is left out.
+    async fn entries_with_vision(&self) -> Vec<String> {
+        let routes: Vec<Route> = self
+            .config
+            .providers
+            .models
+            .iter_entries()
+            .filter_map(|(family, alias, _)| self.route(family, alias, None))
             .collect();
-        if entries.is_empty() {
-            "No model providers are configured.".to_string()
-        } else {
-            format!("Configured model providers: {}.", entries.join(", "))
+        let mut entries = Vec::new();
+        for route in routes {
+            if let Ok(provider) = self.build_model_provider(&route).await
+                && provider.capabilities_for_model(&route.model).vision
+            {
+                entries.push(format!("{} ({})", route.reference(), route.model));
+            }
         }
+        entries
+    }
+
+    /// What the caller does next when it has no model to look with: one
+    /// `ask_user` question with a choice per model that can, and a last one
+    /// for an answer the user types.
+    async fn how_to_ask(&self) -> String {
+        let mut choices = self.entries_with_vision().await;
+        choices.push(TYPE_ANOTHER.to_string());
+        format!(
+            "Ask the user which model should look at the image: call ask_user with `choices` set \
+             to exactly {}. If they pick \"{TYPE_ANOTHER}\", call ask_user again without \
+             `choices` and ask for a configured provider (family.alias) or its model name. If you \
+             have no ask_user tool, ask in your reply and list the same choices. Then call \
+             inspect_image again with `model_provider` set to the answer, without the part in \
+             parentheses.",
+            json!(choices)
+        )
     }
 
     /// The image at `path` and `question`, sent to `provider` alone.
@@ -248,10 +282,10 @@ impl Tool for InspectImageTool {
     }
 
     fn description(&self) -> &str {
-        "Look at an image file and answer a question about it. Images that tools produce \
-         (screenshots, generated or downloaded images) are not shown to you directly: their \
-         results give a file path. Call this with that path and say what you need to know; ask \
-         again with a different question for more detail."
+        "Ask one question about an image file. A separate request looks at the picture and only \
+         its written answer comes back, so the picture takes no room in this conversation. Good \
+         for a single check; you do not see the picture yourself. Call this with the file's path \
+         and say what you need to know."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -269,8 +303,8 @@ impl Tool for InspectImageTool {
                 },
                 "model_provider": {
                     "type": "string",
-                    "description": "Optional. A configured model provider, as family.alias, to \
-                                    look at the image. Leave it out unless this tool told you to \
+                    "description": "Optional. A configured model provider, as family.alias, or \
+                                    its model name, to look at the image. Leave it out unless this tool told you to \
                                     ask the user for one."
                 }
             },
@@ -483,11 +517,50 @@ mod tests {
         // The default config has no provider entry for the agent and no
         // vision route.
         let error = tool().viewer(None).await.err().unwrap();
-        assert!(error.contains("Ask the user which model to use"), "{error}");
+        assert!(error.contains("call ask_user"), "{error}");
+        assert!(error.contains(r#"["Type another one"]"#), "{error}");
         assert!(error.contains("model_provider"));
 
         let error = tool().viewer(Some("custom.missing")).await.err().unwrap();
-        assert!(error.contains("No configured model provider 'custom.missing'"));
+        assert!(error.contains("No configured model provider or model 'custom.missing'"));
+        assert!(error.contains("call ask_user"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_user_is_offered_the_models_that_see_images_and_may_type_a_name() {
+        let config: zeroclaw_config::schema::Config = toml::from_str(
+            r#"
+            [providers.models.custom.eyes]
+            uri = "http://127.0.0.1:9/v1"
+            model = "viewer-model"
+            vision = true
+
+            [providers.models.custom.text]
+            uri = "http://127.0.0.1:9/v1"
+            model = "text-model"
+            vision = false
+            "#,
+        )
+        .unwrap();
+        let tool = InspectImageTool::new(
+            Arc::new(SecurityPolicy::default()),
+            Arc::new(config),
+            "custom".to_string(),
+            "text".to_string(),
+        );
+
+        let error = tool.viewer(None).await.err().unwrap();
+        assert!(
+            error.contains(r#"["custom.eyes (viewer-model)","Type another one"]"#),
+            "{error}"
+        );
+
+        for typed in ["custom.eyes", "viewer-model"] {
+            let (_, route) = tool.viewer(Some(typed)).await.ok().unwrap();
+            assert_eq!(route.reference(), "custom.eyes");
+        }
+        let error = tool.viewer(Some("text-model")).await.err().unwrap();
+        assert!(error.contains("cannot look at images"), "{error}");
     }
 
     #[tokio::test]

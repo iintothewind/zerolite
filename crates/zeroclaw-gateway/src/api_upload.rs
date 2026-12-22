@@ -39,7 +39,7 @@ use super::AppState;
 use super::api::require_auth;
 
 /// Hard ceiling for the route's body limit, matching the upper clamp of
-/// `MultimodalConfig::effective_limits` (20 MB). Images are held to the
+/// `MultimodalConfig::effective_max_image_size_mb` (20 MB). Images are held to the
 /// configured multimodal limit inside the handler; documents to this ceiling.
 pub const UPLOAD_BODY_CEILING_BYTES: usize = 20 * 1024 * 1024;
 
@@ -287,7 +287,7 @@ pub async fn handle_upload(
                 ),
             ));
         }
-        let (_, max_image_size_mb) = cfg.multimodal.effective_limits();
+        let max_image_size_mb = cfg.multimodal.effective_max_image_size_mb();
         (
             cfg.agent_workspace_dir(agent_alias),
             max_image_size_mb.saturating_mul(1024 * 1024),

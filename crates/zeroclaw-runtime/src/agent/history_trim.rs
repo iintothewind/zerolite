@@ -1032,6 +1032,7 @@ mod tests {
             reasoning_content: None,
         });
         history.push(ConversationMessage::ToolResults(vec![ToolResultMessage {
+            attachments: Vec::new(),
             tool_call_id: id,
             content: format!("result {index}"),
             tool_name: "shell".into(),
@@ -2859,6 +2860,7 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                attachments: Vec::new(),
                 tool_call_id: "1".into(),
                 content: "ok".into(),
                 tool_name: "shell".into(),

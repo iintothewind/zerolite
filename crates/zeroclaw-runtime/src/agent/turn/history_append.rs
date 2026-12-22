@@ -8,18 +8,63 @@
 //! none) and a `[Tool attachments: N]` count line plus N marker lines in the
 //! prompt-mode carrier (N aggregated across the round's tools).
 //!
-//! ZeroLite (prompt-cache-prefix R9): an image a tool produced is never one
-//! of those attachments. It is written into the result text as a path, so
-//! the result is the same bytes in every request that carries it, and the
-//! model looks at the picture with `inspect_image`. A declared tool image
-//! was sent as pixels, and the per-request image cap later took the pixels
-//! out of a message the provider had already cached.
+//! ZeroLite (prompt-cache-prefix R9): of the images tools produce, only one
+//! `image_info` was asked to show is such an attachment, and only when the
+//! model can see it. It stays in the result in every later request, until
+//! the context trim drops the round. Any other tool's image is written into
+//! the result text as a path, for the model to look at when it needs to.
+//! What a round says is decided here once, so a later request never changes
+//! it.
+
+use std::collections::HashSet;
 
 use zeroclaw_api::media::{MarkerKind, RenderedMarker};
 use zeroclaw_api::tool_carrier::{render_native_attachments, render_prompt_tool_carrier};
 use zeroclaw_providers::{ChatMessage, ToolCall};
 
 use super::results_collect::ToolRoundResult;
+
+const IMAGE_INFO: &str = "image_info";
+const INSPECT_IMAGE: &str = "inspect_image";
+
+/// How the model of this round can look at an image a tool produced.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ToolImageView {
+    /// The model sees images, so what `image_info` read is shown to it.
+    pub(crate) model_sees_images: bool,
+    pub(crate) image_info: bool,
+    pub(crate) inspect_image: bool,
+}
+
+impl ToolImageView {
+    /// `tool_names` holds the lowercase names of the tools the model has.
+    pub(crate) fn for_request(tool_names: &HashSet<String>, model_sees_images: bool) -> Self {
+        Self {
+            model_sees_images,
+            image_info: tool_names.contains(IMAGE_INFO),
+            inspect_image: tool_names.contains(INSPECT_IMAGE),
+        }
+    }
+
+    /// Whether `marker` stays an attachment of `result`. Everything but an
+    /// image does.
+    fn carries(self, result: &ToolRoundResult, marker: &RenderedMarker) -> bool {
+        marker.kind != MarkerKind::Image
+            || (self.model_sees_images && result.tool_name == IMAGE_INFO)
+    }
+
+    /// What follows the path of an image the model is not shown.
+    fn hint(self) -> &'static str {
+        // A model without vision gets nothing from image_info.
+        if self.image_info && (self.model_sees_images || !self.inspect_image) {
+            " (not shown here; call image_info with this path to look at it)"
+        } else if self.inspect_image {
+            " (not shown here; call inspect_image with this path and a question to look at it)"
+        } else {
+            " (not shown here)"
+        }
+    }
+}
 
 pub(crate) fn append_tool_round_to_history(
     history: &mut Vec<ChatMessage>,
@@ -28,6 +73,7 @@ pub(crate) fn append_tool_round_to_history(
     individual_results: &[ToolRoundResult],
     tool_results: &str,
     use_native_tools: bool,
+    view: ToolImageView,
 ) {
     history.push(ChatMessage::assistant(assistant_history_content));
     if native_tool_calls.is_empty() {
@@ -41,19 +87,16 @@ pub(crate) fn append_tool_round_to_history(
                 history.push(ChatMessage::tool(native_tool_carrier(
                     result.tool_call_id.as_deref(),
                     result,
+                    view,
                 )));
             }
         } else {
             let round_attachments: Vec<_> = individual_results
                 .iter()
-                .flat_map(|result| carried_attachments(&result.attachments))
-                .collect();
-            let round_images: Vec<_> = individual_results
-                .iter()
-                .flat_map(|result| result.attachments.iter().cloned())
+                .flat_map(|result| carried_attachments(result, view))
                 .collect();
             history.push(ChatMessage::user(render_prompt_tool_carrier(
-                &with_image_references(tool_results, &round_images),
+                &with_image_references(tool_results, individual_results, view),
                 &round_attachments,
             )));
         }
@@ -69,6 +112,7 @@ pub(crate) fn append_tool_round_to_history(
             history.push(ChatMessage::tool(native_tool_carrier(
                 resolved_id.as_deref(),
                 result,
+                view,
             )));
         }
     }
@@ -77,44 +121,55 @@ pub(crate) fn append_tool_round_to_history(
 /// Serialize one native tool-result envelope with its attachments sibling.
 /// `content` stays the verbatim result text; the array is always present so
 /// a reader can tell a zero-attachment carrier from a legacy one.
-fn native_tool_carrier(tool_call_id: Option<&str>, result: &ToolRoundResult) -> String {
+fn native_tool_carrier(
+    tool_call_id: Option<&str>,
+    result: &ToolRoundResult,
+    view: ToolImageView,
+) -> String {
     let tool_msg = serde_json::json!({
         "tool_call_id": tool_call_id,
-        "content": with_image_references(&result.output, &result.attachments),
-        "attachments": render_native_attachments(&carried_attachments(&result.attachments)),
+        "content": with_image_references(&result.output, std::slice::from_ref(result), view),
+        "attachments": render_native_attachments(&carried_attachments(result, view)),
     });
     tool_msg.to_string()
 }
 
-/// What a tool declared that still rides the carrier: everything but images.
-fn carried_attachments(attachments: &[RenderedMarker]) -> Vec<RenderedMarker> {
-    attachments
+/// What the tool declared that rides the carrier.
+fn carried_attachments(result: &ToolRoundResult, view: ToolImageView) -> Vec<RenderedMarker> {
+    result
+        .attachments
         .iter()
-        .filter(|marker| marker.kind != MarkerKind::Image)
+        .filter(|marker| view.carries(result, marker))
         .cloned()
         .collect()
 }
 
-/// The result text, followed by one line for each image the tool produced.
-/// The line names the file; an image returned as inline data has no file to
-/// name and is only counted.
-fn with_image_references(text: &str, attachments: &[RenderedMarker]) -> String {
+/// The result text, followed by one line for each image that does not ride
+/// the carrier. The line names the file; an image returned as inline data has
+/// no file to name and is only counted.
+fn with_image_references(text: &str, results: &[ToolRoundResult], view: ToolImageView) -> String {
     let mut out = text.to_string();
-    for marker in attachments
-        .iter()
-        .filter(|marker| marker.kind == MarkerKind::Image)
-    {
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        if marker.target.starts_with("data:") {
-            out.push_str("Image produced as inline data; it is not shown here.");
-        } else {
-            out.push_str("Image file: ");
-            out.push_str(&marker.target);
-            out.push_str(
-                " (not shown here; call inspect_image with this path and a question to look at it)",
-            );
+    for result in results {
+        for marker in &result.attachments {
+            if view.carries(result, marker) {
+                continue;
+            }
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            if result.tool_name == IMAGE_INFO {
+                // The result already names the file.
+                out.push_str("The current model cannot see images, so the picture is not shown.");
+                if view.inspect_image {
+                    out.push_str(" Call inspect_image with the path and a question about it.");
+                }
+            } else if marker.target.starts_with("data:") {
+                out.push_str("Image produced as inline data; it is not shown here.");
+            } else {
+                out.push_str("Image file: ");
+                out.push_str(&marker.target);
+                out.push_str(view.hint());
+            }
         }
     }
     out
@@ -123,6 +178,12 @@ fn with_image_references(text: &str, attachments: &[RenderedMarker]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const VIEW: ToolImageView = ToolImageView {
+        model_sees_images: true,
+        image_info: true,
+        inspect_image: true,
+    };
 
     fn image(target: &str) -> RenderedMarker {
         RenderedMarker {
@@ -134,6 +195,7 @@ mod tests {
     fn result(id: Option<&str>, output: &str, attachments: Vec<RenderedMarker>) -> ToolRoundResult {
         ToolRoundResult {
             tool_call_id: id.map(str::to_string),
+            tool_name: "shot".to_string(),
             output: output.to_string(),
             attachments,
         }
@@ -153,6 +215,7 @@ mod tests {
             )],
             "ignored in native mode",
             true,
+            VIEW,
         );
 
         assert_eq!(history.len(), 2);
@@ -161,13 +224,80 @@ mod tests {
         assert_eq!(value["tool_call_id"], "call-1");
         assert_eq!(
             value["content"],
-            "File: /tmp/shot.png\nImage file: /tmp/shot.png (not shown here; call inspect_image with this path and a question to look at it)"
+            "File: /tmp/shot.png\nImage file: /tmp/shot.png (not shown here; call image_info with this path to look at it)"
         );
         assert_eq!(
             value["attachments"],
             serde_json::json!([]),
             "a tool image is a path in the text, never a declared attachment"
         );
+    }
+
+    fn image_info_round(native: bool, view: ToolImageView) -> String {
+        let mut shown = result(
+            Some("call-1"),
+            "File: /w/a.png",
+            vec![image("/tmp/copy.png")],
+        );
+        shown.tool_name = "image_info".to_string();
+        let mut history = Vec::new();
+        append_tool_round_to_history(
+            &mut history,
+            "assistant text".to_string(),
+            &[],
+            &[shown],
+            "File: /w/a.png",
+            native,
+            view,
+        );
+        history.remove(1).content
+    }
+
+    #[test]
+    fn an_image_info_picture_rides_the_carrier() {
+        for native in [true, false] {
+            let content = image_info_round(native, VIEW);
+            let parts = zeroclaw_api::tool_carrier::classify(
+                if native { "tool" } else { "user" },
+                &content,
+            )
+            .expect("a carrier");
+            assert_eq!(parts.attachments, vec![image("/tmp/copy.png")]);
+            assert_eq!(parts.text, "File: /w/a.png");
+        }
+    }
+
+    #[test]
+    fn a_model_without_vision_is_told_the_picture_is_not_shown() {
+        for inspect_image in [true, false] {
+            for native in [true, false] {
+                let content = image_info_round(
+                    native,
+                    ToolImageView {
+                        model_sees_images: false,
+                        inspect_image,
+                        ..VIEW
+                    },
+                );
+                assert!(!content.contains("/tmp/copy.png"));
+                assert!(content.contains("cannot see images"));
+                assert_eq!(content.contains("inspect_image"), inspect_image);
+            }
+        }
+    }
+
+    #[test]
+    fn the_path_line_names_a_tool_the_model_has() {
+        let hint = |tools: &[&str], model_sees_images: bool| {
+            let names = tools.iter().map(|name| name.to_string()).collect();
+            ToolImageView::for_request(&names, model_sees_images).hint()
+        };
+        let both = ["image_info", "inspect_image"];
+        assert!(hint(&both, true).contains("call image_info"));
+        assert!(hint(&["image_info"], true).contains("call image_info"));
+        assert!(hint(&["inspect_image"], true).contains("call inspect_image"));
+        assert!(hint(&both, false).contains("call inspect_image"));
+        assert_eq!(hint(&["shell"], true), " (not shown here)");
     }
 
     #[test]
@@ -188,6 +318,7 @@ mod tests {
             )],
             "ignored in native mode",
             true,
+            VIEW,
         );
 
         let parts = zeroclaw_api::tool_carrier::parse_native_tool_carrier(&history[1].content)
@@ -211,6 +342,7 @@ mod tests {
             )],
             "ignored in native mode",
             true,
+            VIEW,
         );
 
         let value: serde_json::Value = serde_json::from_str(&history[1].content).unwrap();
@@ -230,6 +362,7 @@ mod tests {
             &[result(Some("call-1"), "plain output", Vec::new())],
             "ignored in native mode",
             true,
+            VIEW,
         );
 
         let value: serde_json::Value = serde_json::from_str(&history[1].content).unwrap();
@@ -251,7 +384,7 @@ mod tests {
             &[
                 result(
                     None,
-                    "<tool_result name=\"image_info\">\nFile: /tmp/a.png\n</tool_result>",
+                    "<tool_result name=\"shot\">\nFile: /tmp/a.png\n</tool_result>",
                     vec![image("/tmp/a.png")],
                 ),
                 result(
@@ -260,8 +393,9 @@ mod tests {
                     Vec::new(),
                 ),
             ],
-            "<tool_result name=\"image_info\">\nFile: /tmp/a.png\n</tool_result>\n<tool_result name=\"shell\">\nls\n</tool_result>\n",
+            "<tool_result name=\"shot\">\nFile: /tmp/a.png\n</tool_result>\n<tool_result name=\"shell\">\nls\n</tool_result>\n",
             false,
+            VIEW,
         );
 
         assert_eq!(history.len(), 2);
@@ -270,11 +404,11 @@ mod tests {
         assert!(content.starts_with("[Tool results]\n[Tool attachments: 0]\n"));
         assert!(!content.contains("[IMAGE:/tmp/a.png]"));
         assert!(content.ends_with(
-            "Image file: /tmp/a.png (not shown here; call inspect_image with this path and a question to look at it)"
+            "Image file: /tmp/a.png (not shown here; call image_info with this path to look at it)"
         ));
         // Body keeps both outputs verbatim after the marker lines.
         assert!(content.contains("<tool_result name=\"shell\">\nls\n</tool_result>"));
-        assert!(content.contains("<tool_result name=\"image_info\">"));
+        assert!(content.contains("<tool_result name=\"shot\">"));
     }
 
     #[test]
@@ -287,6 +421,7 @@ mod tests {
             &[result(None, "text only", Vec::new())],
             "text only",
             false,
+            VIEW,
         );
 
         let content = &history[1].content;
@@ -314,6 +449,7 @@ mod tests {
             &[result(None, "output", Vec::new())],
             "unused",
             true,
+            VIEW,
         );
 
         let value: serde_json::Value = serde_json::from_str(&history[1].content).unwrap();

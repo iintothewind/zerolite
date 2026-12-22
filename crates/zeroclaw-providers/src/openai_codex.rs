@@ -41,10 +41,9 @@ pub struct OpenAiCodexModelProvider {
     /// The configured `[multimodal]` policy.
     ///
     /// This provider normalizes image markers on its own boundary, and that
-    /// normalization decodes pixels and applies `max_images` /
-    /// `max_image_size_mb`. Holding the configured policy keeps the boundary
-    /// pass on the same rules the runtime already applied instead of silently
-    /// reverting to defaults and re-trimming an accepted history.
+    /// normalization decodes pixels and applies `max_image_size_mb`.
+    /// Holding the configured policy keeps the boundary pass on the same rules
+    /// the runtime already applied instead of silently reverting to defaults.
     multimodal: zeroclaw_config::schema::MultimodalConfig,
     nat64_prefixes: Vec<String>,
 }
@@ -2372,7 +2371,6 @@ mod tests {
     #[test]
     fn provider_construction_carries_operator_multimodal_policy() {
         let multimodal = zeroclaw_config::schema::MultimodalConfig {
-            max_images: 1,
             max_image_size_mb: 2,
             ..Default::default()
         };
@@ -2385,7 +2383,6 @@ mod tests {
 
         // Every `prepare_messages_for_provider` call in this adapter uses this
         // field; defaults would drop the operator's image limits.
-        assert_eq!(provider.multimodal.max_images, 1);
         assert_eq!(provider.multimodal.max_image_size_mb, 2);
     }
 
@@ -3667,10 +3664,8 @@ data: [DONE]
                     assert_eq!(input.len(), if stale { 6 } else { 5 });
                     assert_eq!(input[2]["call_id"], "call_image");
                     assert_eq!(input[4]["output"], "later text");
-                    if stale {
-                        assert_eq!(input[2]["output"], "Tool caption [IMAGE:quoted.png]");
-                        continue;
-                    }
+                    // ZeroLite (prompt-cache-prefix R9): the image is sent the
+                    // same way once the next user message has arrived.
                     assert_eq!(
                         input[2]["output"][0],
                         serde_json::json!({
@@ -3693,30 +3688,34 @@ data: [DONE]
     }
 
     #[tokio::test]
-    async fn tool_images_respect_preparation_omissions_and_turn_lifetime() {
-        for (target, stale) in [(TOOL_IMAGE, true), ("data:image/png;base64,invalid", false)] {
-            let mut messages = image_tool_history(target);
-            if stale {
-                messages.push(ChatMessage::user("Next turn."));
-            }
-            let prepared =
-                multimodal::prepare_messages_for_provider(&messages, &Default::default())
-                    .await
-                    .unwrap();
-            let (_, input) = build_responses_input(&prepared.messages, "gpt-5");
-            assert!(!prepared.contains_images);
-            assert_eq!(input[2]["call_id"], "call_image");
-            let output = input[2]["output"]
-                .as_str()
-                .expect("omitted images leave a string result");
-            assert!(output.starts_with("Tool caption [IMAGE:quoted.png]"));
-            if !stale {
-                assert_ne!(
-                    output, "Tool caption [IMAGE:quoted.png]",
-                    "normalization reports the rejected image"
-                );
-            }
-        }
+    async fn tool_images_respect_preparation_omissions_and_outlive_their_turn() {
+        // ZeroLite (prompt-cache-prefix R9): a tool image is still an image
+        // after the next user message.
+        let mut messages = image_tool_history(TOOL_IMAGE);
+        messages.push(ChatMessage::user("Next turn."));
+        let prepared = multimodal::prepare_messages_for_provider(&messages, &Default::default())
+            .await
+            .unwrap();
+        let (_, input) = build_responses_input(&prepared.messages, "gpt-5");
+        assert!(prepared.contains_images);
+        assert_eq!(input[2]["call_id"], "call_image");
+        assert_eq!(input[2]["output"][1]["type"], "input_image");
+
+        // An image preparation rejects leaves a string result that says so.
+        let messages = image_tool_history("data:image/png;base64,invalid");
+        let prepared = multimodal::prepare_messages_for_provider(&messages, &Default::default())
+            .await
+            .unwrap();
+        let (_, input) = build_responses_input(&prepared.messages, "gpt-5");
+        assert!(!prepared.contains_images);
+        let output = input[2]["output"]
+            .as_str()
+            .expect("omitted images leave a string result");
+        assert!(output.starts_with("Tool caption [IMAGE:quoted.png]"));
+        assert_ne!(
+            output, "Tool caption [IMAGE:quoted.png]",
+            "normalization reports the rejected image"
+        );
     }
 
     #[tokio::test]

@@ -3784,9 +3784,8 @@ impl OpenAiCompatibleModelProvider {
     /// Normalize image markers into inline data URIs for the upstream request.
     ///
     /// Takes the configured policy rather than `MultimodalConfig::default()`:
-    /// this pass decodes pixels and applies `max_images` / `max_image_size_mb`,
-    /// so running it under defaults would re-trim a history the runtime had
-    /// already accepted under the operator's configuration.
+    /// this pass decodes pixels and applies `max_image_size_mb`, so running
+    /// it under defaults would judge images by a limit the operator changed.
     async fn normalize_messages_for_upstream(
         &self,
         messages: &[ChatMessage],
@@ -13199,24 +13198,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn operator_max_images_bounds_the_outbound_request() {
+    async fn operator_image_size_limit_bounds_the_outbound_request() {
         // Behaviour boundary: the number of images that survive into the
         // messages this provider is about to send upstream. Asserting the
         // config field alone would still pass if the expansion pass kept
         // using library defaults.
         let temp = tempfile::tempdir().unwrap();
-        // Use a complete decodable image: content validation now performs
-        // pixel decoding after MIME detection, so a bare signature is
-        // correctly rejected as a corrupt image.
-        let png = boundary_test_png();
+        // Complete decodable images; bytes after the end of the PNG only add
+        // to the size of the second file.
+        let mut png = boundary_test_png();
         let first = temp.path().join("first.png");
         let second = temp.path().join("second.png");
         std::fs::write(&first, &png).unwrap();
+        png.resize(1024 * 1024 + 1, 0);
         std::fs::write(&second, &png).unwrap();
 
-        // One image per message: `trim_old_images` evicts whole messages, so
-        // co-locating both in a single message would exercise that eviction
-        // granularity rather than whether the operator's cap is honoured.
         let messages = vec![
             ChatMessage::user(format!("first [IMAGE:{}]", first.display())),
             ChatMessage::user(format!("second [IMAGE:{}]", second.display())),
@@ -13244,7 +13240,7 @@ mod tests {
         );
 
         let capped = build(zeroclaw_config::schema::MultimodalConfig {
-            max_images: 1,
+            max_image_size_mb: 1,
             ..Default::default()
         });
         let prepared = capped
@@ -13254,7 +13250,7 @@ mod tests {
         assert_eq!(
             crate::multimodal::count_image_markers(&prepared),
             1,
-            "an operator capping max_images must bound the outbound request"
+            "a lower max_image_size_mb must bound the outbound request"
         );
     }
 
@@ -13268,7 +13264,10 @@ mod tests {
             .build();
 
         let defaults = zeroclaw_config::schema::MultimodalConfig::default();
-        assert_eq!(provider.multimodal.max_images, defaults.max_images);
+        assert_eq!(
+            provider.multimodal.max_image_size_mb,
+            defaults.max_image_size_mb
+        );
     }
 
     #[test]
@@ -15057,80 +15056,6 @@ mod tests {
         buf.into_inner()
     }
 
-    #[tokio::test]
-    async fn provider_boundary_honours_the_configured_multimodal_policy() {
-        // The provider boundary re-normalizes messages, and that pass now
-        // decodes pixels and applies `max_images`. Under
-        // `MultimodalConfig::default()` it would evict down to 2 images,
-        // silently discarding three the runtime had already accepted under a
-        // configured `max_images = 8`. The configured policy must reach the
-        // provider.
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let mut markers = String::from("compare these");
-        for index in 0..5 {
-            let path = tmp.path().join(format!("shot{index}.png"));
-            std::fs::write(&path, boundary_test_png()).expect("write fixture");
-            markers.push_str(&format!(" [IMAGE:{}]", path.display()));
-        }
-        let msg = ChatMessage {
-            role: "user".into(),
-            content: markers,
-        };
-
-        let configured = zeroclaw_config::schema::MultimodalConfig {
-            max_images: 8,
-            max_image_size_mb: 10,
-            ..Default::default()
-        };
-
-        let provider = OpenAiCompatibleModelProvider::builder("test")
-            .display_name("Test")
-            .base_url("https://example.invalid/v1")
-            .credential(Some("k"))
-            .auth_style(AuthStyle::Bearer)
-            .multimodal(configured)
-            .build();
-
-        let normalized = provider
-            .normalize_messages_for_upstream(std::slice::from_ref(&msg))
-            .await
-            .expect("normalization succeeds");
-
-        let content = &normalized[0].content;
-        let surviving = content.matches("[IMAGE:data:image/png;base64,").count();
-        assert_eq!(
-            surviving, 5,
-            "all five images must survive the configured max_images = 8; \
-             a default-config boundary pass would have evicted down to 2: {content}"
-        );
-
-        // The default policy is what the boundary used before this fix. The
-        // same five-image message is past the default cap of 4, so the
-        // boundary evicts down to the low-water mark of 2, discarding three
-        // images the operator's configuration had accepted. That
-        // boundary-side re-trim is the data loss the configured policy
-        // prevents, so pin it so a regression cannot quietly restore the
-        // default-config pass.
-        let default_provider = OpenAiCompatibleModelProvider::builder("test")
-            .display_name("Test")
-            .base_url("https://example.invalid/v1")
-            .credential(Some("k"))
-            .auth_style(AuthStyle::Bearer)
-            .build();
-        let default_normalized = default_provider
-            .normalize_messages_for_upstream(std::slice::from_ref(&msg))
-            .await
-            .expect("normalization succeeds");
-        let default_surviving = default_normalized[0]
-            .content
-            .matches("[IMAGE:data:image/png;base64,")
-            .count();
-        assert_eq!(
-            default_surviving, 2,
-            "under the default max_images = 4 the boundary pass evicts down to two images; \
-             that re-trim is what the configured policy prevents"
-        );
-    }
     #[tokio::test]
     async fn normalize_messages_for_upstream_omit_preserves_tool_envelope() {
         let provider = OpenAiCompatibleModelProvider::builder("test")

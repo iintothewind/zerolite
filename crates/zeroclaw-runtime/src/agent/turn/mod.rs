@@ -1702,6 +1702,7 @@ impl<'a> TurnState<'a> {
         individual_results: &[results_collect::ToolRoundResult],
         tool_results: &str,
         use_native_tools: bool,
+        image_view: history_append::ToolImageView,
     ) {
         let from = self.history.len();
         crate::agent::turn::history_append::append_tool_round_to_history(
@@ -1711,6 +1712,7 @@ impl<'a> TurnState<'a> {
             individual_results,
             tool_results,
             use_native_tools,
+            image_view,
         );
         if let Some(ref mut canonical) = self.canonical {
             canonical.extend_from_slice(&self.history[from..]);
@@ -2535,6 +2537,14 @@ async fn run_tool_call_loop_impl<'a>(
         iteration_tool_specs.refresh_native_tool_mode(active_model_provider, protocol_model);
         let tool_specs = iteration_tool_specs.request_tool_specs();
         let use_native_tools = iteration_tool_specs.use_native_tools;
+        // The route check of the next request reads the same capability, so an
+        // image kept here never moves the turn to the vision route.
+        let image_view = history_append::ToolImageView::for_request(
+            &iteration_tool_specs.known_tool_names,
+            active_model_provider
+                .capabilities_for_model(active_dispatch_model)
+                .vision,
+        );
         let builtin_prompt_section = activated_tools.and_then(|state| {
             let state = state.lock().unwrap_or_else(|error| error.into_inner());
             state.has_deferred_builtin_schemas().then(|| {
@@ -4021,6 +4031,7 @@ async fn run_tool_call_loop_impl<'a>(
             &individual_results,
             &tool_results,
             use_native_tools,
+            image_view,
         );
 
         if cancelled_mid_batch {
@@ -7501,7 +7512,7 @@ vision_model_provider = "custom.vision"
             .find(|message| message.role == "tool")
             .expect("the tool result is in the history");
         assert!(result.content.contains("Image file: "));
-        assert!(result.content.contains("inspect_image"));
+        assert!(!result.content.contains("\"kind\":\"image\""));
     }
 }
 

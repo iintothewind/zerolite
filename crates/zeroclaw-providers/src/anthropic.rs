@@ -9569,12 +9569,6 @@ data: {\"type\":\"message_stop\"}\n\n";
     ///
     /// Fails before the change: preparation already produced the data URI, and
     /// the converter then stripped it and wrote an omission note.
-    ///
-    /// The tool message has to stay inside the current user turn.
-    /// `current_turn_tool_result_indices` normalizes tool-result images only
-    /// for the turn that produced them; once a later user message arrives the
-    /// marker is replaced with `[image removed from history]` and this test
-    /// asserts nothing.
     #[tokio::test]
     async fn prepared_local_image_reaches_the_wire_as_a_nested_block() {
         let temp = tempfile::tempdir().expect("temp dir");
@@ -11978,15 +11972,13 @@ data: {\"type\":\"message_stop\"}\n\n";
         }
     }
 
-    /// Eviction stability must survive the Anthropic request converter, not
-    /// just prepared-message equality. The same fixture as the multimodal
-    /// contract test (four user images, a fifth image, then an image-free
-    /// user turn; `max_images: 4`, `max_image_turns: 0`) goes through the
-    /// production conversion sequence of `chat`: prepare, convert, then the
-    /// rolling cache breakpoint. The breakpoint moves by design; everything
-    /// else must not.
+    /// Prefix stability must survive the Anthropic request converter, not just
+    /// prepared-message equality. Four user images, a fifth image, then an
+    /// image-free user turn go through the production conversion sequence of
+    /// `chat`: prepare, convert, then the rolling cache breakpoint. The
+    /// breakpoint moves by design; everything else must not.
     #[tokio::test]
-    async fn image_cap_eviction_keeps_prior_native_messages_identical() {
+    async fn more_images_keep_prior_native_messages_identical() {
         let temp = tempfile::tempdir().expect("temp dir");
         // A real PNG: preparation decodes pixels and drops corrupt images.
         let png_data = {
@@ -12001,7 +11993,6 @@ data: {\"type\":\"message_stop\"}\n\n";
             buf.into_inner()
         };
         let config = zeroclaw_config::schema::MultimodalConfig {
-            max_images: 4,
             max_image_size_mb: 5,
             allow_remote_fetch: false,
             max_image_turns: 0,
@@ -12054,8 +12045,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
         let p0 = convert_stripped(&history, &config).await;
 
-        // Fifth image arrives: the count drops to the mark of two, so the
-        // three oldest image messages lose their images.
+        // Fifth image arrives; the earlier four stay.
         history.push(ChatMessage::user(format!(
             "[IMAGE:{}]\ncaption 4",
             img(4).display()
@@ -12070,10 +12060,11 @@ data: {\"type\":\"message_stop\"}\n\n";
                 .sum::<usize>()
         };
         assert_eq!(image_blocks(&p0), 4, "all four fixtures reach the wire");
+        assert_eq!(image_blocks(&p1), 5, "every image is still sent");
         assert_eq!(
-            image_blocks(&p1),
-            2,
-            "the cap evicts down to two image blocks"
+            &p1[..p0.len()],
+            p0.as_slice(),
+            "the fifth image must not change any prior native message"
         );
 
         // Image-free follow-up.
@@ -12087,22 +12078,6 @@ data: {\"type\":\"message_stop\"}\n\n";
             &p2[..p1.len()],
             p1.as_slice(),
             "the image-free follow-up must not change any prior native message"
-        );
-
-        // Exactly three messages differ from before the fifth image: the
-        // positions holding the three oldest images, the first three user
-        // messages.
-        let changed: Vec<usize> = p0
-            .iter()
-            .zip(p1.iter())
-            .enumerate()
-            .filter(|(_, (before, after))| before != after)
-            .map(|(i, _)| i)
-            .collect();
-        assert_eq!(
-            changed,
-            vec![0, 2, 4],
-            "the fifth image must rewrite only the three oldest image messages"
         );
     }
 

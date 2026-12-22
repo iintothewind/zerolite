@@ -268,10 +268,8 @@ fn is_latin_letter_extended(ch: char) -> bool {
 /// attachments it declared, with marker syntax in its body counted as text,
 /// and a user message is charged for the loadable `[IMAGE:...]` markers
 /// preparation lifts. The per-image charge applies only when preparation
-/// dispatches the images ([`ImageMarkerDisposition::Normalized`]); stale
-/// tool-result carriers are priced as their bytes (the same formula as
-/// literal text; see the arm below), and system or assistant content
-/// stays literal text. A message whose markers are all
+/// dispatches the images ([`ImageMarkerDisposition::Normalized`]); system or
+/// assistant content stays literal text. A message whose markers are all
 /// placeholders keeps the plain-text formula. Single-sourced so the history
 /// and system-floor estimates stay in lock-step.
 fn estimate_message_tokens(message: &ChatMessage, disposition: ImageMarkerDisposition) -> usize {
@@ -291,13 +289,6 @@ fn estimate_message_tokens(message: &ChatMessage, disposition: ImageMarkerDispos
             let (text, _) = zeroclaw_providers::multimodal::message_image_text(message);
             estimate_text_tokens(&text) + summary.image_refs * IMAGE_TOKEN_ESTIMATE + 4
         }
-        // A stale carrier is priced as its bytes: the replay delivers a
-        // legacy carrier verbatim and re-declares a declared one without
-        // touching its body, so the full content length is the price. (A
-        // stale declared envelope still carries its original attachment
-        // list in these bytes; that overcount is the accepted, conservative
-        // known limit.)
-        ImageMarkerDisposition::Stripped => text_estimate,
         // Unreachable after the guard; keeps the arm total.
         ImageMarkerDisposition::Literal => text_estimate,
     }
@@ -306,13 +297,8 @@ fn estimate_message_tokens(message: &ChatMessage, disposition: ImageMarkerDispos
 /// Estimate token count for a message history using the ~4 chars/token
 /// heuristic plus ~4 framing tokens per message. Images are charged per
 /// image only where preparation dispatches them: the markers lifted from
-/// user turns and the attachments declared by the tool-result carriers of
-/// the current user turn. Stale tool-result carriers are priced as their
-/// bytes, and system or assistant content is priced
-/// as text. Trim
-/// probes estimate history suffixes that always retain the newest turn, so
-/// the current turn's tool-result carriers carry the same disposition in
-/// every probe as in the full history.
+/// user turns and the attachments declared by tool-result carriers, in every
+/// turn. System or assistant content is priced as text.
 pub fn estimate_history_tokens(history: &[ChatMessage]) -> usize {
     let dispositions = image_marker_dispositions(history);
     history

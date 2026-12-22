@@ -806,10 +806,9 @@ pub struct ModelProviderRuntimeOptions {
     /// Providers normalize image markers on their own boundary (a channel can
     /// call `chat` with raw `[IMAGE:<path>]` markers that never passed through
     /// the runtime), and that normalization now decodes pixels and applies
-    /// `max_images` / `max_image_size_mb`. Carrying the configured policy here
-    /// keeps that second pass on the same rules the runtime already applied,
-    /// instead of silently reverting to defaults and re-trimming history a
-    /// configured request had legitimately accepted.
+    /// `max_image_size_mb`. Carrying the configured policy here keeps that
+    /// second pass on the same rules the runtime already applied, instead of
+    /// silently reverting to defaults.
     pub multimodal: zeroclaw_config::schema::MultimodalConfig,
     /// Installation-level translation rules for standalone provider image fetches.
     pub nat64_prefixes: Vec<String>,
@@ -1936,12 +1935,9 @@ pub fn create_model_provider_from_ref_with_model(
 /// [`create_model_provider_from_ref_with_model`]. The config-owned
 /// `[multimodal]` policy must still reach the provider, though.
 ///
-/// `ModelProviderRuntimeOptions::default()` embeds `MultimodalConfig::default()`
-/// (`max_images = 4`, `max_image_size_mb = 5`). A configured
-/// `vision_model_provider = "ollama"` with `max_images = 8` would otherwise
-/// re-normalize already-prepared messages under the default cap at the provider
-/// boundary, evicting the request's oldest images down to 4 even though the
-/// operator's configuration legitimately accepted 8.
+/// `ModelProviderRuntimeOptions::default()` embeds `MultimodalConfig::default()`,
+/// so without this a configured `max_image_size_mb` or `max_image_turns` would
+/// not apply at the boundary of a `vision_model_provider = "ollama"`.
 ///
 /// Only config-owned policy is carried across; every entry-specific option
 /// (kind, URI, credentials, `vision`, ...) stays at its default, since a bare
@@ -3201,7 +3197,6 @@ model = "{MODEL}"
         use zeroclaw_config::schema::{Config, ModelProviderConfig};
         let mut config = Config::default();
         config.security.nat64_prefixes = vec!["2001:db8::/96".into()];
-        config.multimodal.max_images = 1;
         config.multimodal.max_image_size_mb = 2;
         config.multimodal.max_image_turns = 3;
 
@@ -3222,7 +3217,6 @@ model = "{MODEL}"
             provider_runtime_options_for_bare_family(&config).nat64_prefixes,
             opts.nat64_prefixes
         );
-        assert_eq!(opts.multimodal.max_images, 1);
         assert_eq!(opts.multimodal.max_image_size_mb, 2);
         assert_eq!(opts.multimodal.max_image_turns, 3);
     }
@@ -3231,14 +3225,14 @@ model = "{MODEL}"
     fn bare_family_provider_ref_inherits_root_multimodal_policy() {
         use zeroclaw_config::schema::Config;
         let mut config = Config::default();
-        config.multimodal.max_images = 1;
+        config.multimodal.max_image_size_mb = 1;
 
         let fallback = model_provider_runtime_options_from_model_provider_entry(&config, None);
         let options = options_for_provider_ref(&config, "ollama", &fallback);
 
         // `[multimodal]` is root-scoped, so unlike the provider-specific
         // `tool_result_image_policy` it must survive a bare family ref.
-        assert_eq!(options.multimodal.max_images, 1);
+        assert_eq!(options.multimodal.max_image_size_mb, 1);
     }
 
     #[test]
@@ -3264,7 +3258,7 @@ model = "{MODEL}"
             AnthropicModelProviderConfig, CacheTtl, Config, ModelProviderConfig,
         };
         let mut config = Config::default();
-        config.multimodal.max_images = 1;
+        config.multimodal.max_image_size_mb = 1;
         // The fallback alias opted into paid caching; a bare family ref has
         // no entry that could hold (or turn off) those settings, so it must
         // not inherit them.
@@ -3281,7 +3275,7 @@ model = "{MODEL}"
         assert_eq!(options.cache_ttl, None);
         assert!(!options.cache_passthrough);
         // Root-scoped `[multimodal]` keeps its bare-ref inheritance.
-        assert_eq!(options.multimodal.max_images, 1);
+        assert_eq!(options.multimodal.max_image_size_mb, 1);
 
         // Dotted control: an explicit alias entry still resolves with its
         // own cache settings, not the fallback alias's.
@@ -4227,9 +4221,8 @@ model = "{MODEL}"
     async fn bare_family_ref_carries_multimodal_policy_into_prepared_images() {
         // `resolve_vision_provider` builds the configured vision provider through
         // this factory, and a bare/`custom:<url>` ref resolves no entry. Building
-        // it with default runtime options made the adapter re-apply library image
-        // limits to messages the runtime had already prepared under the
-        // operator's policy, dropping allowed attachments. Drive a real request
+        // it with default runtime options made the adapter apply library image
+        // limits in place of the operator's policy. Drive a real request
         // and count the images that actually leave.
         use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
         use serde_json::{Value, json};
@@ -4254,7 +4247,7 @@ model = "{MODEL}"
         // Image preparation validates and decodes every candidate before it
         // reaches the provider. Keep this fixture a real 1x1 PNG rather than
         // only the eight-byte signature, otherwise the test measures decoder
-        // rejection instead of the configured image cap.
+        // rejection instead of the configured size limit.
         const DECODABLE_PNG: [u8; 67] = [
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
             0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
@@ -4265,19 +4258,22 @@ model = "{MODEL}"
         let mut markers = Vec::new();
         for index in 0..2 {
             let path = temp.path().join(format!("bare-{index}.png"));
-            std::fs::write(&path, DECODABLE_PNG).unwrap();
+            // The second file is over 1 MiB: bytes after the end of the PNG
+            // only add to its size.
+            let mut bytes = DECODABLE_PNG.to_vec();
+            if index == 1 {
+                bytes.resize(1024 * 1024 + 1, 0);
+            }
+            std::fs::write(&path, bytes).unwrap();
             markers.push(format!("[IMAGE:{}]", path.display()));
         }
-        // One image per message: `trim_old_images` evicts whole messages, so
-        // co-locating both would measure that eviction granularity instead of
-        // whether the operator policy reached this adapter at all.
         let prompts: Vec<String> = markers
             .iter()
             .map(|marker| format!("look {marker}"))
             .collect();
 
         // Same server, same ref, same messages; only the operator policy differs.
-        let outbound_images = |max_images: usize, prompts: Vec<String>| async move {
+        let outbound_images = |max_image_size_mb: usize, prompts: Vec<String>| async move {
             let capture: Capture = Arc::new(Mutex::new(None));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
@@ -4291,7 +4287,7 @@ model = "{MODEL}"
             });
 
             let mut config = Config::default();
-            config.multimodal.max_images = max_images;
+            config.multimodal.max_image_size_mb = max_image_size_mb;
 
             let resolved = create_model_provider_from_ref_with_model(
                 &config,
@@ -4330,7 +4326,7 @@ model = "{MODEL}"
         assert_eq!(
             outbound_images(1, prompts).await,
             1,
-            "an operator cap of one must reach the adapter built from a bare ref"
+            "an operator limit of 1 MiB must reach the adapter built from a bare ref"
         );
     }
 
@@ -4380,29 +4376,18 @@ model = "{MODEL}"
         // A bare `vision_model_provider = "ollama"` resolves through the
         // family-default branch, which previously passed
         // `ModelProviderRuntimeOptions::default()` and so silently reverted the
-        // provider boundary to `max_images = 4` / `max_image_size_mb = 5`.
-        //
-        // The runtime prepares history under the configured policy, then the
-        // vision provider re-normalizes the already-prepared markers. Running
-        // that second pass under defaults re-trims a history the operator's
-        // configuration had legitimately accepted, evicting the oldest images
-        // down to the default cap of 4.
+        // provider boundary to the default image policy.
         //
         // Dotted aliases already resolved this through
         // `provider_runtime_options_for_alias`; this pins the bare branch.
         let mut config = Config::default();
-        config.multimodal.max_images = 8;
         config.multimodal.max_image_size_mb = 10;
 
         let options = provider_runtime_options_for_bare_family(&config);
 
         assert_eq!(
-            options.multimodal.max_images, 8,
-            "a bare family ref must carry the configured max_images, not the default 4"
-        );
-        assert_eq!(
             options.multimodal.max_image_size_mb, 10,
-            "a bare family ref must carry the configured max_image_size_mb, not the default 5"
+            "a bare family ref must carry the configured max_image_size_mb, not the default"
         );
 
         // Entry-specific options have no alias to come from and must stay unset,

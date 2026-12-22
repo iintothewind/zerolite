@@ -153,11 +153,14 @@ impl ToolDispatcher for XmlToolDispatcher {
                 }
                 ConversationMessage::ToolResults(results) => {
                     let mut content = String::new();
-                    // Typed replay carries no declarations; a bare image path
-                    // in stored tool text stays text under the
-                    // attachment-identity boundary: nothing in tool text is
-                    // promoted unless the tool declared it.
-                    let attachments: Vec<RenderedMarker> = Vec::new();
+                    // Only what the tools declared (ZeroLite,
+                    // prompt-cache-prefix R9); a bare image path in stored
+                    // tool text stays text under the attachment-identity
+                    // boundary.
+                    let attachments: Vec<RenderedMarker> = results
+                        .iter()
+                        .flat_map(|result| result.attachments.iter().cloned())
+                        .collect();
                     for result in results {
                         let _ = writeln!(
                             content,
@@ -203,6 +206,7 @@ impl ToolDispatcher for NativeToolDispatcher {
         let messages = results
             .iter()
             .map(|result| ToolResultMessage {
+                attachments: Vec::new(),
                 tool_call_id: result
                     .tool_call_id
                     .clone()
@@ -246,15 +250,15 @@ impl ToolDispatcher for NativeToolDispatcher {
                 ConversationMessage::ToolResults(results) => results
                     .iter()
                     .map(|result| {
-                        // Typed replay writes the declared shape (array key
-                        // always present) with no inferred attachments: a
-                        // bare image path in stored tool text stays text.
-                        let attachments: Vec<RenderedMarker> = Vec::new();
+                        // The declared shape (array key always present)
+                        // with what the tool declared and nothing inferred:
+                        // a bare image path in stored tool text stays text
+                        // (ZeroLite, prompt-cache-prefix R9).
                         ChatMessage::tool(
                             serde_json::json!({
                                 "tool_call_id": result.tool_call_id,
                                 "content": result.content,
-                                "attachments": render_native_attachments(&attachments),
+                                "attachments": render_native_attachments(&result.attachments),
                             })
                             .to_string(),
                         )
@@ -607,6 +611,7 @@ mod tests {
         let native = NativeToolDispatcher;
 
         let history = vec![ConversationMessage::ToolResults(vec![ToolResultMessage {
+            attachments: Vec::new(),
             tool_call_id: "tc1".into(),
             content: format!("Saved image to {path}"),
             tool_name: String::new(),
