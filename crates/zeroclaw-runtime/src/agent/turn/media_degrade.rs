@@ -40,8 +40,28 @@ pub fn is_turn_opening_user_message(message: &ConversationMessage) -> bool {
 /// for pre-upgrade spans.
 pub fn degrade_media_in_message(message: &mut ConversationMessage) -> usize {
     let omitted = crate::i18n::get_required_cli_string("turn-failed-attachment-omitted");
-    let ConversationMessage::Chat(chat) = message else {
-        return 0;
+    let chat = match message {
+        ConversationMessage::Chat(chat) => chat,
+        // ZeroLite (prompt-cache-prefix R9): a picture `image_info` put into
+        // a result is resent with it, so it can poison the session the same
+        // way.
+        ConversationMessage::ToolResults(results) => {
+            let mut degraded = 0;
+            for result in results {
+                if result.attachments.is_empty() {
+                    continue;
+                }
+                degraded += result.attachments.len();
+                result.attachments.clear();
+                result.content = if result.content.is_empty() {
+                    omitted.clone()
+                } else {
+                    format!("{}\n\n{omitted}", result.content)
+                };
+            }
+            return degraded;
+        }
+        ConversationMessage::AssistantToolCalls { .. } => return 0,
     };
     if let Some(mut parts) = zeroclaw_api::tool_carrier::classify(&chat.role, &chat.content) {
         if !parts.declared || parts.attachments.is_empty() {
@@ -98,6 +118,33 @@ mod tests {
             role: role.to_string(),
             content,
         })
+    }
+
+    #[test]
+    fn degrade_media_in_message_takes_the_picture_out_of_a_typed_result() {
+        let result = |id: &str, attachments| zeroclaw_api::model_provider::ToolResultMessage {
+            tool_call_id: id.to_string(),
+            content: "File: /w/a.png".to_string(),
+            tool_name: "image_info".to_string(),
+            attachments,
+        };
+        let picture = zeroclaw_api::media::RenderedMarker {
+            target: "/tmp/a.png".to_string(),
+            kind: zeroclaw_api::media::MarkerKind::Image,
+        };
+        let mut message = ConversationMessage::ToolResults(vec![
+            result("shown", vec![picture]),
+            result("plain", Vec::new()),
+        ]);
+
+        assert_eq!(degrade_media_in_message(&mut message), 1);
+
+        let ConversationMessage::ToolResults(results) = &message else {
+            panic!("the message stays a tool result");
+        };
+        assert!(results[0].attachments.is_empty());
+        assert!(results[0].content.starts_with("File: /w/a.png\n\n"));
+        assert_eq!(results[1].content, "File: /w/a.png");
     }
 
     /// A declared native carrier degrades only its attachments array; the

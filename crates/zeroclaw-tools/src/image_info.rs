@@ -1,8 +1,12 @@
 use async_trait::async_trait;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::fmt::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use zeroclaw_api::media::{MarkerKind, RenderedMarker};
+use zeroclaw_api::media::{
+    MarkerKind, RenderedMarker, image_mime_from_magic, is_provider_image_mime,
+};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 
@@ -28,6 +32,54 @@ impl ImageInfoTool {
         } else {
             std::borrow::Cow::Borrowed(path)
         }
+    }
+
+    /// Copy the image to a file named by its content and return that path.
+    ///
+    /// ZeroLite (prompt-cache-prefix R9): the image stays in the conversation
+    /// as a path that every later request reads again. The copy keeps the
+    /// picture the model was shown when the original file changes. `None`
+    /// when the copy cannot be written; the caller then names the original.
+    async fn snapshot(&self, bytes: &[u8], format: &str) -> Option<PathBuf> {
+        let dir = self.security.agent_file_dir(
+            zeroclaw_config::policy::AGENT_TEMP_UPLOADS,
+            &self.security.workspace_dir.join("uploads"),
+        );
+        let digest = hex::encode(Sha256::digest(bytes));
+        let path = dir.join(format!("image-{}.{format}", &digest[..32]));
+        if tokio::fs::read(&path)
+            .await
+            .is_ok_and(|saved| saved == bytes)
+        {
+            return Some(path);
+        }
+        // Written beside the target and renamed, so a request prepared at the
+        // same time never reads half a file.
+        let partial = dir.join(format!(".{}.part", uuid::Uuid::new_v4().simple()));
+        let written = match tokio::fs::write(&partial, bytes).await {
+            Ok(()) => tokio::fs::rename(&partial, &path).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = written {
+            let _ = tokio::fs::remove_file(&partial).await;
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "path": path.display().to_string(),
+                        "error": error.to_string(),
+                    })),
+                "image_info: could not save a copy of the image; using the original file"
+            );
+            return None;
+        }
+        Some(path)
+    }
+
+    /// `path` as text a carrier can name.
+    fn display_path(path: &Path) -> String {
+        Self::strip_windows_verbatim_prefix(&path.display().to_string()).into_owned()
     }
 
     /// Detect image format from first few bytes (magic numbers).
@@ -132,7 +184,9 @@ impl Tool for ImageInfoTool {
     }
 
     fn description(&self) -> &str {
-        "Read image file metadata (format, dimensions, size). To look at the picture itself, call inspect_image with the path and a question."
+        "Look at an image file yourself: puts the picture into this conversation, where you keep \
+         seeing it in later turns, and returns its format, dimensions and size. Use it with the \
+         path a tool result names (screenshots, generated or downloaded images)."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -230,25 +284,30 @@ impl Tool for ImageInfoTool {
         let format = Self::detect_format(&bytes);
         let dimensions = Self::extract_dimensions(&bytes, format);
 
-        let resolved_display = resolved_path.display().to_string();
-        let marker_path = Self::strip_windows_verbatim_prefix(&resolved_display);
+        let marker_path = Self::display_path(&resolved_path);
         let mut output = format!("File: {marker_path}\nFormat: {format}\nSize: {file_size} bytes");
 
         if let Some((w, h)) = dimensions {
             let _ = write!(output, "\nDimensions: {w}x{h}");
         }
 
+        if !image_mime_from_magic(&bytes).is_some_and(is_provider_image_mime) {
+            output.push_str(
+                "\nThe picture is not shown: only PNG, JPEG, GIF and WebP images can be.",
+            );
+            return Ok(ToolResult::ok(output));
+        }
+
         // The image is declared as an attachment rather than written into the
         // text: marker syntax in a tool body is text, so an inline marker
         // would never be promoted under the attachment-identity contract.
         // The `File:` line above keeps the path visible to the model.
-        Ok(ToolResult {
-            success: true,
-            output: output.into(),
-            error: None,
-        }
-        .with_attachment(RenderedMarker {
-            target: marker_path.into_owned(),
+        let target = match self.snapshot(&bytes, format).await {
+            Some(path) => Self::display_path(&path),
+            None => marker_path,
+        };
+        Ok(ToolResult::ok(output).with_attachment(RenderedMarker {
+            target,
             kind: MarkerKind::Image,
         }))
     }
@@ -258,7 +317,7 @@ impl Tool for ImageInfoTool {
 mod tests {
     use super::*;
     use crate::wrappers::{PathGuardedTool, RateLimitedTool};
-    use std::path::{Component, Path, PathBuf};
+    use std::path::Component;
     use tempfile::TempDir;
     use zeroclaw_config::autonomy::AutonomyLevel;
     use zeroclaw_config::policy::SecurityPolicy;
@@ -302,6 +361,15 @@ mod tests {
             }
         }
         relative
+    }
+
+    /// The file the result's only attachment names.
+    fn snapshot_of(result: &ToolResult) -> PathBuf {
+        let [marker] = result.output.attachments() else {
+            panic!("expected one attachment, got: {}", result.output);
+        };
+        assert_eq!(marker.kind, MarkerKind::Image);
+        PathBuf::from(&marker.target)
     }
 
     async fn expected_marker_path(path: &Path) -> String {
@@ -562,25 +630,52 @@ mod tests {
         assert!(result.output.contains("Format: png"));
         assert!(result.output.contains("Dimensions: 1x1"));
         assert!(!result.output.contains("data:"));
-        // The image is declared as an attachment carrying the canonical
-        // absolute path; the body keeps the File: line instead of marker
+        // The image is declared as an attachment naming a copy; the body keeps the File: line instead of marker
         // syntax, which is text under the attachment-identity contract.
         let marker_path = expected_marker_path(&png_path).await;
-        assert_eq!(
-            result.output.attachments(),
-            &[RenderedMarker {
-                target: marker_path.clone(),
-                kind: MarkerKind::Image,
-            }],
-            "expected exactly one absolute-path image attachment, got: {}",
-            result.output
-        );
+        assert_eq!(std::fs::read(snapshot_of(&result)).unwrap(), MINIMAL_PNG);
         assert!(!result.output.contains("[IMAGE:"));
         assert!(
             result.output.contains(&marker_path),
             "the File: line must keep the absolute path: {}",
             result.output
         );
+    }
+
+    /// The picture the model was shown stays what it was when the file at the
+    /// same path changes.
+    #[tokio::test]
+    async fn a_changed_file_leaves_the_earlier_result_on_its_own_copy() {
+        let workspace = TempDir::new().unwrap();
+        let path = workspace.path().join("chart.png");
+        let tool = ImageInfoTool::new(workspace_security(workspace.path().to_path_buf()));
+        let look = || tool.execute(json!({"path": "chart.png"}));
+
+        std::fs::write(&path, MINIMAL_PNG).unwrap();
+        let first = snapshot_of(&look().await.unwrap());
+        assert_eq!(snapshot_of(&look().await.unwrap()), first);
+
+        let mut changed = MINIMAL_PNG.to_vec();
+        changed.push(0);
+        std::fs::write(&path, &changed).unwrap();
+        let second = snapshot_of(&look().await.unwrap());
+
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(first).unwrap(), MINIMAL_PNG);
+        assert_eq!(std::fs::read(second).unwrap(), changed);
+    }
+
+    #[tokio::test]
+    async fn a_file_no_model_can_be_sent_has_no_attachment() {
+        let workspace = TempDir::new().unwrap();
+        std::fs::write(workspace.path().join("a.bmp"), b"BM\0\0").unwrap();
+        let tool = ImageInfoTool::new(workspace_security(workspace.path().to_path_buf()));
+
+        let result = tool.execute(json!({"path": "a.bmp"})).await.unwrap();
+
+        assert!(result.success);
+        assert!(result.output.attachments().is_empty());
+        assert!(result.output.contains("The picture is not shown"));
     }
 
     #[tokio::test]
@@ -662,21 +757,13 @@ mod tests {
         );
         assert!(result.output.contains("Format: png"));
         // Regression for a workspace-relative path: the attachment must still
-        // carry the canonical absolute path. Before the fix the tool echoed
+        // carry an absolute path. Before the fix the tool echoed
         // the relative input, which the promoter (anchored on a leading `/`)
         // silently dropped, so the image never reached the model.
-        let marker_path = expected_marker_path(&png_path).await;
-        assert_eq!(
-            result.output.attachments(),
-            &[RenderedMarker {
-                target: marker_path.clone(),
-                kind: MarkerKind::Image,
-            }],
-            "expected absolute-path image attachment, got: {}",
-            result.output
-        );
+        let snapshot = snapshot_of(&result);
+        assert_eq!(std::fs::read(&snapshot).unwrap(), MINIMAL_PNG);
         assert!(
-            Path::new(&marker_path).is_absolute(),
+            snapshot.is_absolute(),
             "attachment target must be absolute so the multimodal pipeline can load it"
         );
     }
@@ -773,7 +860,7 @@ mod tests {
     #[tokio::test]
     async fn declares_absolute_path_image_attachment() {
         // The image must be exposed to vision models via an attachment
-        // carrying the canonical absolute path, regardless of how the caller
+        // naming its copy by an absolute path, regardless of how the caller
         // spelled the input path
         let dir = TempDir::new().unwrap();
         let png_path = dir.path().join("marker.png");
@@ -786,16 +873,9 @@ mod tests {
             .unwrap();
 
         assert!(result.success);
-        let marker_path = expected_marker_path(&png_path).await;
-        assert_eq!(
-            result.output.attachments(),
-            &[RenderedMarker {
-                target: marker_path,
-                kind: MarkerKind::Image,
-            }],
-            "expected absolute-path image attachment, got: {}",
-            result.output
-        );
+        let snapshot = snapshot_of(&result);
+        assert!(snapshot.is_absolute());
+        assert_eq!(std::fs::read(snapshot).unwrap(), MINIMAL_PNG);
         assert!(!result.output.contains("[IMAGE:"));
         // No bare base64 blob should leak into the text output anymore.
         assert!(!result.output.contains("base64,"));

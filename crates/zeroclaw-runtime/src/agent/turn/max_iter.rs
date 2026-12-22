@@ -566,6 +566,7 @@ pub(crate) async fn finish_after_max_iterations(
             .iter()
             .map(|call| super::results_collect::ToolRoundResult {
                 tool_call_id: Some(call.id.clone()),
+                tool_name: call.name.clone(),
                 output: TOOL_CALL_NOT_RUN_AT_CAP.to_string(),
                 attachments: Vec::new(),
             })
@@ -581,6 +582,7 @@ pub(crate) async fn finish_after_max_iterations(
             &not_run,
             "",
             true,
+            super::history_append::ToolImageView::default(),
         );
         // The turn still ends on an assistant message, as every turn does.
         history.push(ChatMessage::assistant(stop_reason.clone()));

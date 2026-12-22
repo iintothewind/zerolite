@@ -957,6 +957,7 @@ cli-config-capped-reason-pairing-code-ttl = 配对码最长可在 600 秒（10 �
 cli-config-retired-reason-nevis = Nevis IAM 集成已移除；请改为配置 `[oidc.<alias>]` 以及 `[users]` 和 `[permission_profiles]`
 cli-config-retired-reason-agent-tunable = 不再读取写在代理中的运行时调优项；运行时配置文件具有决定权，因此请在该代理的 `[runtime_profiles.<profile>]` 中设置此键
 cli-config-retired-reason-summary-model = 已弃用的裸模型 ID 没有提供商标识，且从未被读取；它已由 `summary_provider` 取代（上下文压缩本身目前尚未在运行时中实现）
+cli-config-retired-reason-multimodal-max-images = 图片数量上限已移除；图片会在上下文裁剪时随消息一起移出对话
 cli-config-retired-reason-node-transport = 旧版 HMAC 节点传输已移除
 cli-config-retired-reason-wati = WATI 支持已移除；请使用 Cloud API 或 WhatsApp Web 迁移到 `[channels.whatsapp.<alias>]`，然后吊销不再使用的 WATI API 令牌
 cli-config-retired-reason-irc = 内置 IRC 频道已迁移为 `irc` 插件；请运行 `zeroclaw plugin install irc` 和 `zeroclaw plugin bind irc --channel-alias <alias>`，重新设置其配置和密码，并在智能体频道和对等组中将 `irc.<alias>` 替换为 `plugin.<alias>`

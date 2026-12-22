@@ -2509,7 +2509,7 @@ mod tests {
     #[tokio::test]
     async fn failed_tool_credential_is_scrubbed_in_provider_history() {
         use crate::agent::loop_detector::{LoopDetector, LoopDetectorConfig};
-        use crate::agent::turn::history_append::append_tool_round_to_history;
+        use crate::agent::turn::history_append::{ToolImageView, append_tool_round_to_history};
         use crate::agent::turn::results_collect::ToolRoundResult;
         use crate::agent::turn::results_collect::collect_tool_results;
         use std::collections::HashSet;
@@ -2597,6 +2597,7 @@ mod tests {
             &collected.individual_results,
             &collected.tool_results,
             true,
+            ToolImageView::default(),
         );
         assert!(
             native_history.iter().all(|m| !m.content.contains(secret)),
@@ -2611,6 +2612,7 @@ mod tests {
 
         let prompt_results = vec![ToolRoundResult {
             tool_call_id: None,
+            tool_name: "shell".to_string(),
             output: collected.individual_results[0].output.clone(),
             attachments: Vec::new(),
         }];
@@ -2622,6 +2624,7 @@ mod tests {
             &prompt_results,
             &collected.tool_results,
             false,
+            ToolImageView::default(),
         );
         assert!(
             prompt_history.iter().all(|m| !m.content.contains(secret)),

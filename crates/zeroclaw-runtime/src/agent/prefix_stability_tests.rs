@@ -883,6 +883,41 @@ async fn an_agent_that_resumes_the_conversation_extends_its_last_request() {
     assert_extends(last, after.first().unwrap());
 }
 
+/// A durable store keeps a result's text and not the picture it declared. An
+/// agent restored from it takes the picture back from the in-memory context.
+#[tokio::test]
+async fn an_agent_restored_from_the_store_takes_the_pictures_back() {
+    let mut fx = fixture(facts(), vec![tool_call("call-1"), text("one")]);
+    fx.agent.turn("where do we deploy").await.unwrap();
+    let declare = |history: &mut [ConversationMessage], pictures: &[&str]| {
+        for message in history {
+            if let ConversationMessage::ToolResults(results) = message {
+                results[0].attachments = pictures
+                    .iter()
+                    .map(|target| zeroclaw_api::media::RenderedMarker {
+                        target: target.to_string(),
+                        kind: zeroclaw_api::media::MarkerKind::Image,
+                    })
+                    .collect();
+            }
+        }
+    };
+    let mut snapshot = fx.agent.conversation_snapshot();
+    declare(&mut snapshot.history, &["/tmp/copy.png"]);
+    let mut stored = snapshot.history.clone();
+    declare(&mut stored, &[]);
+
+    let mut next = fixture(facts(), Vec::new());
+    next.agent.seed_conversation_history(stored);
+    assert!(next.agent.adopt_conversation_context(&snapshot));
+
+    assert_eq!(next.agent.memory_overlay().len(), 1);
+    assert_eq!(
+        serde_json::to_value(&next.agent.history[1..]).unwrap(),
+        serde_json::to_value(&snapshot.history[1..]).unwrap()
+    );
+}
+
 /// Resuming replaces what the agent held, and the system prompt is the
 /// resuming agent's own: a snapshot's system message is never taken over,
 /// and a snapshot without one resumes the same way.
@@ -1305,9 +1340,7 @@ async fn a_summary_answered_with_a_tool_call_ends_the_turn_without_another_reque
 }
 
 /// A picture a tool produced reaches the model as a path in the result
-/// text, never as pixels: pixels in a tool result were taken out again by
-/// the image cap or at the end of the turn, which rewrote a message the
-/// provider had cached (seen live: prefix kept 7 of 29, then 26 of 92).
+/// text, never as pixels, unless the model asks `image_info` to show it.
 #[tokio::test]
 async fn a_tool_picture_is_a_path_in_every_request() {
     let temp = tempfile::tempdir().unwrap();
@@ -1358,6 +1391,60 @@ async fn a_tool_picture_is_a_path_in_every_request() {
             .any(|message| message.role == "tool" && message.content.contains("shot.png")),
         "the result names the file"
     );
+    for index in 1..requests.len() {
+        assert_extends(&requests[index - 1], &requests[index]);
+    }
+}
+
+/// What `image_info` showed stays in the result that showed it: every later
+/// request, over any number of pictures and turns, sends it again as it was,
+/// also after the file at that path changed.
+#[tokio::test]
+async fn a_picture_the_model_looked_at_stays_in_every_later_request() {
+    const TURNS: usize = 6;
+    let temp = tempfile::tempdir().unwrap();
+    let picture = temp.path().join("chart.png");
+
+    let mut responses = Vec::new();
+    for turn in 0..TURNS {
+        let mut call = tool_call(&format!("look-{turn}"));
+        call.tool_calls[0].name = "image_info".into();
+        call.tool_calls[0].arguments = r#"{"path":"chart.png"}"#.into();
+        responses.push(call);
+        responses.push(text(&format!("seen {turn}")));
+    }
+    let mut fx = fixture_with(
+        Arc::new(KeywordMemory::default()),
+        responses,
+        Tools::Wire,
+        zeroclaw_config::schema::ResolvedRuntime::default(),
+    );
+    let security = Arc::new(zeroclaw_config::policy::SecurityPolicy {
+        workspace_dir: temp.path().to_path_buf(),
+        ..Default::default()
+    });
+    fx.agent.tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+        crate::tools::ImageInfoTool::new(security),
+    )]);
+
+    for turn in 0..TURNS {
+        // Another picture at the same path: bytes after the end of a PNG are
+        // not part of the image, but the file is a different one.
+        let mut bytes = ONE_PIXEL_PNG.to_vec();
+        bytes.resize(bytes.len() + turn, 0);
+        std::fs::write(&picture, bytes).unwrap();
+        streamed(&mut fx.agent, &format!("look at chart {turn}")).await;
+    }
+
+    let requests = fx.requests.lock();
+    assert_eq!(requests.len(), 2 * TURNS);
+    for (index, request) in requests.iter().enumerate() {
+        let shown = request
+            .iter()
+            .filter(|message| message.role == "tool" && message.content.contains("data:image"))
+            .count();
+        assert_eq!(shown, index.div_ceil(2), "request {index}");
+    }
     for index in 1..requests.len() {
         assert_extends(&requests[index - 1], &requests[index]);
     }

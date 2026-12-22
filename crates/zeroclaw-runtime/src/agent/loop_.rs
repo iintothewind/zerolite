@@ -4168,7 +4168,7 @@ async fn process_message_inner(
                 "Configure default model, scenario routing, and delegate agents.",
             ),
             ("screenshot", "Capture a screenshot."),
-            ("image_info", "Read image metadata."),
+            ("image_info", "Look at an image file."),
         ];
         if matches!(
             eff_prompt_injection_mode,
@@ -7232,7 +7232,6 @@ mod tests {
             crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
         let observer = NoopObserver;
         let multimodal = zeroclaw_config::schema::MultimodalConfig {
-            max_images: 4,
             max_image_size_mb: 1,
             allow_remote_fetch: false,
             ..Default::default()

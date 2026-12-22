@@ -1977,10 +1977,11 @@ impl Agent {
     }
 
     /// Take from `snapshot` what no store keeps, when this agent's history
-    /// is the snapshot's: the recalled-memory preambles, the loaded tools
-    /// and the usage anchor. `false`, and nothing taken, when the two
-    /// histories differ in any message after the system prompt. The history
-    /// itself, and its breadcrumb flag, stay as they are.
+    /// is the snapshot's: the recalled-memory preambles, the pictures its tool
+    /// results declared, the loaded tools and the usage anchor. `false`, and
+    /// nothing taken, when the two histories differ in any message after the
+    /// system prompt. The rest of the history, and its breadcrumb flag, stay
+    /// as they are.
     ///
     /// This is how a session restored from its durable store gets back what
     /// its last request carried, with the store, not the snapshot, deciding
@@ -1990,7 +1991,18 @@ impl Agent {
         snapshot: &crate::agent::conversation_context::ConversationSnapshot,
     ) -> bool {
         let is_system = |message: &ConversationMessage| matches!(message, ConversationMessage::Chat(chat) if chat.role == "system");
-        let wire = |message: &ConversationMessage| serde_json::to_string(message).ok();
+        // A store keeps a tool result's text and not what it declared, so the
+        // declarations are left out of the comparison and taken over below.
+        let wire = |message: &ConversationMessage| match message {
+            ConversationMessage::ToolResults(results) => {
+                let mut results = results.clone();
+                for result in &mut results {
+                    result.attachments.clear();
+                }
+                serde_json::to_string(&ConversationMessage::ToolResults(results)).ok()
+            }
+            other => serde_json::to_string(other).ok(),
+        };
         let theirs: Vec<(usize, &ConversationMessage)> = snapshot
             .history
             .iter()
@@ -2011,6 +2023,17 @@ impl Agent {
             });
         if !same {
             return false;
+        }
+        for ((_, theirs), ours) in theirs.iter().zip(&ours) {
+            if let (
+                ConversationMessage::ToolResults(theirs),
+                ConversationMessage::ToolResults(ours),
+            ) = (*theirs, &mut self.history[*ours])
+            {
+                for (theirs, ours) in theirs.iter().zip(ours) {
+                    ours.attachments.clone_from(&theirs.attachments);
+                }
+            }
         }
         if let Some(search) = &self.tool_search {
             search.reload(&snapshot.loaded_tools);
@@ -5103,6 +5126,14 @@ impl Agent {
         let mut placed: Vec<Option<usize>> = vec![None; injected.len()];
         let mut replayed: Vec<ConversationMessage> = Vec::with_capacity(loop_messages.len());
         let mut tool_names = std::collections::HashMap::<String, String>::new();
+        // ZeroLite (prompt-cache-prefix R9): a result keeps what its tool
+        // declared beside the text, so the next request sends the result as
+        // this turn sent it.
+        let declared_attachments = |carrier: &str| {
+            zeroclaw_api::tool_carrier::parse_native_tool_carrier(carrier)
+                .map(|parts| parts.attachments)
+                .unwrap_or_default()
+        };
         let push_tool_results = |replayed: &mut Vec<ConversationMessage>,
                                  results: Vec<ToolResultMessage>| {
             if let Some(ConversationMessage::ToolResults(previous)) = replayed.last_mut() {
@@ -5165,6 +5196,7 @@ impl Agent {
                         .into_iter()
                         .filter_map(|v| {
                             Some(ToolResultMessage {
+                                attachments: declared_attachments(&v.to_string()),
                                 tool_call_id: v.get("tool_call_id")?.as_str()?.to_string(),
                                 content: v
                                     .get("content")
@@ -5185,6 +5217,7 @@ impl Agent {
                 }
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.content) {
                     let result = ToolResultMessage {
+                        attachments: declared_attachments(&msg.content),
                         tool_call_id: v
                             .get("tool_call_id")
                             .and_then(|id| id.as_str())
@@ -6890,10 +6923,8 @@ pub fn config_switch_provider(
 /// Dotted aliases resolve their entry through `provider_runtime_options_for_alias`;
 /// a bare family reference has no entry, and must take the config-owned
 /// `[multimodal]` policy through `provider_runtime_options_for_bare_family`
-/// rather than `ModelProviderRuntimeOptions::default()`. The default embeds
-/// `max_images = 4` / `max_image_size_mb = 5`, so a bare-family switch built
-/// on defaults would re-normalize already-prepared history under narrower
-/// caps than the operator configured and silently drop images.
+/// rather than `ModelProviderRuntimeOptions::default()`, which would apply the
+/// default image policy instead of the one the operator configured.
 ///
 /// A free function so a regression can pin the switch path's options
 /// directly — the rebuilt provider box is opaque to the runtime's tests.
@@ -15901,6 +15932,7 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                attachments: Vec::new(),
                 tool_call_id: "tc-1".into(),
                 content: "ok".into(),
                 tool_name: String::new(),
@@ -15970,6 +16002,7 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                attachments: Vec::new(),
                 tool_call_id: "seed-call".into(),
                 content: "result".into(),
                 tool_name: "echo".into(),
@@ -17010,6 +17043,7 @@ mod tests {
         agent
             .history
             .push(ConversationMessage::ToolResults(vec![ToolResultMessage {
+                attachments: Vec::new(),
                 tool_call_id,
                 content: format!("result {index}"),
                 tool_name: "mock".into(),
@@ -25631,24 +25665,17 @@ model_provider = "custom.only"
     fn model_switch_options_carry_the_configured_policy_for_bare_families() {
         // A live switch to a bare family rebuilds the provider from the
         // config. Building it on `ModelProviderRuntimeOptions::default()`
-        // reset the provider boundary to `max_images = 4` /
-        // `max_image_size_mb = 5`, so a request the operator had configured
-        // for 8 images was re-trimmed to 4 after the switch. The switch path
-        // must resolve the config-owned policy for bare families, the same
-        // way dotted aliases resolve theirs.
+        // reset the provider boundary to the default image policy. The switch
+        // path must resolve the config-owned policy for bare families, the
+        // same way dotted aliases resolve theirs.
         let mut config = zeroclaw_config::schema::Config::default();
-        config.multimodal.max_images = 8;
         config.multimodal.max_image_size_mb = 10;
 
         let options = switch_runtime_options(&config, "ollama");
 
         assert_eq!(
-            options.multimodal.max_images, 8,
-            "a bare-family switch must carry the configured max_images, not the default 4"
-        );
-        assert_eq!(
             options.multimodal.max_image_size_mb, 10,
-            "a bare-family switch must carry the configured max_image_size_mb, not the default 5"
+            "a bare-family switch must carry the configured max_image_size_mb, not the default"
         );
     }
 

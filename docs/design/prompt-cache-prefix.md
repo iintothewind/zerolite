@@ -99,26 +99,56 @@
   saying it was not run, and the turn ends on the stop notice, so the next
   turn extends this request too and the model can see what it still has to
   do.
-- **R9 — An image a tool produced is a path in its result, never pixels.**
-  A screenshot, a generated image or an MCP image is written into the result
-  text as `Image file: <path> (…call inspect_image…)` when the tool round is
-  appended (`turn/history_append.rs`); it is not declared on the carrier, so
-  image preparation never loads it. The model looks at such an image with
-  `inspect_image(path, question)`, which sends the image and the question in
-  a request of their own (no tools, no conversation) and returns text. That
-  request goes to the agent's own model when it accepts images, else to
-  `[multimodal] vision_model_provider`; with neither, the tool tells the
-  model to ask the user and accepts the answer as `model_provider`.
-  Why: pixels in a tool result were taken out again later, by the per-request
-  image cap (every few screenshots) or when the turn ended, and each removal
-  rewrote a message the provider had cached (seen live: prefix kept 7 of 29,
-  26 of 92, 63 of 137). A path never changes. The cost is that the model
-  reads an answer about the image instead of seeing it. Images the user
-  attaches stay inline: they are few and sit at the start of their turn. A
-  tool image is never counted by the image cap, because it is not declared
-  on the result carrier; the cap's scan of tool-result carriers still
-  applies to older histories that declared one. The declaration a tool
-  makes is unchanged, so channel delivery of produced images is unaffected.
+- **R9 — An image enters the conversation once and stays; nothing counts
+  images.** `image_info(path)` puts the picture into the conversation: the
+  serving model sees the pixels in that tool result, appended at the end,
+  and every later request sends the same result again
+  (`ToolResultMessage.attachments` keeps the declaration for the replay). It
+  names a copy of the file, stored under a content hash in the agent's temp
+  directory, so a later change of the file at that path does not change the
+  history. The copies are not cleaned up. An image any other tool produces
+  (screenshot, canvas, generated or MCP image) is written into the result
+  text as `Image file: <path> (…call image_info…)` when the round is
+  appended (`turn/history_append.rs`), and the model looks when it needs to.
+  The hint names `inspect_image` when `image_info` is excluded or the model
+  has no vision, and no tool when neither is available. The declaration a
+  tool makes is unchanged, so channel delivery of produced images is
+  unaffected.
+  There is no limit on the number of images. An image is charged 1,600
+  tokens in the context estimate and leaves with its message: by the context
+  trim or `/shake`. The former `[multimodal] max_images` took the oldest
+  images out of messages the provider had cached (seen live: prefix kept 7
+  of 29, 26 of 92, 63 of 137); it is a retired key, dropped when a config is
+  loaded. Tool images were also taken out when their turn ended; they are
+  not any more. `max_image_turns` (default 0, off) still removes old user
+  images for whoever sets it, at one cache miss each time.
+  A model without vision gets the metadata and a line saying the picture is
+  not shown; a tool image never moves a turn to the vision route.
+  Limits: the declaration lives in the in-memory context only. An agent
+  rebuilt in the same process takes it back from there
+  (`adopt_conversation_context`); after a process restart the stored result
+  is text and the model looks again. A turn the provider refused loses its
+  tool pictures like its uploads (`turn/media_degrade.rs`).
+  Every request uploads every image it holds, and a provider's own limit on
+  image count or request size is not handled. One request decodes at most
+  256 MiB of images it has not validated before (`ValidatedImages` in
+  `multimodal.rs` remembers up to 4,096 validated ones per process); past
+  that the oldest are skipped. An image validated earlier is not charged
+  again, so a long conversation does not reach the limit by growing. It can
+  still be reached when many large images arrive in one request, or when a
+  new process replays a history that holds many.
+- **R10 — `inspect_image` asks about an image without holding it.**
+  `inspect_image(path, question)` sends the image and the question in a
+  request of their own (no tools, no conversation) and returns text. It
+  takes no room in the conversation, at the price that the model reads an
+  answer instead of seeing the picture, which proved less accurate than
+  `image_info` (owner decision 2026-12-21: `image_info` is the default). Both
+  tools are registered; `excluded_tools` in the agent's risk profile picks
+  one. The request goes to the agent's own model when it accepts images,
+  else to `[multimodal] vision_model_provider`; with neither, the tool tells
+  the model to call `ask_user` with one choice per configured model that
+  declares vision and a last choice to type another one, and accepts the
+  answer (`family.alias` or a configured model name) as `model_provider`.
   Known limit: the request is independent in what it sends, not in where it
   runs. When it goes to the same single-slot backend as the conversation
   (a local engine with one KV slot, `total_slots: 1` on `/props`), the
@@ -173,7 +203,7 @@
 | 5 | A channel turn's request is rebuilt from the transcript cache | It continues the rows the conversation was last sent while the transcript still ends with them | R6 |
 | 6 | The interactive CLI passes no memory state between turns and saves the history as sent | One memory state per session; the session file holds no preamble | R7 |
 | 7 | The summary request after the round cap carries no tool definitions | It carries the turn's tool definitions; a reply that is only tool calls ends the turn, the calls answered as not run | R8 |
-| 8 | A tool's image attachment is declared on the result carrier and sent as pixels for the turn that produced it | It is written into the result text as a path and looked at with `inspect_image` | R9 |
+| 8 | A tool's image attachment is sent as pixels for the turn that produced it and stripped afterwards; `[multimodal] max_images` evicts the oldest images | Only `image_info` shows pixels, and they stay in every later request; other tools' images are paths; no image count limit | R9 |
 
 ## Merge notes
 
@@ -218,6 +248,13 @@
   `prefix_kept < prev_messages_count`: a changed system prompt, a turn on
   another route, two turns of one conversation that overlap, the turn after
   an inline image, a process restart.
+- **Tests that pin R9:** `agent/prefix_stability_tests.rs`
+  (`a_picture_the_model_looked_at_stays_in_every_later_request`,
+  `a_tool_picture_is_a_path_in_every_request`), the unit tests of
+  `turn/history_append.rs`, `image_info.rs`
+  `a_changed_file_leaves_the_earlier_result_on_its_own_copy`, and
+  `multimodal.rs` `images_over_many_turns_never_change_an_earlier_message`,
+  `images_already_validated_do_not_use_the_decode_budget`.
 - **Tests that pin R4/R5:** `agent/prefix_stability_tests.rs` (a request
   extends the previous one through recall, trim, `/shake`, prompt-mode
   tools and a resumed agent); gateway `a_new_socket_on_the_conversation_extends_the_last_request`,

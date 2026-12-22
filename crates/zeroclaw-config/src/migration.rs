@@ -181,6 +181,13 @@ pub const RETIRED_KEYS: &[RetiredKey] = &[
                  currently implemented in the runtime)",
         reason_id: "cli-config-retired-reason-summary-model",
     },
+    RetiredKey {
+        retired_in: 4,
+        path: &["multimodal", "max_images"],
+        reason: "the image count limit was removed; images leave the conversation when its \
+                 context is trimmed",
+        reason_id: "cli-config-retired-reason-multimodal-max-images",
+    },
     // Retired before V4 and until now handled outside this table: the
     // migration chain stripped `[node_transport]` silently after every step
     // from V2 on, and load only warned about WATI sections. Under V4 they
@@ -6046,6 +6053,15 @@ client_secret = "plaintext-nevis-secret"
     }
 
     #[test]
+    fn a_config_with_the_retired_image_count_limit_still_loads() {
+        let config: crate::schema::Config = migrate_to_current(
+            "schema_version = 4\n[multimodal]\nmax_images = 16\nmax_image_size_mb = 7\n",
+        )
+        .unwrap();
+        assert_eq!(config.multimodal.max_image_size_mb, 7);
+    }
+
+    #[test]
     fn a_retired_key_in_a_current_config_is_dropped_with_a_notice() {
         let raw = format!(
             "schema_version = {CURRENT_SCHEMA_VERSION}\n\n[security]\ntrust_daemon_uid = false\n\n\
@@ -7902,6 +7918,7 @@ mention_only = false
             "gateway.pairing_dashboard.max_pending_codes",
             "[gateway.pairing_dashboard]\nmax_pending_codes = 3\n",
         ),
+        ("multimodal.max_images", "[multimodal]\nmax_images = 16\n"),
     ];
 
     /// A key retired at V4, in a file with nothing else to decide by, means
