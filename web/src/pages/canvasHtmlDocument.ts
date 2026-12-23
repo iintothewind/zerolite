@@ -1,10 +1,13 @@
 import {
+  areaCrop,
+  capturedArea,
   createPngWriter,
   exportXhtmlPng,
   findContentBox,
   measureDocument,
   rasterizeXhtml,
   serializeDocument,
+  type CapturedArea,
 } from './canvasRaster.ts';
 import { readFrameGeometry } from './canvasSelection.logic.ts';
 
@@ -34,6 +37,8 @@ export type CanvasBridgeOp =
       maxHeight: number;
       minLongEdge?: number;
       maxScale?: number;
+      /** Without `crop`: trim to the drawn content, keeping this margin (CSS px). */
+      margin: number;
     }
   | { op: 'export'; scale: number; maxScale: number; minLongEdge: number; margin: number; maxHeight: number }
   | { op: 'geometry' }
@@ -49,12 +54,20 @@ export interface CanvasBridgeReply {
   id: string;
   /** Absent on progress messages, which come before the answer. */
   ok?: boolean;
-  /** `eval` / `capture`: a string; `export`: a {@link CanvasExportValue};
+  /** `eval`: a string; `capture`: a {@link CanvasCaptureValue};
+   *  `export`: a {@link CanvasExportValue};
    *  `geometry`: a `FrameGeometry`. */
   value?: unknown;
   error?: string;
   /** `export` only: tiles done, tiles in all. */
   progress?: [number, number];
+}
+
+/** What a `capture` answers with. */
+export interface CanvasCaptureValue {
+  dataUrl: string;
+  /** The part of the page shown, when the request named no `crop`. */
+  area?: CapturedArea;
 }
 
 /** What an `export` answers with. */
@@ -72,7 +85,8 @@ export interface CanvasExportValue {
 //             frame CSP allows inline scripts but not eval()), first as an
 //             expression, then as a function body, and replies with the
 //             JSON-serialized value;
-//   capture — rasterizes the live document into a bounded JPEG;
+//   capture — rasterizes the live document into a bounded JPEG: the area
+//             asked for, else the drawn part of the page (findContentBox);
 //   export  — draws the drawn part of the page (findContentBox) into one
 //             full-resolution PNG, posting progress messages before the
 //             answer (see canvasRaster.ts);
@@ -84,6 +98,8 @@ const bridgeSource = `(function () {
   var measure = ${measureDocument.toString()};
   var exportPng = ${exportXhtmlPng.toString()};
   var findBox = ${findContentBox.toString()};
+  var toArea = ${capturedArea.toString()};
+  var cropOf = ${areaCrop.toString()};
   var pngWriter = ${createPngWriter.toString()};
   var geometry = ${readFrameGeometry.toString()};
   var results = (window.__zcEvalResults = {});
@@ -134,12 +150,15 @@ const bridgeSource = `(function () {
     var width = Math.max(de.clientWidth, window.innerWidth || 0);
     var height = Math.min(Math.max(de.scrollHeight, window.innerHeight || 0), m.maxHeight);
     if (m.crop && m.crop.y >= height) throw new Error('the region starts below the page (' + Math.round(height) + ' CSS px tall)');
-    var out = await rasterize(serializeDocument(document), {
-      width: width, height: height, crop: m.crop, background: background(),
+    var xhtml = serializeDocument(document);
+    var fill = background();
+    var area = m.crop ? undefined : toArea(await findBox(xhtml, { width: width, height: height }, m.margin, fill), width, height);
+    var out = await rasterize(xhtml, {
+      width: width, height: height, crop: m.crop || cropOf(area), background: fill,
       maxEdge: m.maxEdge, maxBytes: m.maxBytes, pixelRatio: window.devicePixelRatio || 1,
       minLongEdge: m.minLongEdge, maxScale: m.maxScale
     });
-    return out.dataUrl;
+    return { dataUrl: out.dataUrl, area: area };
   }
   async function exportPage(m, onProgress) {
     var extent = measure(document, m.maxHeight);

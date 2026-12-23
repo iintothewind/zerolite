@@ -4,7 +4,7 @@
 // document into XHTML, and that XHTML is drawn through an SVG <foreignObject>
 // onto a <canvas>:
 //   - `rasterizeXhtml` makes the size-bounded JPEG the agent's `screenshot`
-//     takes, of the page or of one region of it;
+//     takes, of the drawn part of the page or of one region of it;
 //   - `exportXhtmlPng` makes the user's full-page export: every tile drawn at
 //     `scale`, streamed through `createPngWriter` into one PNG, so the result
 //     is not bound by the browser's canvas size limit.
@@ -108,6 +108,14 @@ export interface ContentBox {
   y: number;
   width: number;
   height: number;
+}
+
+/** The part of the page a whole-frame screenshot shows, page CSS px. */
+export interface CapturedArea {
+  /** `[x, y, width, height]`, as a screenshot `region`. */
+  region: [number, number, number, number];
+  /** `[width, height]` of the page it was cut from. */
+  page: [number, number];
 }
 
 /** Decoded byte size of a base64 data URI. */
@@ -243,6 +251,18 @@ export async function findContentBox(
   const x1 = Math.min(W, Math.ceil((maxX + 1) / s + margin));
   const y1 = Math.min(H, Math.ceil((maxY + 1) / s + margin));
   return { x: x0, y: y0, width: Math.max(1, x1 - x0), height: Math.max(1, y1 - y0) };
+}
+
+/** `box` (from `findContentBox`) as a captured area; the whole page without one. */
+export function capturedArea(box: ContentBox | null, width: number, height: number): CapturedArea {
+  const w = Math.max(1, Math.round(width));
+  const h = Math.max(1, Math.round(height));
+  return { region: box ? [box.x, box.y, box.width, box.height] : [0, 0, w, h], page: [w, h] };
+}
+
+/** The crop that draws a captured area. */
+export function areaCrop(area: CapturedArea): RasterCrop {
+  return { x: area.region[0], y: area.region[1], w: area.region[2], h: area.region[3] };
 }
 
 /**

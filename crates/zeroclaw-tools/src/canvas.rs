@@ -193,6 +193,17 @@ pub enum CanvasEvent {
     },
 }
 
+/// What a whole-frame screenshot covers: the viewer trims the blank page around
+/// the drawn content, so the agent needs the box to map the image back to the
+/// page. Page CSS px, the same numbers `region` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct CapturedArea {
+    /// Captured box, `[x, y, width, height]`.
+    pub region: [u32; 4],
+    /// The page it was cut from, `[width, height]`.
+    pub page: [u32; 2],
+}
+
 /// A validated screenshot returned by a viewer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanvasImage {
@@ -204,6 +215,8 @@ pub struct CanvasImage {
     pub width: u32,
     /// Pixel height read from the image header.
     pub height: u32,
+    /// The part of the page it shows, when the viewer chose it.
+    pub area: Option<CapturedArea>,
 }
 
 /// A viewer's successful answer to a control request.
@@ -529,6 +542,7 @@ pub fn decode_screenshot(payload: &str) -> Result<CanvasImage, String> {
         format: if format == "png" { "png" } else { "jpeg" },
         width,
         height,
+        area: None,
     })
 }
 
@@ -1094,6 +1108,18 @@ impl CanvasStore {
         payload: Option<String>,
         error: Option<String>,
     ) -> Result<(), ResolveError> {
+        self.resolve_with_area(canvas_id, request_id, payload, error, None)
+    }
+
+    /// [`Self::resolve`] with the part of the page a screenshot shows.
+    pub fn resolve_with_area(
+        &self,
+        canvas_id: &str,
+        request_id: &str,
+        payload: Option<String>,
+        error: Option<String>,
+        area: Option<CapturedArea>,
+    ) -> Result<(), ResolveError> {
         let kind = {
             let pending = self.pending.lock();
             match pending.get(request_id) {
@@ -1114,9 +1140,14 @@ impl CanvasStore {
                     let payload = payload.ok_or_else(|| {
                         ResolveError::Invalid("screenshot answer has no payload".into())
                     })?;
-                    Ok(CanvasResponse::Image(
-                        decode_screenshot(&payload).map_err(ResolveError::Invalid)?,
-                    ))
+                    if area.is_some_and(|a| a.region[2] == 0 || a.region[3] == 0) {
+                        return Err(ResolveError::Invalid(
+                            "screenshot area has no width or height".into(),
+                        ));
+                    }
+                    let mut image = decode_screenshot(&payload).map_err(ResolveError::Invalid)?;
+                    image.area = area;
+                    Ok(CanvasResponse::Image(image))
                 }
             }
         };
@@ -1714,7 +1745,16 @@ impl CanvasTool {
                     .collect::<Vec<_>>()
                     .join(",")
             ),
-            None => format!("canvas '{canvas_id}' as the user sees it"),
+            None => match image.area {
+                Some(CapturedArea {
+                    region: [x, y, w, h],
+                    page: [pw, ph],
+                }) if [x, y, w, h] != [0, 0, pw, ph] => format!(
+                    "canvas '{canvas_id}' trimmed to its drawn content, region {x},{y},{w},{h} \
+                     (page CSS px x,y,width,height) of the {pw}x{ph} page"
+                ),
+                _ => format!("canvas '{canvas_id}' as the user sees it"),
+            },
         };
         success(format!(
             "Captured {what}, current frame {captured}: {}x{} {}, {} bytes, saved to {target}",
@@ -1766,7 +1806,7 @@ impl Tool for CanvasTool {
          source; then update edits it; the whole frame_id or a prefix of it, canvas_id may be \
          omitted), list (all canvases and whether a window shows them), clear, eval (run JavaScript inside \
          the live html frame and get its JSON result; timeout_secs), screenshot (capture the \
-         current frame as rendered in the user's browser and see it as an image; \
+         current frame as rendered in the user's browser and see it as an image, trimmed to what is drawn; \
          region=[x,y,width,height] in page CSS px captures only that area, enlarged when small: use it to read what the user \
          selected, whose message gives each box's page numbers, before answering about it). Images: in html/svg \
          just write <img src=\"/local/path.jpg\"> or <img src=\"https://...\"> (SVG <image href> \
@@ -1850,7 +1890,7 @@ impl Tool for CanvasTool {
                     "type": "array",
                     "description": "For screenshot: capture only this area, [x, y, width, height] in page \
                         CSS px from the page's top-left (the 'page' numbers of a Canvas selection). \
-                        Omit for the whole canvas.",
+                        Omit for everything drawn on the canvas, without the blank page around it.",
                     "items": {"type": "number"},
                     "minItems": 4,
                     "maxItems": 4
@@ -2647,6 +2687,84 @@ mod tests {
             "{}",
             result.output.as_str()
         );
+    }
+
+    #[tokio::test]
+    async fn canvas_tool_screenshot_says_which_part_of_the_page_it_shows() {
+        let shot = |area: Option<CapturedArea>| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let store = CanvasStore::new();
+            store.render("test", "html", "<p>x</p>");
+            let mut rx = store.subscribe("test").unwrap();
+            let answering = store.clone();
+            let viewer = zeroclaw_spawn::spawn!(async move {
+                let CanvasEvent::Control(control) = rx.recv().await.unwrap() else {
+                    panic!("expected a control event");
+                };
+                answering.resolve_with_area(
+                    "test",
+                    &control.request_id,
+                    Some(png_data_uri(TINY_PNG)),
+                    None,
+                    area,
+                )
+            });
+            let tool = CanvasTool::new(store).with_screenshot_dir(dir.path().join("shots"));
+            let result = tool
+                .execute(json!({"action": "screenshot", "canvas_id": "test"}))
+                .await
+                .unwrap();
+            assert_eq!(viewer.await.unwrap(), Ok(()));
+            result.output.as_str().to_string()
+        };
+        let trimmed = shot(Some(CapturedArea {
+            region: [307, 484, 632, 632],
+            page: [1246, 1600],
+        }))
+        .await;
+        assert!(
+            trimmed.contains(
+                "trimmed to its drawn content, region 307,484,632,632 \
+                 (page CSS px x,y,width,height) of the 1246x1600 page"
+            ),
+            "{trimmed}"
+        );
+        // Nothing trimmed, or a dashboard that does not report the area.
+        let whole = shot(Some(CapturedArea {
+            region: [0, 0, 1246, 1600],
+            page: [1246, 1600],
+        }))
+        .await;
+        assert!(whole.contains("as the user sees it"), "{whole}");
+        assert!(shot(None).await.contains("as the user sees it"));
+    }
+
+    #[test]
+    fn resolve_refuses_an_empty_screenshot_area_and_keeps_waiting() {
+        let store = CanvasStore::new();
+        store.render("test", "html", "x");
+        let _rx = store.subscribe("test").unwrap();
+        let request = store
+            .request("test", CanvasRequestKind::Screenshot, None)
+            .unwrap();
+        let id = request.request_id().to_string();
+        let answer = |region| {
+            store.resolve_with_area(
+                "test",
+                &id,
+                Some(png_data_uri(TINY_PNG)),
+                None,
+                Some(CapturedArea {
+                    region,
+                    page: [100, 100],
+                }),
+            )
+        };
+        assert!(matches!(
+            answer([0, 0, 0, 10]),
+            Err(ResolveError::Invalid(_))
+        ));
+        assert_eq!(answer([0, 0, 10, 10]), Ok(()));
     }
 
     #[test]

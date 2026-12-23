@@ -13,15 +13,19 @@ import {
   type CanvasBridgeOp,
   type CanvasBridgeReply,
   type CanvasBridgeRequest,
+  type CanvasCaptureValue,
   type CanvasExportValue,
 } from './canvasHtmlDocument';
 import {
+  areaCrop,
+  capturedArea,
   createPngWriter,
   exportXhtmlPng,
   findContentBox,
   measureDocument,
   rasterizeXhtml,
   serializeDocument,
+  type CapturedArea,
 } from './canvasRaster';
 import {
   EMPTY_SELECTION,
@@ -91,9 +95,11 @@ const MAX_SCREENSHOT_BYTES = 512 * 1024;
 const MAX_CAPTURE_HEIGHT = 4000;
 /** A region screenshot may lie this far down the page (CSS px). */
 const MAX_REGION_PAGE_HEIGHT = 50000;
-/** A small region is drawn larger, up to this long edge and scale. */
+/** A small capture is drawn larger, up to this long edge and scale. */
 const REGION_MIN_LONG_EDGE = 1200;
 const REGION_MAX_SCALE = 4;
+/** Blank page kept around the content of a whole-frame screenshot, CSS px. */
+const SCREENSHOT_MARGIN = 16;
 // Used when the agent did not send its own eval timeout (older gateways).
 const EVAL_BRIDGE_TIMEOUT_MS = 10000;
 const EVAL_BRIDGE_TIMEOUT_MAX_MS = 60000;
@@ -378,19 +384,20 @@ export default function Canvas() {
   );
 
   /**
-   * Rasterize the shown frame to a JPEG data URI: as the user sees it, or only
-   * `region` ([x, y, width, height] in page CSS px, as a Canvas selection
-   * gives it), drawn larger when small.
+   * Rasterize the shown frame to a JPEG data URI: only `region` ([x, y, width,
+   * height] in page CSS px, as a Canvas selection gives it), or without one the
+   * drawn part of the page, which `area` then names. Drawn larger when small.
    */
   const captureShown = useCallback(
-    async (frame: CanvasFrame, region?: [number, number, number, number]): Promise<string> => {
+    async (frame: CanvasFrame, region?: [number, number, number, number]): Promise<CanvasCaptureValue> => {
       const crop = region ? { x: region[0], y: region[1], w: region[2], h: region[3] } : null;
-      const enlarge = region ? { minLongEdge: REGION_MIN_LONG_EDGE, maxScale: REGION_MAX_SCALE } : {};
+      const enlarge = { minLongEdge: REGION_MIN_LONG_EDGE, maxScale: REGION_MAX_SCALE };
       if (frame.content_type === 'html') {
-        return bridgeCall(
+        return bridgeCall<CanvasCaptureValue>(
           {
             op: 'capture',
             crop,
+            margin: SCREENSHOT_MARGIN,
             maxEdge: MAX_SCREENSHOT_EDGE,
             maxBytes: MAX_SCREENSHOT_BYTES,
             maxHeight: region ? MAX_REGION_PAGE_HEIGHT : MAX_CAPTURE_HEIGHT,
@@ -415,17 +422,26 @@ export default function Canvas() {
         height = Math.min(Math.max(live?.scrollHeight ?? 0, iframe.clientHeight), MAX_REGION_PAGE_HEIGHT);
         if (crop.y >= height) throw new Error(`the region starts below the page (${height} CSS px tall)`);
       }
-      const result = await rasterizeXhtml(serializeDocument(doc), {
-        width: iframe.clientWidth,
+      const width = iframe.clientWidth;
+      const xhtml = serializeDocument(doc);
+      const area = crop
+        ? undefined
+        : capturedArea(
+            await findContentBox(xhtml, { width, height }, SCREENSHOT_MARGIN, background),
+            width,
+            height,
+          );
+      const result = await rasterizeXhtml(xhtml, {
+        width,
         height,
-        crop,
+        crop: area ? areaCrop(area) : crop,
         background,
         maxEdge: MAX_SCREENSHOT_EDGE,
         maxBytes: MAX_SCREENSHOT_BYTES,
         pixelRatio: window.devicePixelRatio || 1,
         ...enlarge,
       });
-      return result.dataUrl;
+      return { dataUrl: result.dataUrl, area };
     },
     [bridgeCall],
   );
@@ -570,6 +586,7 @@ export default function Canvas() {
   const handleControl = useCallback(
     async (id: string, request: CanvasControl) => {
       let payload: string | undefined;
+      let area: CapturedArea | undefined;
       let error: string | undefined;
       const started = Date.now();
       beginAgentOp(request.kind);
@@ -589,7 +606,7 @@ export default function Canvas() {
           );
           payload = await bridgeCall({ op: 'eval', expression: request.expression ?? '' }, timeoutMs);
         } else {
-          payload = await captureShown(live, request.region);
+          ({ dataUrl: payload, area } = await captureShown(live, request.region));
         }
       } catch (err) {
         error = errorText(err);
@@ -599,7 +616,7 @@ export default function Canvas() {
       try {
         await apiFetch(`/api/canvas/${encodeURIComponent(id)}/result`, {
           method: 'POST',
-          body: JSON.stringify({ request_id: request.request_id, payload, error }),
+          body: JSON.stringify({ request_id: request.request_id, payload, error, area }),
         });
       } catch {
         // 409: another open viewer answered first. Nothing to do either way.

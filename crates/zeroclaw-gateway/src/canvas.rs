@@ -12,6 +12,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use zeroclaw_tools::canvas::CapturedArea;
 use zeroclaw_tools::canvas_archive::{ArchiveResolver, ArchiveTarget};
 
 /// Keeps each configured agent's canvas history in its workspace
@@ -59,6 +60,8 @@ pub struct CanvasResultBody {
     pub request_id: String,
     pub payload: Option<String>,
     pub error: Option<String>,
+    /// For a screenshot without a region: the part of the page it shows.
+    pub area: Option<CapturedArea>,
 }
 
 /// POST /api/canvas/:id/result — a viewer answers an eval/screenshot request.
@@ -75,10 +78,13 @@ pub async fn handle_canvas_result(
         return e.into_response();
     }
 
-    match state
-        .canvas_store
-        .resolve(&id, &body.request_id, body.payload, body.error)
-    {
+    match state.canvas_store.resolve_with_area(
+        &id,
+        &body.request_id,
+        body.payload,
+        body.error,
+        body.area,
+    ) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(zeroclaw_runtime::tools::ResolveError::NotPending) => (
             StatusCode::CONFLICT,
@@ -504,6 +510,7 @@ mod tests {
             request_id: request_id.into(),
             payload: payload.map(str::to_string),
             error: None,
+            area: None,
         }
     }
 
@@ -562,6 +569,22 @@ mod tests {
         assert_eq!(
             post_result(&state, "c", result_body(&id, Some("not-an-image"))).await,
             StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn result_body_takes_an_optional_screenshot_area() {
+        let parse = |body: serde_json::Value| serde_json::from_value::<CanvasResultBody>(body);
+        let plain = parse(serde_json::json!({"request_id": "r", "payload": "1"})).unwrap();
+        assert_eq!(plain.area, None);
+        let shot = parse(serde_json::json!({"request_id": "r", "payload": "x",
+            "area": {"region": [307, 484, 632, 632], "page": [1246, 1600]}}))
+        .unwrap();
+        assert_eq!(shot.area.unwrap().region, [307, 484, 632, 632]);
+        assert!(
+            parse(serde_json::json!({"request_id": "r",
+                "area": {"region": [-1, 0, 5, 5], "page": [10, 10]}}))
+            .is_err()
         );
     }
 
