@@ -150,27 +150,43 @@ impl InspectImageTool {
             }
         }
 
+        // Why the configured vision route cannot serve, so the user looks at
+        // that setting instead of being told there is none.
         let multimodal = &self.config.multimodal;
-        if let Some(route) = multimodal
-            .vision_model_provider
-            .as_deref()
-            .and_then(|reference| reference.split_once('.'))
-            .and_then(|(family, alias)| {
-                self.route(family, alias, multimodal.vision_model.as_deref())
-            })
-        {
-            let provider = self.build_model_provider(&route).await?;
-            if provider.capabilities_for_model(&route.model).vision {
-                return Ok((provider, route));
+        let route_problem = match multimodal.vision_model_provider.as_deref() {
+            None => "no vision model is configured.".to_string(),
+            Some(reference) => {
+                let route = reference.split_once('.').and_then(|(family, alias)| {
+                    self.route(family, alias, multimodal.vision_model.as_deref())
+                });
+                match route {
+                    None => format!(
+                        "the configured [multimodal] vision_model_provider '{reference}' is not a \
+                         configured provider (family.alias) with a model."
+                    ),
+                    Some(route) => match self.build_model_provider(&route).await {
+                        Ok(provider) if provider.capabilities_for_model(&route.model).vision => {
+                            return Ok((provider, route));
+                        }
+                        Ok(_) => format!(
+                            "the configured [multimodal] vision_model_provider '{reference}' ({}) \
+                             cannot look at images either.",
+                            route.model
+                        ),
+                        Err(error) => format!(
+                            "the configured [multimodal] vision_model_provider '{reference}' could \
+                             not be built ({error})."
+                        ),
+                    },
+                }
             }
-        }
+        };
 
         let agent_note = agent_error
             .map(|error| format!(" The current model's provider could not be built ({error})."))
             .unwrap_or_default();
         Err(format!(
-            "The current model cannot look at images and no vision model is configured.{agent_note} \
-             {}",
+            "The current model cannot look at images and {route_problem}{agent_note} {}",
             self.how_to_ask().await
         ))
     }
@@ -561,6 +577,65 @@ mod tests {
         }
         let error = tool.viewer(Some("text-model")).await.err().unwrap();
         assert!(error.contains("cannot look at images"), "{error}");
+    }
+
+    /// The error of a text-only agent whose `[multimodal]` section is `route`.
+    async fn error_with_vision_route(route: &str) -> String {
+        let config: zeroclaw_config::schema::Config = toml::from_str(&format!(
+            r#"
+            [multimodal]
+            {route}
+
+            [providers.models.custom.eyes]
+            uri = "http://127.0.0.1:9/v1"
+            model = "viewer-model"
+            vision = true
+
+            [providers.models.custom.text]
+            uri = "http://127.0.0.1:9/v1"
+            model = "text-model"
+            vision = false
+
+            [providers.models.custom.broken]
+            model = "broken-model"
+            vision = true
+            "#
+        ))
+        .unwrap();
+        let tool = InspectImageTool::new(
+            Arc::new(SecurityPolicy::default()),
+            Arc::new(config),
+            "custom".to_string(),
+            "text".to_string(),
+        );
+        let error = tool.viewer(None).await.err().unwrap();
+        assert!(
+            error.contains(r#"["custom.eyes (viewer-model)","Type another one"]"#),
+            "every failure offers the models that can look: {error}"
+        );
+        error
+    }
+
+    #[tokio::test]
+    async fn a_vision_route_that_cannot_serve_is_named_with_the_reason() {
+        let error = error_with_vision_route("").await;
+        assert!(error.contains("no vision model is configured"), "{error}");
+
+        for (reference, reason) in [
+            ("custom.text", "(text-model) cannot look at images either"),
+            ("custom.missing", "is not a configured provider"),
+            ("viewer-model", "is not a configured provider"),
+            ("custom.broken", "could not be built"),
+        ] {
+            let error =
+                error_with_vision_route(&format!("vision_model_provider = \"{reference}\"")).await;
+            assert!(
+                error.contains(&format!("vision_model_provider '{reference}'")),
+                "{error}"
+            );
+            assert!(error.contains(reason), "{reference}: {error}");
+            assert!(!error.contains("no vision model is configured"), "{error}");
+        }
     }
 
     #[tokio::test]

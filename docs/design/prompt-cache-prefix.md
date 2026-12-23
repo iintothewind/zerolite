@@ -149,6 +149,8 @@
   the model to call `ask_user` with one choice per configured model that
   declares vision and a last choice to type another one, and accepts the
   answer (`family.alias` or a configured model name) as `model_provider`.
+  A configured vision route that cannot serve (unknown entry, no vision,
+  provider not buildable) is named in that error with the reason.
   Known limit: the request is independent in what it sends, not in where it
   runs. When it goes to the same single-slot backend as the conversation
   (a local engine with one KV slot, `total_slots: 1` on `/props`), the
