@@ -107,13 +107,14 @@ export function mapBox(box: SelectionBox, m: [number, number, number, number, nu
   return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y };
 }
 
-function round(n: number): number {
+export function round(n: number): number {
   // One decimal for small user units (a 0-10 viewBox), whole numbers otherwise.
   const r = Math.abs(n) < 100 ? Math.round(n * 10) / 10 : Math.round(n);
   return Object.is(r, -0) ? 0 : r;
 }
 
-function xywh(box: SelectionBox): string {
+/** `x,y,w,h`, rounded for reading. */
+export function xywh(box: SelectionBox): string {
   return [box.x, box.y, box.w, box.h].map(round).join(',');
 }
 
