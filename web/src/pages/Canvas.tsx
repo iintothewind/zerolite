@@ -29,6 +29,7 @@ import {
 } from './canvasRaster';
 import {
   MAX_OUTLINE_ITEMS,
+  describeElementsAt,
   describeOutline,
   readFrameOutline,
   type FrameOutline,
@@ -115,6 +116,8 @@ const CAPTURE_BRIDGE_TIMEOUT_MS = 18000;
 const CAPTURE_PILL_MIN_MS = 1500;
 const AGENT_LOCK_MIN_MS = 400;
 const SELECTION_ACK_TIMEOUT_MS = 2000;
+/** Elements read to name what a selection points at; only a few are sent. */
+const SELECTION_OUTLINE_ITEMS = 5000;
 // Full-page image export: output pixels per CSS px, and the tallest page drawn.
 const EXPORT_SCALE = 3;
 /** A small exported area is drawn larger, up to this scale... */
@@ -1083,12 +1086,15 @@ export default function Canvas() {
     setSending(true);
     try {
       await showLoaded(frame, op.signal);
+      const geometry = await frameGeometry(frame, op.signal);
+      const outline = await frameOutline(frame, SELECTION_OUTLINE_ITEMS, op.signal);
       const text = describeSelection(
         canvasId,
         frame,
         boxes,
-        await frameGeometry(frame, op.signal),
+        geometry,
         liveFrameRef.current?.frame_id,
+        (box) => describeElementsAt(box, outline.items),
       );
       if (op.signal.aborted) return;
       const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
