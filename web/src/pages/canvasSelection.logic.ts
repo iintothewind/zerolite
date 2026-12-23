@@ -124,6 +124,8 @@ export function xywh(box: SelectionBox): string {
  * frame the canvas shows now: when the selection is on another (earlier)
  * frame, the text says so and how to reach it, because the agent's
  * screenshot and update work on the current frame only (live-canvas R23).
+ * `elementsIn` names the elements at a box (page CSS px), so the agent need
+ * not guess what the user points at (live-canvas R26).
  */
 export function describeSelection(
   canvasId: string,
@@ -131,6 +133,7 @@ export function describeSelection(
   boxes: SelectionBox[],
   geometry: FrameGeometry,
   liveFrameId?: string | null,
+  elementsIn?: (box: SelectionBox) => string,
 ): string {
   const { page, svg } = geometry;
   // The frame the canvas shows instead of the selected one, if any.
@@ -145,7 +148,8 @@ export function describeSelection(
   const legend = `Boxes, x,y,w,h in page CSS px${svg ? ' (svg: SVG user units)' : ''}:`;
   const lines = boxes.map((box, i) => {
     const onPage = { x: box.x + geometry.scrollX, y: box.y + geometry.scrollY, w: box.w, h: box.h };
-    return `${i + 1}: ${xywh(onPage)}` + (svg ? ` (svg ${xywh(mapBox(box, svg.matrix))})` : '');
+    return `${i + 1}: ${xywh(onPage)}` + (svg ? ` (svg ${xywh(mapBox(box, svg.matrix))})` : '') +
+      (elementsIn ? `: ${elementsIn(onPage)}` : '');
   });
   const hint = shownInstead
     ? `To see or change it: canvas load_frame frame_id="${frame.frame_id}", then screenshot region=[x,y,w,h].`

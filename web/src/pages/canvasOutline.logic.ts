@@ -137,6 +137,59 @@ export function outlineLabel(item: OutlineItem): string {
   return item.sel + (item.attrs ? ` ${item.attrs}` : '') + (item.text ? ` ${JSON.stringify(item.text)}` : '');
 }
 
+/** How a selected box and an element lie: the element is in the box, crosses
+ *  its edge, is beside it, or surrounds it. */
+export type BoxRelation = 'inside' | 'touching' | 'near' | 'around';
+
+/** Most elements named per selected box. */
+const MAX_NEARBY = 3;
+/** How far from the box an element may be and still be named, CSS px. */
+const NEAR_DISTANCE = 40;
+
+/**
+ * The elements a selected `box` (page CSS px) points at, most telling first:
+ * those it holds or crosses, the most covered first; else, or when it only
+ * crosses some, the closest ones beside it. An element around the box (a card,
+ * the background) is named only when nothing is inside or crossed, and only
+ * the smallest one.
+ */
+export function elementsAt(
+  box: SelectionBox,
+  items: OutlineItem[],
+): { item: OutlineItem; rel: BoxRelation }[] {
+  const hit: { item: OutlineItem; rel: BoxRelation; covered: number }[] = [];
+  const near: { item: OutlineItem; distance: number }[] = [];
+  let around: OutlineItem | null = null;
+  for (const item of items) {
+    const b = item.box;
+    const w = Math.min(box.x + box.w, b.x + b.w) - Math.max(box.x, b.x);
+    const h = Math.min(box.y + box.h, b.y + b.h) - Math.max(box.y, b.y);
+    if (w < 0 || h < 0) {
+      const distance = Math.hypot(Math.max(0, -w), Math.max(0, -h));
+      if (distance <= NEAR_DISTANCE) near.push({ item, distance });
+    } else if (b.x >= box.x && b.y >= box.y && b.x + b.w <= box.x + box.w && b.y + b.h <= box.y + box.h) {
+      hit.push({ item, rel: 'inside', covered: w * h });
+    } else if (b.x <= box.x && b.y <= box.y && b.x + b.w >= box.x + box.w && b.y + b.h >= box.y + box.h) {
+      if (!around || b.w * b.h <= around.box.w * around.box.h) around = item;
+    } else {
+      hit.push({ item, rel: 'touching', covered: w * h });
+    }
+  }
+  hit.sort((a, b) => b.covered - a.covered);
+  near.sort((a, b) => a.distance - b.distance);
+  const out: { item: OutlineItem; rel: BoxRelation }[] = hit.map(({ item, rel }) => ({ item, rel }));
+  if (out.length === 0 && around) out.push({ item: around, rel: 'around' });
+  if (!hit.some((h) => h.rel === 'inside')) out.push(...near.map(({ item }) => ({ item, rel: 'near' as const })));
+  return out.slice(0, MAX_NEARBY);
+}
+
+/** The elements at `box` as one line: `touching ellipse[5] fill=red; near p#a "Hi"`. */
+export function describeElementsAt(box: SelectionBox, items: OutlineItem[]): string {
+  const found = elementsAt(box, items);
+  if (found.length === 0) return 'no nearby elements';
+  return found.map(({ item, rel }) => `${rel} ${outlineLabel(item)}`).join('; ');
+}
+
 /** The text the `outline` action returns: a header, how to read the numbers, a line per element. */
 export function describeOutline(outline: FrameOutline, geometry: FrameGeometry): string {
   const { page, svg } = geometry;

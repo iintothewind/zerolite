@@ -359,7 +359,7 @@ rendered.
   telling attributes, and the box in page CSS px and in the SVG's user units
   when the frame is one SVG. Definitions (`defs`, gradients), hidden and
   empty elements and anonymous wrappers are left out; a password field's
-  value never is sent. At most 200 elements: beyond that, elements with
+  value is never sent. At most 200 elements: beyond that, elements with
   text, controls, images, shapes or an id come before plain containers, then
   larger before smaller, and the header says TRUNCATED. Boxes come from
   `getBoundingClientRect`. It is an action of its own, not part of
@@ -367,6 +367,16 @@ rendered.
   layout engine, so like a screenshot it needs an open window. A window
   opened before the upgrade answers with an image; the tool then says to
   reload it.
+- **R26: A selection names the elements it points at.** With coordinates
+  alone the agent had to work out what "region 2" is. Each box line now ends
+  with up to three elements from the outline (R25): `inside` the box or
+  `touching` its edge, the most covered first; `near` (within 40 CSS px)
+  when none is inside, which is how a box drawn on a gap names the parts on
+  both sides; `around`, the smallest element that surrounds the box, when
+  nothing is inside or crossed (a word in a paragraph). Otherwise "no nearby
+  elements". Names only, no element boxes: the text stays one line per box
+  (R23), and `outline` gives the numbers (`elementsAt`,
+  `describeElementsAt`).
 
 ## Limits
 

@@ -142,3 +142,20 @@ test('a selection holds at most MAX_SELECTION_BOXES boxes', () => {
   for (let i = 0; i < MAX_SELECTION_BOXES + 3; i++) sel = addBoxOn(sel, 'a', { x: i, y: 0, w: 10, h: 10 });
   assert.equal(boxesOn(sel, 'a').length, MAX_SELECTION_BOXES);
 });
+
+test('describeSelection ends each box line with the elements at it, asked in page px', () => {
+  const asked: unknown[] = [];
+  const text = describeSelection(
+    'zero',
+    { frame_id: '0123456789', content_type: 'html' },
+    [{ x: 10, y: 20, w: 30, h: 40 }],
+    { scrollX: 0, scrollY: 100, page: { width: 800, height: 2000 }, svg: null },
+    null,
+    (box) => {
+      asked.push(box);
+      return 'inside button#go "Save"';
+    },
+  );
+  assert.deepEqual(asked, [{ x: 10, y: 120, w: 30, h: 40 }]);
+  assert.match(text, /^1: 10,120,30,40: inside button#go "Save"$/m);
+});
