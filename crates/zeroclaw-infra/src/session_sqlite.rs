@@ -2276,6 +2276,11 @@ impl SessionBackend for SqliteSessionBackend {
             }
         }
 
+        // An empty window asks for the anchor and nothing else.
+        if before == 0 && after == 0 {
+            return window;
+        }
+
         // The turn's opening user row gives the window its question.
         let opener = conn
             .query_row(
@@ -5623,6 +5628,12 @@ mod tests {
         let window = backend.load_around("s", anchor, 1, 0, false);
         assert_eq!(kinds(&window), [RowKind::User, RowKind::Assistant]);
 
+        // With both sides 0 the anchor comes alone, tool rows on or off.
+        for include_tools in [false, true] {
+            let window = backend.load_around("s", anchor, 0, 0, include_tools);
+            let ids: Vec<i64> = window.iter().map(|row| row.message_id).collect();
+            assert_eq!(ids, [anchor]);
+        }
         let window = backend.load_around("s", anchor, 1, 0, true);
         assert_eq!(
             kinds(&window),

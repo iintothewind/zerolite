@@ -590,7 +590,8 @@ pub trait SessionBackend: Send + Sync {
     /// Window of `before`/`after` rows around `message_id` within
     /// `session_key`, the anchor always included; other tool rows only with
     /// `include_tools`. The `user` row of the anchor's turn is prepended when
-    /// it is older than the window. Default returns empty: only backends with
+    /// it is older than the window, except with `before` and `after` both 0,
+    /// which return the anchor alone. Default returns empty: only backends with
     /// stable message ids can honor the anchor.
     fn load_around(
         &self,
