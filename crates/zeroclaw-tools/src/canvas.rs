@@ -86,6 +86,9 @@ const EVAL_ANSWER_MARGIN: Duration = Duration::from_secs(3);
 /// How long `screenshot` waits for a viewer's answer.
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long `outline` waits for a viewer's answer.
+const OUTLINE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Canvas id used when neither the call nor the tool names one.
 const FALLBACK_CANVAS_ID: &str = "default";
 
@@ -102,6 +105,7 @@ const ACTIONS: &[&str] = &[
     "clear",
     "eval",
     "screenshot",
+    "outline",
 ];
 
 /// Shortest frame id prefix `load_frame` accepts.
@@ -156,6 +160,8 @@ pub enum CanvasRequestKind {
     Eval,
     /// Rasterize the live frame and return it as an image.
     Screenshot,
+    /// List the live frame's visible elements and their boxes.
+    Outline,
 }
 
 /// A request broadcast to viewers; never part of the frame history.
@@ -222,7 +228,7 @@ pub struct CanvasImage {
 /// A viewer's successful answer to a control request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CanvasResponse {
-    /// Eval result text (JSON-serialized by the viewer).
+    /// Eval result (JSON-serialized by the viewer) or outline text.
     Text(String),
     /// Screenshot image.
     Image(CanvasImage),
@@ -1136,6 +1142,23 @@ impl CanvasStore {
                     payload.unwrap_or_default(),
                     MAX_EVAL_RESULT_CHARS,
                 ))),
+                // A window opened before the upgrade answers any request it does
+                // not know with a screenshot.
+                CanvasRequestKind::Outline
+                    if payload
+                        .as_deref()
+                        .is_some_and(|p| p.starts_with("data:image/")) =>
+                {
+                    Err(
+                        "the Canvas window runs an older dashboard that cannot do this; \
+                         ask the user to reload it"
+                            .to_string(),
+                    )
+                }
+                CanvasRequestKind::Outline => Ok(CanvasResponse::Text(truncate_chars(
+                    payload.unwrap_or_default(),
+                    MAX_EVAL_RESULT_CHARS,
+                ))),
                 CanvasRequestKind::Screenshot => {
                     let payload = payload.ok_or_else(|| {
                         ResolveError::Invalid("screenshot answer has no payload".into())
@@ -1685,6 +1708,36 @@ impl CanvasTool {
         success(serde_json::to_string_pretty(&body).unwrap_or_else(|_| content.to_string()))
     }
 
+    async fn outline(&self, canvas_id: &str) -> ToolResult {
+        // The viewer shows the live frame while it reads (live-canvas R21).
+        let Some(frame) = self.store.snapshot(canvas_id) else {
+            return failure(format!(
+                "Canvas '{canvas_id}' is empty; render something before asking for its outline."
+            ));
+        };
+        let request = match self
+            .store
+            .request(canvas_id, CanvasRequestKind::Outline, None)
+        {
+            Ok(request) => request,
+            Err(error) => return self.request_failure(canvas_id, error),
+        };
+        match request.wait(OUTLINE_TIMEOUT).await {
+            Some(Ok(CanvasResponse::Text(text))) => success(format!(
+                "Outline of canvas '{canvas_id}', current frame {}.\n{text}",
+                frame.frame_id
+            )),
+            Some(Ok(CanvasResponse::Image(_))) => {
+                failure("Viewer answered the outline with an image")
+            }
+            Some(Err(error)) => failure(format!("Outline failed in the canvas viewer: {error}")),
+            None => failure(format!(
+                "No canvas viewer answered within {}s; the canvas window may be closed or busy.",
+                OUTLINE_TIMEOUT.as_secs()
+            )),
+        }
+    }
+
     async fn screenshot(&self, canvas_id: &str, region: Option<[f64; 4]>) -> ToolResult {
         let Some(fallback) = self.screenshot_dir.clone() else {
             return failure("Canvas screenshots are unavailable: no workspace to save them in.");
@@ -1808,14 +1861,17 @@ impl Tool for CanvasTool {
          the live html frame and get its JSON result; timeout_secs), screenshot (capture the \
          current frame as rendered in the user's browser and see it as an image, trimmed to what is drawn; \
          region=[x,y,width,height] in page CSS px captures only that area, enlarged when small: use it to read what the user \
-         selected, whose message gives each box's page numbers, before answering about it). Images: in html/svg \
+         selected, whose message gives each box's page numbers, before answering about it), outline (the current \
+         frame's visible elements as text: tag, id/class, text and laid-out box; much cheaper than a \
+         screenshot, use it to check positions, alignment and gaps between parts, or to find the \
+         element to change; it does not show how things look). Images: in html/svg \
          just write <img src=\"/local/path.jpg\"> or <img src=\"https://...\"> (SVG <image href> \
          too); the server reads or downloads the file, inlines it, and the render result lists \
          each image with its format and pixel size, so no extra eval is needed to confirm it. \
          Never build or paste base64 yourself. Scripts: inline <script> always runs; \
          <script src=\"https://...\"> (e.g. a CDN library) and fetch() work only when the operator \
          set [canvas] allow_network = true. If a library does not load, put it in the page \
-         itself (download it, then render with content_path; up to 10 MB). eval and screenshot \
+         itself (download it, then render with content_path; up to 10 MB). eval, screenshot and outline \
          need the user's Canvas window open on that canvas. canvas_id defaults to this agent's \
          own canvas; any other name is another canvas of this agent. A frame_id (as render and \
          update report it) is never a canvas_id. Canvases and their \
@@ -1829,7 +1885,7 @@ impl Tool for CanvasTool {
                 "action": {
                     "type": "string",
                     "description": "Action to perform on the canvas.",
-                    "enum": ["render", "update", "snapshot", "load_frame", "list", "clear", "eval", "screenshot"]
+                    "enum": ["render", "update", "snapshot", "load_frame", "list", "clear", "eval", "screenshot", "outline"]
                 },
                 "canvas_id": {
                     "type": "string",
@@ -2021,6 +2077,7 @@ impl Tool for CanvasTool {
                 self.eval(canvas_id, expression, timeout_secs).await
             }
 
+            "outline" => self.outline(canvas_id).await,
             "screenshot" => match parse_region(args.get("region")) {
                 Ok(region) => self.screenshot(canvas_id, region).await,
                 Err(message) => failure(message),
@@ -2737,6 +2794,52 @@ mod tests {
         .await;
         assert!(whole.contains("as the user sees it"), "{whole}");
         assert!(shot(None).await.contains("as the user sees it"));
+    }
+
+    #[tokio::test]
+    async fn canvas_tool_outline_returns_the_viewers_text_and_names_the_frame() {
+        let store = CanvasStore::new();
+        let shown = store.render("test", "svg", "<svg/>").unwrap();
+        let rx = store.subscribe("test").unwrap();
+        let viewer = answer_next(store.clone(), rx, |control| {
+            assert_eq!(control.kind, CanvasRequestKind::Outline);
+            (Some("ellipse[1] 1,2,3,4".into()), None)
+        });
+        let tool = CanvasTool::new(store);
+        let result = tool
+            .execute(json!({"action": "outline", "canvas_id": "test"}))
+            .await
+            .unwrap();
+        let control = viewer.await.unwrap();
+        assert_eq!(serde_json::to_value(&control).unwrap()["kind"], "outline");
+        assert!(result.success, "{:?}", result.error);
+        let text = result.output.as_str();
+        assert!(text.contains(&shown.frame_id) && text.ends_with("ellipse[1] 1,2,3,4"));
+    }
+
+    #[tokio::test]
+    async fn canvas_tool_outline_asks_for_a_reload_when_an_old_window_sends_an_image() {
+        let store = CanvasStore::new();
+        store.render("test", "svg", "<svg/>");
+        let rx = store.subscribe("test").unwrap();
+        let viewer = answer_next(store.clone(), rx, |_| (Some(png_data_uri(TINY_PNG)), None));
+        let result = CanvasTool::new(store)
+            .execute(json!({"action": "outline", "canvas_id": "test"}))
+            .await
+            .unwrap();
+        viewer.await.unwrap();
+        assert!(!result.success);
+        assert!(result.error.unwrap().contains("reload"));
+    }
+
+    #[tokio::test]
+    async fn canvas_tool_outline_needs_a_frame_and_an_open_window() {
+        let store = CanvasStore::new();
+        let tool = CanvasTool::new(store.clone());
+        let ask = || tool.execute(json!({"action": "outline", "canvas_id": "test"}));
+        assert!(ask().await.unwrap().error.unwrap().contains("empty"));
+        store.render("test", "svg", "<svg/>");
+        assert!(ask().await.unwrap().error.unwrap().contains("viewer"));
     }
 
     #[test]

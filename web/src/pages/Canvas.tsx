@@ -28,6 +28,12 @@ import {
   type CapturedArea,
 } from './canvasRaster';
 import {
+  MAX_OUTLINE_ITEMS,
+  describeOutline,
+  readFrameOutline,
+  type FrameOutline,
+} from './canvasOutline.logic';
+import {
   EMPTY_SELECTION,
   MAX_SELECTION_BOXES,
   addBoxOn,
@@ -68,7 +74,7 @@ interface CanvasFrame {
 
 interface CanvasControl {
   request_id: string;
-  kind: 'eval' | 'screenshot';
+  kind: 'eval' | 'screenshot' | 'outline';
   expression?: string;
   timeout_ms?: number;
   /** screenshot: capture only this area, page CSS px [x, y, width, height]. */
@@ -533,7 +539,34 @@ export default function Canvas() {
     [bridgeCall],
   );
 
-  // ── Agent requests (eval / screenshot) ────────────────────────────────────
+  /** Where the shown frame is scrolled, how big its page is, and its SVG's units. */
+  const frameGeometry = useCallback(
+    async (frame: CanvasFrame, signal?: AbortSignal): Promise<FrameGeometry> => {
+      if (frame.content_type === 'html') {
+        return bridgeCall<FrameGeometry>({ op: 'geometry' }, CAPTURE_BRIDGE_TIMEOUT_MS, undefined, signal);
+      }
+      // Script-free frames share this origin (sandbox allow-same-origin only).
+      const win = iframeRef.current?.contentWindow;
+      if (!win) throw new Error('the canvas frame is not available');
+      return readFrameGeometry(win);
+    },
+    [bridgeCall],
+  );
+
+  /** The visible elements of the shown frame, at most `limit`. */
+  const frameOutline = useCallback(
+    async (frame: CanvasFrame, limit: number, signal?: AbortSignal): Promise<FrameOutline> => {
+      if (frame.content_type === 'html') {
+        return bridgeCall<FrameOutline>({ op: 'outline', limit }, CAPTURE_BRIDGE_TIMEOUT_MS, undefined, signal);
+      }
+      const win = iframeRef.current?.contentWindow;
+      if (!win) throw new Error('the canvas frame is not available');
+      return readFrameOutline(win, limit);
+    },
+    [bridgeCall],
+  );
+
+  // ── Agent requests (eval / screenshot / outline) ────────────────────────────────────
   // An agent request takes the canvas: the user's running action on the frame
   // stops (with a notice), user actions are locked, and the live frame is
   // shown until the last request ends; then the user gets back the frame they
@@ -605,6 +638,9 @@ export default function Canvas() {
             EVAL_BRIDGE_TIMEOUT_MAX_MS,
           );
           payload = await bridgeCall({ op: 'eval', expression: request.expression ?? '' }, timeoutMs);
+        } else if (request.kind === 'outline') {
+          const outline = await frameOutline(live, MAX_OUTLINE_ITEMS);
+          payload = describeOutline(outline, await frameGeometry(live));
         } else {
           ({ dataUrl: payload, area } = await captureShown(live, request.region));
         }
@@ -622,7 +658,7 @@ export default function Canvas() {
         // 409: another open viewer answered first. Nothing to do either way.
       }
     },
-    [beginAgentOp, bridgeCall, captureShown, endAgentOp, showLoaded],
+    [beginAgentOp, bridgeCall, captureShown, endAgentOp, frameGeometry, frameOutline, showLoaded],
   );
 
   // ── Socket ────────────────────────────────────────────────────────────────
@@ -1037,17 +1073,6 @@ export default function Canvas() {
   const removeBox = (index: number) => {
     const frameId = displayedFrameRef.current?.frame_id;
     if (frameId) setSelection((sel) => removeBoxOn(sel, frameId, index));
-  };
-
-  /** Where the shown frame is scrolled, how big its page is, and its SVG's units. */
-  const frameGeometry = async (frame: CanvasFrame, signal?: AbortSignal): Promise<FrameGeometry> => {
-    if (frame.content_type === 'html') {
-      return bridgeCall<FrameGeometry>({ op: 'geometry' }, CAPTURE_BRIDGE_TIMEOUT_MS, undefined, signal);
-    }
-    // Script-free frames share this origin (sandbox allow-same-origin only).
-    const win = iframeRef.current?.contentWindow;
-    if (!win) throw new Error('the canvas frame is not available');
-    return readFrameGeometry(win);
   };
 
   const sendSelection = async () => {

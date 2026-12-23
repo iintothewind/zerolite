@@ -9,6 +9,7 @@ import {
   serializeDocument,
   type CapturedArea,
 } from './canvasRaster.ts';
+import { readFrameOutline } from './canvasOutline.logic.ts';
 import { readFrameGeometry } from './canvasSelection.logic.ts';
 
 /** The html frame's CSP. Without network only inline scripts run and
@@ -42,6 +43,8 @@ export type CanvasBridgeOp =
     }
   | { op: 'export'; scale: number; maxScale: number; minLongEdge: number; margin: number; maxHeight: number }
   | { op: 'geometry' }
+  /** The visible elements, at most `limit`. */
+  | { op: 'outline'; limit: number }
   /** Stop the running request `target` (an export); no answer follows. */
   | { op: 'cancel'; target: string };
 
@@ -56,7 +59,7 @@ export interface CanvasBridgeReply {
   ok?: boolean;
   /** `eval`: a string; `capture`: a {@link CanvasCaptureValue};
    *  `export`: a {@link CanvasExportValue};
-   *  `geometry`: a `FrameGeometry`. */
+   *  `geometry`: a `FrameGeometry`; `outline`: a `FrameOutline`. */
   value?: unknown;
   error?: string;
   /** `export` only: tiles done, tiles in all. */
@@ -102,6 +105,7 @@ const bridgeSource = `(function () {
   var cropOf = ${areaCrop.toString()};
   var pngWriter = ${createPngWriter.toString()};
   var geometry = ${readFrameGeometry.toString()};
+  var outline = ${readFrameOutline.toString()};
   var results = (window.__zcEvalResults = {});
   var cancelled = {};
   function serialize(value) {
@@ -186,6 +190,7 @@ const bridgeSource = `(function () {
       if (m.op === 'eval') reply({ ok: true, value: await evaluate(m.id, String(m.expression)) });
       else if (m.op === 'capture') reply({ ok: true, value: await capture(m) });
       else if (m.op === 'geometry') reply({ ok: true, value: geometry(window) });
+      else if (m.op === 'outline') reply({ ok: true, value: outline(window, m.limit) });
       else if (m.op === 'export') {
         reply({ ok: true, value: await exportPage(m, function (done, total) {
           if (cancelled[m.id]) throw new Error('cancelled');

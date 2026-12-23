@@ -349,6 +349,24 @@ rendered.
   the content sits. `region: [0, 0, W, H]` gives the untrimmed page. An
   explicit `region` is captured exactly as asked. A page with a gradient or
   image background has no blank edge to trim and is captured whole.
+- **R25: `outline` gives the agent the page's structure as text.** Drawing
+  coordinates blind left an 8 px gap between a cat's head and body that only
+  the user noticed; the numbers show it at once (head bottom 327, body top
+  335). `eval` could list the elements, but only in html frames (R6), and
+  that frame was svg. The viewer lists the visible elements of any frame
+  (`readFrameOutline`, over the bridge for html, directly for script-free
+  frames, like the geometry of R11): `tag#id.class` or `tag[n]`, text, a few
+  telling attributes, and the box in page CSS px and in the SVG's user units
+  when the frame is one SVG. Definitions (`defs`, gradients), hidden and
+  empty elements and anonymous wrappers are left out; a password field's
+  value never is sent. At most 200 elements: beyond that, elements with
+  text, controls, images, shapes or an id come before plain containers, then
+  larger before smaller, and the header says TRUNCATED. Boxes come from
+  `getBoundingClientRect`. It is an action of its own, not part of
+  `screenshot`, so a capture does not pay its tokens. The server has no
+  layout engine, so like a screenshot it needs an open window. A window
+  opened before the upgrade answers with an image; the tool then says to
+  reload it.
 
 ## Limits
 
@@ -367,7 +385,7 @@ rendered.
   the canvas, the capture fails with a named error.
 - A selection is offered to every chat tab of that agent in the browser.
   Within one tab, the newest pane of that agent takes it.
-- eval and screenshot need a canvas window showing that canvas. There is no
+- eval, screenshot and outline need a canvas window showing that canvas. There is no
   headless evaluation: bun or Node have no layout engine, and a headless
   Chromium on the server was deferred.
 - Only `<img>` and SVG `<image>` references are inlined; CSS `url()` and
