@@ -415,7 +415,7 @@ commit_over, list_info, list_all, ensure_loaded, history_meta, frame}`,
 canvas_history_db}`, the `canvas_result_router` in
 `crates/zeroclaw-gateway/src/lib.rs`, the canvas registration in
 `crates/zeroclaw-runtime/src/tools/mod.rs`, `web/src/pages/Canvas.tsx`,
-`canvasHtmlDocument.ts`, `canvasRaster.ts`, `canvasHistory.logic.ts`,
-`web/src/lib/canvasWindow.ts`,
+`canvasHtmlDocument.ts`, `canvasRaster.ts`, `canvasOutline.logic.ts`,
+`canvasHistory.logic.ts`, `web/src/lib/canvasWindow.ts`,
 the Canvas entry in `Sidebar.tsx` / `CommandPalette.tsx`, and
 `canvasSelection.logic.ts`, and `takeCanvasSelections` in `AgentChat.tsx`.
