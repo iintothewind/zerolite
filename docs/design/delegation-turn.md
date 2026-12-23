@@ -51,7 +51,8 @@
   timeout.** Every turn consumes the provider stream when the provider
   streams, whether or not it has a live sink (subagents, cron, peer and
   single-shot turns have none), and so does the max-iteration /
-  execution-tree summary (`ModelQueryTransport::BufferedStream`). A stream
+  execution-tree summary (`ModelQueryTransport::BufferedStream`, or
+  `LiveStream` when the turn has a live sink, R8). A stream
   has only an idle timeout (`max(300 s, timeout_secs)`); non-streaming
   `chat` carries `timeout_secs` (default 120 s) as a total deadline and
   remains only the recovery path after a recoverable stream failure. The
@@ -71,6 +72,22 @@
   Observed cause: a local model reasoned for 224 s and stopped without an
   answer; the invisible `chat` replay hit the 120 s deadline, the client's
   thinking box froze, and the turn failed as a provider timeout.
+- **R8 — The iteration cap is a planned pause that ends in a progress
+  report.** A low `max_tool_iterations` is a way of working: it spreads tool
+  use over several turns, so more of it survives as chat messages. `/shake`
+  and trim remove tool rounds and keep the closing message, so that message
+  is what the next step works from. The prompt therefore says that the user
+  decides what comes next, and asks for findings with their sources, open
+  points and a proposed next step, within 1200 Chinese characters or about
+  750 words (owner decision 2026-12-23); a request that can already be
+  answered gets its answer. The length is asked for, not enforced with
+  `max_tokens`, which would cut the text. The error exits keep "exceeded
+  maximum tool iterations". With a live sink the report is shown while it is
+  generated, through the loop's own text guards, and only the unsent rest
+  and the stop notice follow. A cancel, a step timeout or a broken stream
+  keeps the shown text with its marker. The price: once something was shown,
+  a broken stream is not replayed through `chat`. Observed cause: a
+  7,400-token summary took 143 s with nothing on screen.
 
 ## Where upstream conflicts
 
@@ -84,6 +101,7 @@
 | 6 | Summary prompt and parser feedback are plain `user` messages; a live SOP step context is stored as an operator row | Summary prompt and parser feedback ride the `[Tool results]` prompt carrier; a live SOP step context is stored as a `runtime` row and stays a turn boundary | R6 |
 | 7 | The repeated tool-failure correction (#11507) is appended as a `system` row mid-turn | It rides the `[Tool results]` prompt carrier; the closing message stays an assistant row (owner decision 2026-11-12) | R6 |
 | 8 | Turns without a live sink, and the max-iteration summary, use one non-streaming `chat` call | They consume the provider stream into a buffer and fall back to `chat` only on a recoverable stream failure; `step_timeout_secs` also bounds streamed steps | R7 |
+| 9 | The max-iteration summary is asked for as a "best answer" after an exceeded limit, and shown only when complete | The prompt calls it a planned pause and asks for a short sourced progress report; the report is shown while it is generated, and a cut one keeps the shown text | R8 |
 
 ## Merge notes
 
@@ -124,9 +142,19 @@
   `step_timeout_secs` arm of `call_provider`'s streaming branch;
   `agent/turn/execution.rs::ModelQueryTransport` and its
   `BufferedStream` use in `agent/turn/max_iter.rs`.
+- **R8 code anchors:** `history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX`
+  and the two `*_PROMPT_OPENING` constants;
+  `turn/max_iter.rs::{CompletionLimit::report_prompt, persist_partial_summary}`;
+  `turn/execution.rs::{ModelQueryTransport::LiveStream, LiveDelivery}`.
+- **R8 tests:** `graceful_summary_streams_live_and_then_sends_only_the_stop_reason`,
+  `graceful_summary_without_a_sink_still_streams_into_a_buffer`,
+  `live_summary_arrives_in_pieces_and_is_not_repeated`,
+  `live_summary_withholds_tool_protocol`,
+  `broken_live_summary_keeps_what_was_shown`,
+  `cancelled_live_summary_keeps_what_was_shown`,
+  `timed_out_live_summary_keeps_what_was_shown` (zeroclaw-runtime).
 - **R7 tests:** `run_model_query_buffered_stream_outlives_provider_total_timeout`,
   `run_model_query_buffered_stream_falls_back_to_chat_and_meters_it`,
-  `graceful_summary_consumes_provider_stream_and_emits_once`,
   `streaming_call_honors_step_timeout`,
   `run_tool_call_loop_consumes_provider_stream_without_sinks`,
   `run_tool_call_loop_nudges_over_a_stream_after_a_think_only_stream`,

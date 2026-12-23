@@ -116,7 +116,10 @@ impl ModelProvider for StrictNativeToolProvider {
         // The summary request carries the turn's tool definitions
         // (prompt-cache-prefix R8), so it is told apart by its prompt row.
         let asks_for_summary = request.messages.last().is_some_and(|message| {
-            message.role == "user" && message.content.contains("maximum tool iterations")
+            message.role == "user"
+                && zeroclaw_runtime::agent::history_trim::is_max_iteration_summary_prompt(
+                    &message.content,
+                )
         });
         if asks_for_summary || request.tools.is_none() {
             return Ok(text("Summary: the price lookup did not finish."));
@@ -307,7 +310,7 @@ fn a_turn_stopped_at_the_iteration_cap_persists_a_clean_transcript() {
         assert!(
             stored
                 .iter()
-                .all(|m| !m.content.contains("Please provide your best answer")),
+                .all(|m| !m.content.contains("This is a planned pause")),
             "no stored row may carry the summary prompt: {stored:?}"
         );
         assert!(
@@ -323,7 +326,7 @@ fn a_turn_stopped_at_the_iteration_cap_persists_a_clean_transcript() {
 fn preamble_strip_and_summary_drop_target_the_current_turn_row() {
     let composed = "[turn-context] time=10:00 message_id=7\n\n[ts] real question";
     let summary_prompt = format!(
-        "Agent exceeded maximum tool iterations (2){}",
+        "The tool rounds of this turn are used up (limit 2){}",
         zeroclaw_runtime::agent::history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX
     );
     let retained = vec![
@@ -371,7 +374,7 @@ fn summary_drop_keeps_a_user_message_that_quotes_the_prompt() {
     // Only rows after the current turn are loop scaffolding; a sender who
     // pastes the prompt text keeps their message.
     let quoted = format!(
-        "Agent exceeded maximum tool iterations (2){}",
+        "The tool rounds of this turn are used up (limit 2){}",
         zeroclaw_runtime::agent::history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX
     );
     let mut history = vec![

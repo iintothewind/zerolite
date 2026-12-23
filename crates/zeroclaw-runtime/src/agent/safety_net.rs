@@ -1826,7 +1826,7 @@ async fn safety_net_graceful_summary_persists_assistant_summary() {
             m,
             ConversationMessage::Chat(c)
                 if c.role == "user"
-                    && c.content.contains("Agent exceeded maximum tool iterations (2)")
+                    && c.content.contains("The tool rounds of this turn are used up (limit 2)")
         )),
         "a successful summary keeps its prompt in the transcript"
     );

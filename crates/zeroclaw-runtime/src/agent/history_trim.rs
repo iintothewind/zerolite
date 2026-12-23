@@ -11,20 +11,36 @@ use zeroclaw_api::model_provider::ConversationMessage;
 use zeroclaw_providers::ChatMessage;
 
 /// Fixed tail of the synthetic user-role prompt the max-iteration exit
-/// appends to the loop history to ask for a tools-free final summary (see
-/// `turn/max_iter.rs`). It is runtime scaffolding, not something the user
+/// appends to the loop history to ask for a progress report (see
+/// `turn/max_iter.rs`). It frames the cap as a planned pause the user decides
+/// on, and asks for sources because the report outlives the turn's tool rows
+/// (`/shake`, trim). It is runtime scaffolding, not something the user
 /// said, so transcript owners that persist the loop history use
 /// [`is_max_iteration_summary_prompt`] to keep it out of the stored
 /// conversation.
-pub const MAX_ITERATION_SUMMARY_PROMPT_SUFFIX: &str = ". Please provide your best answer based on \
-     the work completed so far. Summarize what you accomplished and what remains to be done.";
+pub const MAX_ITERATION_SUMMARY_PROMPT_SUFFIX: &str = ". This is a planned pause, not a failure \
+     and not the end of the task: the user reads your report, then decides whether you go on or \
+     change direction. Do not call tools now; a call will not run.\n\
+     If you can already answer the user's request, give the answer. Otherwise report progress:\n\
+     - what you established, each point with its source (file path, URL, command or id), because \
+     tool output may be gone from later context and the next step works from this report;\n\
+     - what is unfinished or uncertain;\n\
+     - the next step you propose, and any decision you need from the user.\n\
+     Write in the user's language, within 1200 Chinese characters or about 750 words. Do not paste \
+     long code or retell how you got here.";
 
-/// Openings of the exhaustion explanations the max-iteration exit puts in
-/// front of [`MAX_ITERATION_SUMMARY_PROMPT_SUFFIX`].
-const MAX_ITERATION_SUMMARY_PROMPT_OPENINGS: &[&str] = &[
-    "Agent exceeded maximum tool iterations (",
-    "Agent exhausted the execution-tree iteration budget",
-];
+/// Opening of the prompt when the turn's own iteration cap was reached; the
+/// cap and a closing parenthesis follow it.
+pub(crate) const ITERATION_CAP_PROMPT_OPENING: &str =
+    "The tool rounds of this turn are used up (limit ";
+/// Opening of the prompt when the execution tree's shared budget ran out.
+pub(crate) const EXECUTION_TREE_PROMPT_OPENING: &str =
+    "The tool rounds shared by this task and its subagents are used up";
+
+/// What the max-iteration exit puts in front of
+/// [`MAX_ITERATION_SUMMARY_PROMPT_SUFFIX`].
+const MAX_ITERATION_SUMMARY_PROMPT_OPENINGS: &[&str] =
+    &[ITERATION_CAP_PROMPT_OPENING, EXECUTION_TREE_PROMPT_OPENING];
 
 /// Whether `content` is the synthetic summary prompt the max-iteration exit
 /// appends to the loop history. The exit writes it inside the `[Tool results]`
@@ -952,15 +968,15 @@ mod tests {
     #[test]
     fn max_iteration_summary_prompt_is_recognised_and_nothing_else() {
         for exhaustion in [
-            "Agent exceeded maximum tool iterations (10)",
-            "Agent exhausted the execution-tree iteration budget",
+            "The tool rounds of this turn are used up (limit 10)",
+            EXECUTION_TREE_PROMPT_OPENING,
         ] {
             assert!(is_max_iteration_summary_prompt(&format!(
                 "{exhaustion}{MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}"
             )));
         }
         assert!(!is_max_iteration_summary_prompt(
-            "Please provide your best answer based on the work completed so far."
+            "This is a planned pause, not a failure and not the end of the task."
         ));
         assert!(!is_max_iteration_summary_prompt(&format!(
             "my own words{MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}"
@@ -973,8 +989,8 @@ mod tests {
         // The exact row `finish_after_max_iterations` writes: the prompt rides
         // the `[Tool results]` carrier (delegation-turn R6).
         for exhaustion in [
-            "Agent exceeded maximum tool iterations (10)",
-            "Agent exhausted the execution-tree iteration budget",
+            "The tool rounds of this turn are used up (limit 10)",
+            EXECUTION_TREE_PROMPT_OPENING,
         ] {
             let written = render_prompt_tool_carrier(
                 &format!("{exhaustion}{MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}"),
@@ -2326,7 +2342,7 @@ mod tests {
     #[test]
     fn a_turn_stopped_at_the_round_cap_gives_up_its_tool_rows() {
         let summary_prompt =
-            user("[Tool results]\n[Tool attachments: 0]\nAgent exceeded maximum tool iterations");
+            user("[Tool results]\n[Tool attachments: 0]\nThe tool rounds of this turn are used up");
         let h = vec![
             sys("system"),
             user("t1"),
