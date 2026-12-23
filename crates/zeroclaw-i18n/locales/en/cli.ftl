@@ -1404,8 +1404,8 @@ turn-failed-attachment-omitted = [attachment omitted: the provider rejected it o
 turn-model-fallback-notice = ⚡ { $requested_model } ({ $requested_provider }) was unavailable; this reply was served by { $actual_model } ({ $actual_provider }).
 # Shown at the end of agent output when the tool call loop exhausted its
 # iteration budget and the agent cannot continue without exceeding limits.
-turn-max-iterations-reached = *Turn stopped: reached maximum tool iterations ({ $max_iterations }).*
-turn-execution-tree-budget-reached = *Turn stopped: exhausted the execution-tree iteration budget.*
+turn-max-iterations-reached = *Turn paused: reached maximum tool iterations ({ $max_iterations }). Reply "continue" to go on, or say what to change.*
+turn-execution-tree-budget-reached = *Turn paused: exhausted the execution-tree iteration budget. Reply "continue" to go on, or say what to change.*
 turn-context-window-exceeded-error = This request exceeds the selected model's context window. Reduce the request or enabled tools, or choose a model with a larger context window.
 # Breadcrumb injected into history where older turns were dropped to fit the
 # context budget; user-visible across channels, WS, RPC, ACP.

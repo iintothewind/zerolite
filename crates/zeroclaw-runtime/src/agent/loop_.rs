@@ -7600,7 +7600,7 @@ mod tests {
             assert!(result.contains("done"));
             if max_tool_iterations == 1 {
                 assert!(
-                    result.contains("Turn stopped: reached maximum tool iterations (1)"),
+                    result.contains("Turn paused: reached maximum tool iterations (1)"),
                     "third physical request must be the graceful summary: {result}"
                 );
             }
@@ -22394,13 +22394,21 @@ This is an example, not an invocation."#;
             HookBudgetScenario::PlainToNativeTrim => schema_tokens + result_tokens + 200,
             HookBudgetScenario::PlainToNativeFloor => schema_tokens - 1,
             HookBudgetScenario::SameModelCalibrated => initial_tokens + result_tokens + 200,
-            HookBudgetScenario::SummaryTrim
-            | HookBudgetScenario::SummaryFloor
-            | HookBudgetScenario::SummaryCalibrated => {
-                // Sized against the conservative pre-send number, so the
-                // opening request fits and the trim this scenario is about is
-                // the summary one (or, for the floor, the summary's own floor).
+            // Sized against the conservative pre-send number, so the opening
+            // request fits and the trim this scenario is about is the summary
+            // one (or, for the floor, the summary's own floor).
+            HookBudgetScenario::SummaryFloor => {
                 crate::agent::history_trim::conservative_estimate_tokens(initial_tokens) + 50
+            }
+            HookBudgetScenario::SummaryTrim | HookBudgetScenario::SummaryCalibrated => {
+                // Room for the prompt itself: the newest turn has to fit once
+                // the older one is gone.
+                let prompt_tokens = estimate_history_tokens(&[ChatMessage::user(
+                    crate::agent::history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX,
+                )]);
+                crate::agent::history_trim::conservative_estimate_tokens(initial_tokens)
+                    + prompt_tokens
+                    + 50
             }
         };
         let over_soft_budget = matches!(
@@ -22610,7 +22618,7 @@ This is an example, not an invocation."#;
                     tail.next()
                         .unwrap()
                         .content
-                        .contains("Agent exceeded maximum tool iterations")
+                        .contains("The tool rounds of this turn are used up")
                 );
                 assert!(
                     next.messages
@@ -22635,9 +22643,9 @@ This is an example, not an invocation."#;
                     .any(|m| m.content.contains(&"r".repeat(4000)))
             );
             assert!(
-                !history
-                    .iter()
-                    .any(|m| m.content.contains("Agent exceeded maximum tool iterations")),
+                !history.iter().any(|m| m
+                    .content
+                    .contains("The tool rounds of this turn are used up")),
                 "failed summary must not append a synthetic user turn"
             );
         }

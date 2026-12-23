@@ -1,11 +1,15 @@
 //! The max-iteration exit: when the loop exhausts its iterations, ask the
-//! LLM for a tools-free final summary (with step timeout + cancel select)
-//! and return it appended to the accumulated display text, or bail.
+//! LLM for a progress report (with step timeout + cancel select), shown while
+//! it is generated, and return it appended to the accumulated display text,
+//! or bail.
 
 use super::StreamDelta;
-use super::execution::SettledAttemptSummary;
+use super::execution::{LiveDelivery, ModelQueryTransport, SettledAttemptSummary};
 use super::knobs::{LoopKnobs, MaxIterationBehavior};
-use super::outcome::ToolLoopCancelled;
+use super::outcome::{
+    StreamCancelledAfterOutput, StreamInterruptedAfterOutput, ToolLoopCancelled,
+    is_tool_loop_cancelled,
+};
 use anyhow::Result;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
@@ -31,6 +35,23 @@ impl CompletionLimit {
                 format!("Agent exceeded maximum tool iterations ({limit})")
             }
             Self::ExecutionTree => "Agent exhausted the execution-tree iteration budget".into(),
+        }
+    }
+
+    /// The prompt that asks for the progress report: a planned pause to the
+    /// model, unlike [`Self::explanation`], which words the error exits.
+    fn report_prompt(self) -> String {
+        use crate::agent::history_trim::{
+            EXECUTION_TREE_PROMPT_OPENING, ITERATION_CAP_PROMPT_OPENING,
+            MAX_ITERATION_SUMMARY_PROMPT_SUFFIX,
+        };
+        match self {
+            Self::LocalIterations(limit) => format!(
+                "{ITERATION_CAP_PROMPT_OPENING}{limit}){MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}"
+            ),
+            Self::ExecutionTree => {
+                format!("{EXECUTION_TREE_PROMPT_OPENING}{MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}")
+            }
         }
     }
 
@@ -68,6 +89,34 @@ async fn emit_summary_attempt_usage(
                 .await;
         }
     }
+}
+
+/// How long a stopped live summary may take to hand back the text it already
+/// showed.
+const PARTIAL_SETTLE: Duration = Duration::from_secs(1);
+
+/// Keep the part of a cut summary the user already saw, marked as cut, the
+/// way the turn loop does. The prompt goes with it: it was sent, so the next
+/// request extends that prefix.
+fn persist_partial_summary(
+    history: &mut Vec<ChatMessage>,
+    new_messages_out: Option<&mut Vec<ChatMessage>>,
+    prompt: ChatMessage,
+    partial: &str,
+    marker_key: &str,
+) {
+    if partial.is_empty() {
+        return;
+    }
+    let marker = crate::i18n::get_required_cli_string(marker_key);
+    let rows = [
+        prompt,
+        ChatMessage::assistant(format!("{partial}\n\n{marker}")),
+    ];
+    if let Some(out) = new_messages_out {
+        out.extend_from_slice(&rows);
+    }
+    history.extend(rows);
 }
 
 /// What a tool call the model made in place of the summary is answered with.
@@ -192,18 +241,14 @@ pub(crate) async fn finish_after_max_iterations(
     // ZeroLite (delegation-turn R6): runtime-written, so it rides the
     // `[Tool results]` prompt carrier — stored as a `runtime` transcript row
     // and never counted as a turn boundary.
-    let summary_prompt = ChatMessage::user(render_prompt_tool_carrier(
-        &format!(
-            "{exhaustion}{}",
-            crate::agent::history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX
-        ),
-        &[],
-    ));
+    let summary_prompt = ChatMessage::user(render_prompt_tool_carrier(&limit.report_prompt(), &[]));
     let summary_prompt_mirror = summary_prompt.clone();
 
     enum SummaryCall {
-        Cancelled,
-        TimedOut(u64),
+        /// Stopped by the user, with the text already shown.
+        Cancelled(String),
+        /// Stopped by `step_timeout_secs`, with the text already shown.
+        TimedOut(u64, String),
         Done(Result<zeroclaw_providers::ChatResponse>),
     }
     // Collect the summary call's settled attempts so they can be projected
@@ -211,6 +256,15 @@ pub(crate) async fn finish_after_max_iterations(
     // final-summary billed work. Declared outside the call block so the
     // match arms below can read it after the future completes.
     let mut summary_attempts = Vec::new();
+    let live = event_tx.is_some() || on_delta.is_some();
+    let delivered = parking_lot::Mutex::new(LiveDelivery::default());
+    // A child token, so the step timeout can stop the stream the way a user
+    // cancel does and get the shown text back.
+    let stop =
+        cancellation_token.map_or_else(CancellationToken::new, CancellationToken::child_token);
+    if stop.is_cancelled() {
+        return Err(ToolLoopCancelled.into());
+    }
     let summary_call = {
         // Preparation and hooks belong to the same timeout/cancellation scope
         // as dispatch; only a successful summary persists the prompt.
@@ -424,12 +478,24 @@ pub(crate) async fn finish_after_max_iterations(
             // was the one tool-loop provider call that skipped the budget check and
             // recorded no cost; through the seam it now fails closed when the turn's
             // budget is exhausted and its token usage is charged like any in-loop
-            // call. Metering is a no-op when the turn is unscoped. The stream is
-            // consumed into a buffer: a long summary over a large prefill must not
-            // hit the provider's total non-streaming request timeout.
-            let transport = crate::agent::turn::execution::ModelQueryTransport::BufferedStream {
-                cancellation_token,
-                turn_id,
+            // call. Metering is a no-op when the turn is unscoped. The provider
+            // stream is consumed either way: a long summary over a large prefill
+            // must not hit the provider's total non-streaming request timeout.
+            // With a live sink it is also shown as it arrives.
+            let transport = if live {
+                ModelQueryTransport::LiveStream {
+                    cancellation_token: Some(&stop),
+                    turn_id,
+                    on_delta,
+                    event_tx,
+                    draft_reasoning: knobs.draft_reasoning,
+                    delivered: &delivered,
+                }
+            } else {
+                ModelQueryTransport::BufferedStream {
+                    cancellation_token: Some(&stop),
+                    turn_id,
+                }
             };
             // A reply that calls a tool instead of writing text is settled
             // below, without another request.
@@ -437,47 +503,82 @@ pub(crate) async fn finish_after_max_iterations(
                 .run_model_query(summary_request, transport, &mut summary_attempts)
                 .await
         };
-        match pacing.step_timeout_secs {
-            Some(step_secs) if step_secs > 0 => {
-                let step_timeout = Duration::from_secs(step_secs);
-                if let Some(token) = cancellation_token {
-                    tokio::select! {
-                        () = token.cancelled() => SummaryCall::Cancelled,
-                        result = tokio::time::timeout(step_timeout, summary_future) => match result {
-                            Ok(inner) => SummaryCall::Done(inner),
-                            Err(_) => SummaryCall::TimedOut(step_secs),
-                        },
-                    }
-                } else {
-                    match tokio::time::timeout(step_timeout, summary_future).await {
-                        Ok(inner) => SummaryCall::Done(inner),
-                        Err(_) => SummaryCall::TimedOut(step_secs),
+        let mut summary_future = Box::pin(summary_future);
+        let step_timeout = async {
+            match pacing.step_timeout_secs {
+                Some(step_secs) if step_secs > 0 => {
+                    tokio::time::sleep(Duration::from_secs(step_secs)).await;
+                    step_secs
+                }
+                _ => std::future::pending().await,
+            }
+        };
+        // Biased: a cancelled stream ends itself and returns the shown text,
+        // which the bare cancel arm would drop.
+        let timed_out = tokio::select! {
+            biased;
+            result = &mut summary_future => Err(SummaryCall::Done(result)),
+            () = stop.cancelled() => Ok(None),
+            step_secs = step_timeout => Ok(Some(step_secs)),
+        };
+        match timed_out {
+            Err(done) => done,
+            Ok(timed_out) => {
+                let mut partial = String::new();
+                if live {
+                    stop.cancel();
+                    if let Ok(Err(error)) =
+                        tokio::time::timeout(PARTIAL_SETTLE, &mut summary_future).await
+                        && let Some(cut) = error.downcast_ref::<StreamCancelledAfterOutput>()
+                    {
+                        partial.clone_from(&cut.partial_text);
                     }
                 }
-            }
-            _ => {
-                if let Some(token) = cancellation_token {
-                    tokio::select! {
-                        () = token.cancelled() => SummaryCall::Cancelled,
-                        result = summary_future => SummaryCall::Done(result),
-                    }
-                } else {
-                    SummaryCall::Done(summary_future.await)
+                match timed_out {
+                    Some(step_secs) => SummaryCall::TimedOut(step_secs, partial),
+                    None => SummaryCall::Cancelled(partial),
                 }
             }
         }
     };
 
     let resp = match summary_call {
-        SummaryCall::Cancelled => {
+        SummaryCall::Cancelled(partial) => {
+            persist_partial_summary(
+                history,
+                new_messages_out,
+                summary_prompt,
+                &partial,
+                "turn-interrupted-by-user",
+            );
             return Err(ToolLoopCancelled.into());
         }
-        SummaryCall::TimedOut(step_secs) => {
+        SummaryCall::TimedOut(step_secs, partial) => {
+            persist_partial_summary(
+                history,
+                new_messages_out,
+                summary_prompt,
+                &partial,
+                "turn-stream-interrupted",
+            );
             return Err(TurnStop::close_out(
                 TurnStopCode::MaxIterations,
                 format!("Final summary LLM call timed out after {step_secs}s (step_timeout_secs)"),
             )
             .into());
+        }
+        SummaryCall::Done(Err(e)) if is_tool_loop_cancelled(&e) => {
+            emit_summary_attempt_usage(event_tx, &summary_attempts).await;
+            if let Some(cut) = e.downcast_ref::<StreamCancelledAfterOutput>() {
+                persist_partial_summary(
+                    history,
+                    new_messages_out,
+                    summary_prompt,
+                    &cut.partial_text,
+                    "turn-interrupted-by-user",
+                );
+            }
+            return Err(e);
         }
         SummaryCall::Done(Err(e)) => {
             ::zeroclaw_log::record!(
@@ -495,6 +596,15 @@ pub(crate) async fn finish_after_max_iterations(
                 "final summary LLM call failed after iteration exhaustion; bailing"
             );
             emit_summary_attempt_usage(event_tx, &summary_attempts).await;
+            if let Some(cut) = e.downcast_ref::<StreamInterruptedAfterOutput>() {
+                persist_partial_summary(
+                    history,
+                    new_messages_out,
+                    summary_prompt,
+                    &cut.partial_text,
+                    "turn-stream-interrupted",
+                );
+            }
             // The provider error stays the source; the stop rides alongside
             // it so the exit is typed without losing what actually failed.
             return Err(zeroclaw_api::turn_stop::tag(
@@ -604,17 +714,19 @@ pub(crate) async fn finish_after_max_iterations(
     if raw_text.is_empty() {
         return Err(limit.stop().into());
     }
-    // The summary is raw provider text, and emitting it as a chunk makes this
-    // a new automatic display sink: ACP renders `agent_message_chunk` live,
-    // while gateway and RPC forward the same chunk without another
-    // normalization step. Apply the display hygiene the ordinary final
-    // response already gets before anything is emitted -- strip hidden think
-    // content and trailing terminal markers, then withhold text that looks
-    // like an internal tool-protocol envelope. A summary is text, never a
-    // call, so the tools-free detector is the matching contract.
+    // The live guards already cleaned what was streamed. The full text gets
+    // the same display hygiene here, for the part that was not (a provider
+    // that does not stream, a held-back tail) and for the returned text:
+    // strip hidden think content and trailing terminal markers, then withhold
+    // text that looks like an internal tool-protocol envelope. A summary is
+    // text, never a call, so the tools-free detector is the matching contract.
+    let LiveDelivery {
+        visible_text: shown,
+        protocol_suppressed: live_suppressed,
+    } = delivered.into_inner();
     let display_text = strip_trailing_terminal_markers(&strip_think_tags(&raw_text));
-    let protocol_suppressed =
-        super::protocol_detect::detect_internal_protocol_without_tools(&display_text).is_some();
+    let protocol_suppressed = live_suppressed
+        || super::protocol_detect::detect_internal_protocol_without_tools(&display_text).is_some();
     if protocol_suppressed {
         ::zeroclaw_log::record!(
             WARN,
@@ -631,7 +743,12 @@ pub(crate) async fn finish_after_max_iterations(
         );
     }
     let display_text = if protocol_suppressed {
-        crate::i18n::get_required_cli_string("channel-runtime-malformed-tool-output").to_string()
+        let notice = crate::i18n::get_required_cli_string("channel-runtime-malformed-tool-output");
+        if shown.trim().is_empty() {
+            notice
+        } else {
+            format!("{shown}\n\n{notice}")
+        }
     } else {
         display_text
     };
@@ -647,19 +764,17 @@ pub(crate) async fn finish_after_max_iterations(
         out.push(summary_msg.clone());
     }
     history.push(summary_msg);
-    let segment = format!("{display_text}\n\n{stop_reason}");
-    // This summary is the turn's only visible output on the max-iteration
-    // exit path, and it comes from a buffered call (the stream, if any, is
-    // consumed with no live sinks) — no delta reached a client, so unlike the
-    // normal final-response path this emit needs no live-vs-post-hoc guard. Only the
-    // newly-produced segment goes out; `accumulated_display_text` holds
-    // narration earlier iterations already streamed, and resending it here
-    // would duplicate it in the client.
+    // Only what the live stream has not shown goes out: nothing but the stop
+    // reason after a complete stream, everything after a buffered call.
+    // `accumulated_display_text` holds narration earlier iterations already
+    // streamed, and resending it here would duplicate it in the client.
+    let unsent = super::parse_response::unforwarded_narration(&display_text, &shown);
+    let segment = format!("{unsent}\n\n{stop_reason}");
     super::events::emit_posthoc_turn_chunk(event_tx, &segment).await;
     if let Some(tx) = on_delta {
         let _ = tx.send(StreamDelta::Text(segment.clone())).await;
     }
-    accumulated_display_text.push_str(&segment);
+    accumulated_display_text.push_str(&format!("{display_text}\n\n{stop_reason}"));
     Ok(accumulated_display_text)
 }
 
@@ -877,7 +992,7 @@ mod graceful_summary_metering_tests {
     }
 
     #[tokio::test]
-    async fn graceful_summary_consumes_provider_stream_and_emits_once() {
+    async fn graceful_summary_streams_live_and_then_sends_only_the_stop_reason() {
         let stream_calls = Arc::new(AtomicUsize::new(0));
         let chat_calls = Arc::new(AtomicUsize::new(0));
         let provider = StreamingSummaryProvider {
@@ -902,8 +1017,279 @@ mod graceful_summary_metering_tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(chunks.len(), 1, "expected one post-hoc chunk: {chunks:?}");
-        assert!(chunks[0].contains("streamed summary"), "{chunks:?}");
+        assert_eq!(chunks.len(), 2, "live text, then the notice: {chunks:?}");
+        assert_eq!(chunks[0], "streamed summary");
+        assert!(!chunks[1].contains("streamed summary"), "{chunks:?}");
+        assert!(chunks[1].contains("Turn paused:"), "{chunks:?}");
+        assert_eq!(chunks.concat(), out);
+    }
+
+    #[tokio::test]
+    async fn graceful_summary_without_a_sink_still_streams_into_a_buffer() {
+        let stream_calls = Arc::new(AtomicUsize::new(0));
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let provider = StreamingSummaryProvider {
+            stream_calls: Arc::clone(&stream_calls),
+            chat_calls: Arc::clone(&chat_calls),
+        };
+        let out = run_summary(&provider).await.expect("buffered summary");
+        assert!(out.starts_with("streamed summary\n\n"), "{out}");
+        assert_eq!(stream_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// How [`ScriptedStreamProvider`] ends its stream.
+    #[derive(Clone, Copy)]
+    enum StreamEnd {
+        Final,
+        Error,
+        Hang,
+    }
+
+    /// Streams the given text deltas, then ends as told. `chat` is an error.
+    struct ScriptedStreamProvider {
+        deltas: &'static [&'static str],
+        end: StreamEnd,
+    }
+
+    #[async_trait]
+    impl ModelProvider for ScriptedStreamProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("unused")
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            anyhow::bail!("shown text must not be generated again")
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn stream_chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+            _options: zeroclaw_providers::traits::StreamOptions,
+        ) -> futures_util::stream::BoxStream<
+            'static,
+            zeroclaw_providers::traits::StreamResult<zeroclaw_api::model_provider::StreamEvent>,
+        > {
+            use futures_util::StreamExt;
+            use zeroclaw_api::model_provider::{StreamChunk, StreamError, StreamEvent};
+            let deltas = futures_util::stream::iter(
+                self.deltas
+                    .iter()
+                    .map(|delta| Ok(StreamEvent::TextDelta(StreamChunk::delta(*delta)))),
+            );
+            match self.end {
+                StreamEnd::Final => deltas
+                    .chain(futures_util::stream::iter([Ok(StreamEvent::Final)]))
+                    .boxed(),
+                StreamEnd::Error => deltas
+                    .chain(futures_util::stream::iter([Err(
+                        StreamError::ModelProvider("connection lost".into()),
+                    )]))
+                    .boxed(),
+                StreamEnd::Hang => deltas.chain(futures_util::stream::pending()).boxed(),
+            }
+        }
+    }
+
+    impl Attributable for ScriptedStreamProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+        fn alias(&self) -> &str {
+            "scripted-stream-provider"
+        }
+    }
+
+    struct LiveRun {
+        result: anyhow::Result<String>,
+        chunks: Vec<String>,
+        history: Vec<ChatMessage>,
+        new_messages: Vec<ChatMessage>,
+    }
+
+    /// Run the exit with an event sink. `cancel_on_text` cancels the turn when
+    /// the first chunk arrives.
+    async fn run_live(
+        provider: &ScriptedStreamProvider,
+        pacing: PacingConfig,
+        cancel_on_text: bool,
+    ) -> LiveRun {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let token = tokio_util::sync::CancellationToken::new();
+        let mut history = vec![ChatMessage::user("do the work")];
+        let mut new_messages = Vec::new();
+        let knobs = LoopKnobs::default();
+        let multimodal_config = MultimodalConfig::default();
+        let run = async {
+            let result = finish_after_max_iterations(
+                &mut None,
+                provider,
+                &mut history,
+                "custom",
+                "test-model",
+                "test-model",
+                None,
+                &pacing,
+                Some(&token),
+                CompletionLimit::LocalIterations(2),
+                String::new(),
+                "trace-req-test",
+                &knobs,
+                Some(&tx),
+                None,
+                Some(&mut new_messages),
+                None,
+                &multimodal_config,
+                None,
+                None,
+                None,
+                None,
+                |_, _| ResolvedContextLimits::legacy_fallback(0),
+                &mut false,
+                None,
+                &crate::observability::NoopObserver,
+                None,
+                SummaryPrefix::default(),
+            )
+            .await;
+            drop(tx);
+            result
+        };
+        let collect = async {
+            let mut chunks = Vec::new();
+            while let Some(event) = rx.recv().await {
+                if let TurnEvent::Chunk { delta } = event {
+                    chunks.push(delta);
+                    if cancel_on_text {
+                        token.cancel();
+                    }
+                }
+            }
+            chunks
+        };
+        let (result, chunks) = tokio::join!(run, collect);
+        LiveRun {
+            result,
+            chunks,
+            history,
+            new_messages,
+        }
+    }
+
+    /// The cut summary is kept with its prompt and a marker, in both ledgers.
+    fn assert_partial_kept(run: &LiveRun, marker_key: &str) {
+        let marker = crate::i18n::get_required_cli_string(marker_key);
+        for rows in [&run.history[1..], &run.new_messages[..]] {
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert!(
+                crate::agent::history_trim::is_max_iteration_summary_prompt(&rows[0].content),
+                "{rows:?}"
+            );
+            assert_eq!(rows[1].role, "assistant");
+            assert_eq!(rows[1].content, format!("first part\n\n{marker}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn live_summary_arrives_in_pieces_and_is_not_repeated() {
+        let provider = ScriptedStreamProvider {
+            deltas: &["first part, ", "second part, ", "end"],
+            end: StreamEnd::Final,
+        };
+        let run = run_live(&provider, PacingConfig::default(), false).await;
+        let out = run.result.expect("live summary");
+        assert!(run.chunks.len() > 2, "{:?}", run.chunks);
+        assert_eq!(run.chunks.concat(), out);
+        assert_eq!(out.matches("second part").count(), 1);
+        assert_eq!(
+            run.history.last().unwrap().content,
+            "first part, second part, end"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_summary_withholds_tool_protocol() {
+        let provider = ScriptedStreamProvider {
+            deltas: &[
+                "Report. ",
+                "<tool_call>{\"name\": \"shell\", ",
+                "\"arguments\": {\"command\": \"ls\"}}</tool_call>",
+            ],
+            end: StreamEnd::Final,
+        };
+        let run = run_live(&provider, PacingConfig::default(), false).await;
+        let out = run.result.expect("live summary");
+        let shown = run.chunks.concat();
+        assert_eq!(shown, out);
+        assert!(shown.starts_with("Report. "), "{shown}");
+        assert!(
+            !shown.contains("tool_call") && !shown.contains("shell"),
+            "{shown}"
+        );
+        assert!(shown.contains("internal tool-call format error"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn broken_live_summary_keeps_what_was_shown() {
+        let provider = ScriptedStreamProvider {
+            deltas: &["first part"],
+            end: StreamEnd::Error,
+        };
+        let run = run_live(&provider, PacingConfig::default(), false).await;
+        let error = run.result.as_ref().expect_err("the stream broke");
+        assert_eq!(
+            zeroclaw_api::turn_stop::turn_stop(error)
+                .expect("typed")
+                .code,
+            zeroclaw_api::turn_stop::TurnStopCode::MaxIterations
+        );
+        assert_partial_kept(&run, "turn-stream-interrupted");
+    }
+
+    #[tokio::test]
+    async fn cancelled_live_summary_keeps_what_was_shown() {
+        let provider = ScriptedStreamProvider {
+            deltas: &["first part"],
+            end: StreamEnd::Hang,
+        };
+        let run = run_live(&provider, PacingConfig::default(), true).await;
+        let error = run.result.as_ref().expect_err("the user cancelled");
+        assert!(super::is_tool_loop_cancelled(error), "{error:?}");
+        assert_partial_kept(&run, "turn-interrupted-by-user");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_live_summary_keeps_what_was_shown() {
+        let provider = ScriptedStreamProvider {
+            deltas: &["first part"],
+            end: StreamEnd::Hang,
+        };
+        let pacing = PacingConfig {
+            step_timeout_secs: Some(5),
+            ..PacingConfig::default()
+        };
+        let run = run_live(&provider, pacing, false).await;
+        let error = run.result.as_ref().expect_err("the step timed out");
+        assert!(error.to_string().contains("timed out after 5s"), "{error}");
+        assert!(!super::is_tool_loop_cancelled(error), "{error:?}");
+        assert_partial_kept(&run, "turn-stream-interrupted");
     }
 
     async fn run_summary(provider: &dyn ModelProvider) -> anyhow::Result<String> {
@@ -933,7 +1319,7 @@ mod graceful_summary_metering_tests {
         // on `wrap-up summary` alone, so the stop-reason assertion pins the
         // user-observed contract.
         assert!(
-            out.contains("Turn stopped: reached maximum tool iterations (2)"),
+            out.contains("Turn paused: reached maximum tool iterations (2)"),
             "stop reason with iteration count must reach returned output: {out}"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1, "provider called once");
@@ -1218,7 +1604,7 @@ mod graceful_summary_metering_tests {
             }
         }
 
-        for budget in [512, 1] {
+        for budget in [1024, 1] {
             let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
             let provider = CapturingProvider {
                 seen: Arc::clone(&seen),
@@ -1283,7 +1669,7 @@ mod graceful_summary_metering_tests {
             assert!(!history.iter().any(|m| m.content.contains("obsolete")));
             assert!(!history.iter().any(|m| m.content.contains("hook context")));
             let captured = seen.lock().unwrap();
-            if budget == 512 {
+            if budget == 1024 {
                 assert!(result.unwrap().contains("execution-tree iteration budget"));
                 assert_eq!(captured.len(), 1);
                 assert!(captured[0].contains("latest real question"));
@@ -1331,7 +1717,7 @@ mod graceful_summary_metering_tests {
         let image_reference = format!("data:image/png;base64,{PNG_B64}");
         let multimodal_config = MultimodalConfig::default();
 
-        for budget in [4096, 512] {
+        for budget in [8192, 1024] {
             let assistant_content = super::super::parse_response::build_native_assistant_history(
                 "",
                 &[zeroclaw_api::model_provider::ToolCall {
@@ -1441,12 +1827,12 @@ mod graceful_summary_metering_tests {
                 "the quarantined paired tool image reached the summary provider: {}",
                 captured[0]
             );
-            assert_eq!(crumb_present, budget == 512);
+            assert_eq!(crumb_present, budget == 1024);
             assert_eq!(
                 history
                     .iter()
                     .any(|message| message.content.contains("obsolete")),
-                budget == 4096
+                budget == 8192
             );
         }
     }
@@ -2337,7 +2723,7 @@ mod graceful_summary_metering_tests {
             "chunk must carry the summary text: {delta}"
         );
         assert!(
-            delta.contains("Turn stopped: reached maximum tool iterations (2)"),
+            delta.contains("Turn paused: reached maximum tool iterations (2)"),
             "chunk must carry the max-iterations stop reason: {delta}"
         );
         assert!(
@@ -2433,7 +2819,7 @@ mod graceful_summary_metering_tests {
             "visible summary text must survive: {delta}"
         );
         assert!(
-            delta.contains("Turn stopped: reached maximum tool iterations (2)"),
+            delta.contains("Turn paused: reached maximum tool iterations (2)"),
             "chunk must still carry the stop reason: {delta}"
         );
         assert!(
@@ -2454,7 +2840,7 @@ mod graceful_summary_metering_tests {
             "visible summary text must survive: {delta}"
         );
         assert!(
-            delta.contains("Turn stopped: reached maximum tool iterations (2)"),
+            delta.contains("Turn paused: reached maximum tool iterations (2)"),
             "chunk must still carry the stop reason: {delta}"
         );
     }
@@ -2501,7 +2887,7 @@ mod graceful_summary_metering_tests {
             "suppressed protocol output must fall back to the safe notice: {delta}"
         );
         assert!(
-            delta.contains("Turn stopped: reached maximum tool iterations (2)"),
+            delta.contains("Turn paused: reached maximum tool iterations (2)"),
             "chunk must still carry the stop reason: {delta}"
         );
         assert!(
@@ -2565,17 +2951,12 @@ mod tests {
     /// must follow what this exit actually writes for every limit kind.
     #[test]
     fn the_summary_prompt_this_exit_writes_is_recognised() {
-        use crate::agent::history_trim::{
-            MAX_ITERATION_SUMMARY_PROMPT_SUFFIX, is_max_iteration_summary_prompt,
-        };
+        use crate::agent::history_trim::is_max_iteration_summary_prompt;
         for limit in [
             CompletionLimit::LocalIterations(10),
             CompletionLimit::ExecutionTree,
         ] {
-            let prompt = format!(
-                "{}{MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}",
-                limit.explanation()
-            );
+            let prompt = limit.report_prompt();
             assert!(is_max_iteration_summary_prompt(&prompt), "{prompt}");
         }
     }

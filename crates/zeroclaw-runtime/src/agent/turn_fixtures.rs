@@ -105,9 +105,9 @@ impl ModelProvider for ScriptedProvider {
             .iter()
             .map(|message| (message.role.clone(), message.content.clone()))
             .collect();
-        let summary_prompt = messages
-            .last()
-            .is_some_and(|(_, content)| content.contains("Summarize what you accomplished"));
+        let summary_prompt = messages.last().is_some_and(|(_, content)| {
+            content.contains(crate::agent::history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX)
+        });
         let tools: Option<Vec<String>> = request
             .tools
             .map(|specs| specs.iter().map(|spec| spec.name.clone()).collect());

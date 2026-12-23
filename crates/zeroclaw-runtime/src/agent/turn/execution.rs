@@ -90,6 +90,28 @@ pub enum ModelQueryTransport<'a> {
         cancellation_token: Option<&'a tokio_util::sync::CancellationToken>,
         turn_id: &'a str,
     },
+    /// [`Self::BufferedStream`] shown while it is generated: text and
+    /// reasoning go to the turn's live sinks through the same guards as a
+    /// loop iteration's. Once an event reached `event_tx`, a broken stream is
+    /// an error instead of a `chat` replay, which would show the text twice.
+    LiveStream {
+        cancellation_token: Option<&'a tokio_util::sync::CancellationToken>,
+        turn_id: &'a str,
+        on_delta: Option<&'a tokio::sync::mpsc::Sender<super::StreamDelta>>,
+        event_tx: Option<&'a tokio::sync::mpsc::Sender<zeroclaw_api::agent::TurnEvent>>,
+        draft_reasoning: StreamReasoningMode,
+        /// Filled with what the sinks received, so the caller sends only the
+        /// rest.
+        delivered: &'a parking_lot::Mutex<LiveDelivery>,
+    },
+}
+
+/// What a [`ModelQueryTransport::LiveStream`] put on the live sinks.
+#[derive(Debug, Default)]
+pub struct LiveDelivery {
+    pub visible_text: String,
+    /// The text guard withheld something that looks like tool protocol.
+    pub protocol_suppressed: bool,
 }
 
 impl ResolvedModelAccess<'_> {
@@ -125,12 +147,40 @@ impl ResolvedModelAccess<'_> {
             thinking,
         };
         let scope = zeroclaw_providers::dispatch::AccountedChatScope::new();
-        let result = match transport {
+        // (cancellation, turn id, draft sink, event sink, reasoning, receipt)
+        let stream = match transport {
+            _ if !self.model_provider.supports_streaming() => None,
+            ModelQueryTransport::Chat => None,
             ModelQueryTransport::BufferedStream {
                 cancellation_token,
                 turn_id,
-            } if self.model_provider.supports_streaming() => {
-                crate::agent::turn::provider_call::stream_with_chat_recovery(
+            } => Some((
+                cancellation_token,
+                turn_id,
+                None,
+                None,
+                StreamReasoningMode::Off,
+                None,
+            )),
+            ModelQueryTransport::LiveStream {
+                cancellation_token,
+                turn_id,
+                on_delta,
+                event_tx,
+                draft_reasoning,
+                delivered,
+            } => Some((
+                cancellation_token,
+                turn_id,
+                on_delta,
+                event_tx,
+                draft_reasoning,
+                Some(delivered),
+            )),
+        };
+        let result = match stream {
+            Some((cancellation_token, turn_id, on_delta, event_tx, draft_reasoning, delivered)) => {
+                let call = crate::agent::turn::provider_call::stream_with_chat_recovery(
                     &scope,
                     crate::agent::turn::provider_call::StreamCallSpec {
                         provider: self.model_provider,
@@ -139,10 +189,10 @@ impl ResolvedModelAccess<'_> {
                         dispatch_model: self.dispatch_model,
                         temperature: self.temperature,
                         cancellation_token,
-                        on_delta: None,
-                        event_tx: None,
+                        on_delta,
+                        event_tx,
                         strict_tool_parsing: false,
-                        draft_reasoning: StreamReasoningMode::Off,
+                        draft_reasoning,
                         policy: ToolRoundPolicy::Batch,
                         guard_tools: None,
                         image_recovery_messages: None,
@@ -154,10 +204,16 @@ impl ResolvedModelAccess<'_> {
                     },
                     request,
                 )
-                .await
-                .result
+                .await;
+                if let Some(delivered) = delivered {
+                    *delivered.lock() = LiveDelivery {
+                        visible_text: call.visible_text,
+                        protocol_suppressed: call.protocol_suppressed,
+                    };
+                }
+                call.result
             }
-            _ => {
+            None => {
                 let dispatcher = ProviderDispatch::from_ref(self.model_provider);
                 scope
                     // The route identity records the model that actually serves
