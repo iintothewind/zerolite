@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { inflateSync } from 'node:zlib';
 import {
+  areaCrop,
+  capturedArea,
   createPngWriter,
   dataUrlBytes,
   exportXhtmlPng,
@@ -18,7 +20,7 @@ test('dataUrlBytes counts decoded bytes, padding included', () => {
 });
 
 test('every function the frame bridge embeds is self-contained', () => {
-  for (const fn of [serializeDocument, rasterizeXhtml, measureDocument, findContentBox, exportXhtmlPng, createPngWriter]) {
+  for (const fn of [capturedArea, areaCrop, serializeDocument, rasterizeXhtml, measureDocument, findContentBox, exportXhtmlPng, createPngWriter]) {
     const source = fn.toString();
     // Re-creating it from its own text must work without any module scope.
     const rebuilt = new Function(`return (${source});`)();
@@ -231,6 +233,13 @@ test('findContentBox trims the edge colour and keeps a margin, inside the page',
     (w, h) => paint(w, h, [0, 0, 0, 0], [255, 0, 0, 255], { x: 0, y: 290, w: 10, h: 10 }),
   );
   assert.deepEqual(edge.value, { x: 0, y: 274, width: 26, height: 26 }, 'clamped to the page');
+});
+
+test('a whole-frame screenshot covers the drawn box, or the page when nothing is drawn', () => {
+  const area = capturedArea({ x: 307, y: 484, width: 632, height: 632 }, 1246, 1600);
+  assert.deepEqual(area, { region: [307, 484, 632, 632], page: [1246, 1600] });
+  assert.deepEqual(areaCrop(area), { x: 307, y: 484, w: 632, h: 632 });
+  assert.deepEqual(capturedArea(null, 1246.4, 1600), { region: [0, 0, 1246, 1600], page: [1246, 1600] });
 });
 
 test('findContentBox returns null for a blank page and samples a big page at low resolution', async () => {

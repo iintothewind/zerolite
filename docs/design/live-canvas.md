@@ -109,7 +109,7 @@ rendered.
   `maxScale`). Without the hint an agent answered from the whole-page
   screenshot and named the wrong text (conversation e82f1a13); it read the
   right text only after cropping the screenshot itself with PIL. Without
-  `region` a screenshot captures the whole frame as before.
+  `region` a screenshot captures what the frame draws (R24).
 
 - **R12: Images are inlined on the server; the model never handles base64.**
   The frame CSP keeps `connect-src 'none'`, and an image pasted as base64
@@ -336,6 +336,19 @@ rendered.
   taken: it would have to bend R21's lock around a frame the window does
   not show, and a selection on an old frame is usually the start of
   changing it, which needs `load_frame` anyway.
+- **R24: A screenshot without `region` is trimmed to what the page draws.**
+  A 600x600 drawing in a 1246x1600 window filled about 30% of the image, and
+  the agent checked its work on mostly blank pixels. The viewer finds the
+  drawn part with `findContentBox`, the pixel rule of the export (R16; a
+  box around the visible elements was rejected there, because a full-screen
+  wrapper counts as content), keeps a 16 CSS px margin, and enlarges a small
+  result like a region (R11). A page with nothing drawn is captured whole.
+  The answer carries `area` (`{region, page}`, page CSS px, `CapturedArea`),
+  and the tool says "region x,y,w,h of the WxH page", so the agent can map
+  the image back to `region` coordinates and still knows where on the page
+  the content sits. `region: [0, 0, W, H]` gives the untrimmed page. An
+  explicit `region` is captured exactly as asked. A page with a gradient or
+  image background has no blank edge to trim and is captured whole.
 
 ## Limits
 
