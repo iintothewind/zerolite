@@ -97,12 +97,18 @@
   Ownership still applies: another agent's id reads as not found. The web
   chat shows the same id as `#id` on every stored bubble and tool card
   (`webui.md` behavior 11).
+- **R9 — One message can be read exactly and whole.** `before: 0` with
+  `after: 0` returns the anchor alone, without the turn's `user` row: paging
+  a long tool output would otherwise repeat the question on every page.
+  There is no separate `message_id` parameter, which would only duplicate
+  the anchor. A line over 2000 characters (minified JSON) is continued with
+  `char_offset`; a cut that cannot be continued hides stored data.
 
 ## Where upstream conflicts
 
 | # | Upstream | ZeroLite (this page) | Grounded in |
 |---|---|---|---|
-| 1 | No agent-facing search tool: `sessions_list` lists, `sessions_history` reads only the last N messages | `session_search` returns matching message IDs (`sessions.id` = FTS rowid) with session key, turn, kind, role, tool name, timestamp, and snippet; tool calls and tool results are searched too unless `ignore_tool_calls` is true (R6). `sessions_history` accepts `around_message_id` (+ before/after) to read around any hit, always starting with the anchor turn's `user` row, and `include_tools` (default false) to show tool rows. A tool row's body is shown one window of lines at a time (`line_offset` / `line_limit`, default the first 50 lines, each line cut at 2000 characters); a cut body ends with the `line_offset` that continues it. Chat rows are never cut | R1 |
+| 1 | No agent-facing search tool: `sessions_list` lists, `sessions_history` reads only the last N messages | `session_search` returns matching message IDs (`sessions.id` = FTS rowid) with session key, turn, kind, role, tool name, timestamp, and snippet; tool calls and tool results are searched too unless `ignore_tool_calls` is true (R6). `sessions_history` accepts `around_message_id` (+ before/after) to read around any hit, always starting with the anchor turn's `user` row unless `before` and `after` are both 0 (exactly the anchor, R9), and `include_tools` (default false) to show tool rows. A tool row's body is shown one window of lines at a time (`line_offset` / `line_limit`, default the first 50 lines, each line cut at 2000 characters from `char_offset`, default 0); a cut body ends with the `line_offset` that continues it, a cut line with its `line_offset` / `line_limit` / `char_offset`. Chat rows are never cut | R1 |
 | 2 | No ownership scoping at the tool layer | `session_search` and history reads are scoped to the calling agent/channel; cross-session leakage is a defect, not a misconfiguration. Registration lives in `crates/zeroclaw-runtime/src/tools/mod.rs` (`SessionOwnershipScope::with_channels`); it was lost in the v0.8.6 merge (`1f379c6de`) and restored with the transcript rework | R2 |
 | 3 | External-content FTS5 index over `sessions(session_key, content)` with sync triggers; transcripts rewritten wholesale on trim | Schema version 2 (`PRAGMA user_version`): `sessions` gains `kind`/`turn`/`tool_name`/`tool_call_id`, `session_metadata` gains `context_start_id`; contentless `sessions_fts` fed by the writers (`session_fts.rs`: `index_text`, `match_query`, `snippet`); gateway turns use `append_turn` + `set_context_start`, restore uses `load_context`. A v1 store is migrated in place on open (kinds and turns backfilled, index rebuilt). Upstream's authorized session effects (#11234, #12239) write through the same writers: `append_authorized` inserts via `append_on`/`insert_row` inside its authorizing transaction, both deletes share one row-delete helper, `try_load` returns chat rows only | R3 — an upstream change to the `sessions` columns or the FTS schema is a conflict with this page: report it, do not take it |
 | 4 | No fallback for a keyword that matches nothing | Exact tier, then (when it is empty and `has_window_terms` holds) an approximate tier over the keyword's `recall_terms`, BM25-ranked (`MessageMatch::Approximate`, `ORDER BY sessions_fts.rank`); output first line `No exact match. N closest message(s) …` | R4 |
@@ -117,7 +123,7 @@
   returns IDs with session key + snippet; a Chinese substring (`查询` in
   `数据库查询效率`) matches; tool output is found; `sessions_history` with
   `around_message_id` returns messages around the anchor starting with the
-  turn's user row; a query from one agent/channel cannot return another's
+  turn's user row, and only the anchor with `before` and `after` both 0; a query from one agent/channel cannot return another's
   sessions; a trim leaves every stored turn in `GET
   /api/sessions/{id}/messages`. If any of these fails, the feature is gone
   even if the commits are present.

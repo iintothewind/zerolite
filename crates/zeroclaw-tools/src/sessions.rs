@@ -703,7 +703,7 @@ impl Tool for SessionsHistoryTool {
     }
 
     fn description(&self) -> &str {
-        "Read the message history of one of this agent's own sessions. Returns the last N messages of session_id, or the messages around around_message_id when that anchor is set; an anchored read starts with the user message of the anchor's turn. A message id (shown as #12345 in the web chat, returned by session_search) is unique across all sessions, so around_message_id alone is enough: omit session_id and the owning session is found from the id. Tool calls and tool results are left out unless include_tools is true; their bodies are shown 50 lines at a time (line_offset / line_limit)."
+        "Read the message history of one of this agent's own sessions. Returns the last N messages of session_id, or the messages around around_message_id when that anchor is set; an anchored read starts with the user message of the anchor's turn, unless before and after are both 0, which returns exactly that one message. A message id (shown as #12345 in the web chat, returned by session_search) is unique across all sessions, so around_message_id alone is enough: omit session_id and the owning session is found from the id. Tool calls and tool results are left out unless include_tools is true; their bodies are shown 50 lines at a time (line_offset / line_limit), 2000 characters of each line (char_offset)."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -724,11 +724,11 @@ impl Tool for SessionsHistoryTool {
                 },
                 "before": {
                     "type": "integer",
-                    "description": "Messages before the anchor to include (default: 5)"
+                    "description": "Messages before the anchor to include (default: 5). Set before and after both to 0 to get exactly the anchor message."
                 },
                 "after": {
                     "type": "integer",
-                    "description": "Messages after the anchor to include (default: 5)"
+                    "description": "Messages after the anchor to include (default: 5). Set before and after both to 0 to get exactly the anchor message."
                 },
                 "include_tools": {
                     "type": "boolean",
@@ -740,7 +740,11 @@ impl Tool for SessionsHistoryTool {
                 },
                 "line_limit": {
                     "type": "integer",
-                    "description": "Max lines to show of each tool call's arguments and each tool result's output (default: 50). Each line is cut at 2000 characters. Chat messages are never cut."
+                    "description": "Max lines to show of each tool call's arguments and each tool result's output (default: 50). Each line is cut at 2000 characters (see char_offset). Chat messages are never cut."
+                },
+                "char_offset": {
+                    "type": "integer",
+                    "description": "First character (0-based) to show of each shown line of a tool call's arguments or a tool result's output (default: 0). A cut line ends with the line_offset, line_limit and char_offset that continue it."
                 }
             },
             "required": []
@@ -945,12 +949,14 @@ const TOOL_LINE_LIMIT: usize = 50;
 const TOOL_LINE_MAX_CHARS: usize = 2000;
 
 /// Which lines of each tool row's body a history read shows
-/// (`line_offset` / `line_limit`). Tool output can be megabytes; a read
-/// returns one window of it and says how to get the next.
+/// (`line_offset` / `line_limit`), and from which character of each line
+/// (`char_offset`). Tool output can be megabytes; a read returns one window
+/// of it and says how to get the next.
 #[derive(Debug, Clone, Copy)]
 struct LineWindow {
     offset: usize,
     limit: usize,
+    char_offset: usize,
 }
 
 impl LineWindow {
@@ -959,13 +965,16 @@ impl LineWindow {
         Self {
             offset: read("line_offset").map_or(0, |value| value as usize),
             limit: read("line_limit").map_or(TOOL_LINE_LIMIT, |value| (value as usize).max(1)),
+            char_offset: read("char_offset").map_or(0, |value| value as usize),
         }
     }
 
-    /// `body` cut to this window, each line to `TOOL_LINE_MAX_CHARS`. A
-    /// cut is always marked: a shortened line with how many characters were
-    /// dropped, a partial window with its line range, the total, and the
-    /// `line_offset` that continues it.
+    /// `body` cut to this window, each line to `TOOL_LINE_MAX_CHARS` from
+    /// `char_offset` on. A cut is always marked: a shortened line with how
+    /// many characters were dropped and the arguments that continue it, a
+    /// line with nothing at `char_offset` with its length, a partial
+    /// window with its line range, the total, and the `line_offset` that
+    /// continues it.
     fn apply(self, body: &str) -> String {
         let total = body.lines().count();
         if total == 0 {
@@ -988,12 +997,31 @@ impl LineWindow {
             if index > 0 {
                 out.push('\n');
             }
-            match line.char_indices().nth(TOOL_LINE_MAX_CHARS) {
-                Some((cut, _)) => {
-                    out.push_str(&line[..cut]);
-                    let _ = write!(out, "… [+{} chars]", line[cut..].chars().count());
+            let shown = match line.char_indices().nth(self.char_offset) {
+                Some((start, _)) => &line[start..],
+                None if self.char_offset == 0 => line,
+                None => {
+                    let _ = write!(
+                        out,
+                        "… [no chars at char_offset={}; {} chars in this line]",
+                        self.char_offset,
+                        line.chars().count()
+                    );
+                    continue;
                 }
-                None => out.push_str(line),
+            };
+            match shown.char_indices().nth(TOOL_LINE_MAX_CHARS) {
+                Some((cut, _)) => {
+                    out.push_str(&shown[..cut]);
+                    let _ = write!(
+                        out,
+                        "… [+{} chars; line_offset={}, line_limit=1, char_offset={} to continue]",
+                        shown[cut..].chars().count(),
+                        self.offset + index,
+                        self.char_offset.saturating_add(TOOL_LINE_MAX_CHARS)
+                    );
+                }
+                None => out.push_str(shown),
             }
         }
         if end < total {
@@ -2264,7 +2292,10 @@ mod tests {
         assert!(first.contains("[tool_result shell] line 1\nline 2\n"));
         assert!(first.contains("line 50\n… [lines 1-50 of 120; line_offset=50 to continue]\n"));
         // A single long line is cut at 2000 characters, with the remainder counted.
-        assert!(first.contains(&format!("{}… [+500 chars]\n", "x".repeat(2000))));
+        assert!(first.contains(&format!(
+            "{}… [+500 chars; line_offset=0, line_limit=1, char_offset=2000 to continue]\n",
+            "x".repeat(2000)
+        )));
         assert!(!first.contains(&"x".repeat(2001)));
         // Short bodies carry no marker.
         assert!(first.contains("[tool_call shell] {\"command\":\"ls\"}\n"));
@@ -2307,6 +2338,47 @@ mod tests {
 
         let past = page(500, None).await;
         assert!(past.contains("… [no lines at line_offset=500; 120 lines in total]"));
+        // Paging one output returns that row alone, without the turn's question.
+        assert!(!past.contains("[user]"), "{past}");
+    }
+
+    #[test]
+    fn a_long_line_is_paged_by_character() {
+        let long = format!(
+            "{}{}{}",
+            "一".repeat(2000),
+            "二".repeat(2000),
+            "三".repeat(10)
+        );
+        let body = format!("short\n{long}\nend");
+        let page = |args: serde_json::Value| LineWindow::from_args(&args).apply(&body);
+
+        // The marker names the arguments that continue the line it cuts.
+        assert_eq!(
+            page(json!({})),
+            format!(
+                "short\n{}… [+2010 chars; line_offset=1, line_limit=1, char_offset=2000 to continue]\nend",
+                "一".repeat(2000)
+            )
+        );
+        let second = page(json!({"line_offset": 1, "line_limit": 1, "char_offset": 2000}));
+        assert!(
+            second.starts_with(&format!(
+                "{}… [+10 chars; line_offset=1, line_limit=1, char_offset=4000 to continue]\n",
+                "二".repeat(2000)
+            )),
+            "{second}"
+        );
+        let last = page(json!({"line_offset": 1, "line_limit": 1, "char_offset": 4000}));
+        assert!(
+            last.starts_with(&format!("{}\n… [lines 2-2 of 3", "三".repeat(10))),
+            "{last}"
+        );
+        let past = page(json!({"line_limit": 1, "char_offset": 5}));
+        assert!(
+            past.starts_with("… [no chars at char_offset=5; 5 chars in this line]\n"),
+            "{past}"
+        );
     }
 
     // ── SessionSearchTool tests ─────────────────────────────────────
