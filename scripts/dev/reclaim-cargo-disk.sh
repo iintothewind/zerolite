@@ -163,8 +163,14 @@ fi
 # the ext4 only return to NTFS after fstrim, so without this the space the
 # volumes/temps just freed stays allocated. Mirrors C:\tools\clean_kiri.ps1
 # (docker prune + fstrim); this script only trims, never prunes.
+# Convert %LOCALAPPDATA% to a bash path (same as _add_temp) so the vhdx
+# existence check does not depend on the shell's native path handling.
+_kiri_local="${LOCALAPPDATA:-}"
+if [ -n "$_kiri_local" ] && command -v cygpath >/dev/null 2>&1; then
+  _kiri_local="$(cygpath -u "$_kiri_local" 2>/dev/null || printf '%s' "${LOCALAPPDATA:-}")"
+fi
 if [ -n "${LOCALAPPDATA:-}" ] \
-  && [ -e "$LOCALAPPDATA/Kiri/wsl/kiri/ext4.vhdx" ] \
+  && [ -e "$_kiri_local/Kiri/wsl/kiri/ext4.vhdx" ] \
   && command -v wsl >/dev/null 2>&1; then
   echo "==> Kiri host: fstrim -v / (returns freed vhdx blocks to NTFS)"
   if wsl -d kiri -u root fstrim -v / >/dev/null 2>&1; then
