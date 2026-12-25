@@ -2,6 +2,18 @@
 const PINCH_ZOOM_SCALE = 1.01;
 /** Layout and visual heights differ by sub-pixel rounding when nothing covers the page. */
 const COVERED_MIN_PX = 1;
+/** Outlasts the keyboard's closing animation, and focus moving between fields. */
+const KEYBOARD_CLOSE_MS = 500;
+
+/** Whether focus is somewhere that can hold the on-screen keyboard open. */
+function keyboardMayBeOpen(): boolean {
+  const active = document.activeElement;
+  return (
+    active instanceof HTMLElement &&
+    // A field inside an iframe shows up here only as the iframe.
+    (active.isContentEditable || active.matches('input, textarea, select, iframe'))
+  );
+}
 
 /**
  * Keep an element on the visual viewport while something outside the page —
@@ -21,6 +33,11 @@ const COVERED_MIN_PX = 1;
  * pinch-zoomed visual viewport is a magnifier, not a keyboard, and is left
  * alone.
  *
+ * Some iOS browsers now and then leave the visual viewport at its
+ * keyboard-up size after the keyboard has closed, with or without an event.
+ * So once focus has left every field for `KEYBOARD_CLOSE_MS`, the reported
+ * size is ignored until a field is focused again.
+ *
  * Returns the cleanup: detaches the listeners and clears the styles.
  */
 export function fitToVisualViewport(el: HTMLElement): () => void {
@@ -29,8 +46,12 @@ export function fitToVisualViewport(el: HTMLElement): () => void {
 
   // Height last applied; 0 while uncovered.
   let fitted = 0;
+  // No field has focus, so there is no keyboard whatever the viewport reports.
+  let released = false;
+  let releaseTimer: ReturnType<typeof setTimeout> | undefined;
   const apply = () => {
     const covered =
+      !released &&
       vv.scale <= PINCH_ZOOM_SCALE &&
       document.documentElement.clientHeight - vv.height > COVERED_MIN_PX;
     el.style.height = covered ? `${vv.height}px` : '';
@@ -49,12 +70,32 @@ export function fitToVisualViewport(el: HTMLElement): () => void {
     }
   };
 
+  const onFocusOut = () => {
+    clearTimeout(releaseTimer);
+    releaseTimer = setTimeout(() => {
+      if (keyboardMayBeOpen()) return;
+      released = true;
+      apply();
+    }, KEYBOARD_CLOSE_MS);
+  };
+  const onFocusIn = () => {
+    if (!keyboardMayBeOpen()) return;
+    clearTimeout(releaseTimer);
+    released = false;
+    apply();
+  };
+
   vv.addEventListener('resize', apply);
   vv.addEventListener('scroll', apply);
+  document.addEventListener('focusout', onFocusOut);
+  document.addEventListener('focusin', onFocusIn);
   apply();
   return () => {
     vv.removeEventListener('resize', apply);
     vv.removeEventListener('scroll', apply);
+    document.removeEventListener('focusout', onFocusOut);
+    document.removeEventListener('focusin', onFocusIn);
+    clearTimeout(releaseTimer);
     el.style.height = '';
     el.style.marginTop = '';
   };
