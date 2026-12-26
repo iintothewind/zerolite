@@ -21,6 +21,9 @@
 # volumes zeroclaw-web-node-modules / zeroclaw-npm-cache (drop them with
 # `docker volume rm` when wanted).
 #
+# On Kiri hosts it also rebuilds the sparse ext4.vhdx (export -> unregister
+# -> import) once its slack grows past ZC_KIRI_COMPACT_MIN_MB; see 5b.
+#
 # Residue the host user cannot delete — the cross-compile in
 # scripts/dev/build-cli-local.sh runs without `--user`, so it writes target/
 # as root — is retried from inside a local container image, where the same
@@ -159,10 +162,18 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
 fi
 
 # 5b) Kiri host: docker runs inside the WSL distro `kiri`, whose disk is a
-# sparse vhdx (%LOCALAPPDATA%\Kiri\wsl\kiri\ext4.vhdx). Freed blocks inside
-# the ext4 only return to NTFS after fstrim, so without this the space the
-# volumes/temps just freed stays allocated. Mirrors C:\tools\clean_kiri.ps1
-# (docker prune + fstrim); this script only trims, never prunes.
+# sparse vhdx (%LOCALAPPDATA%\Kiri\wsl\kiri\ext4.vhdx). Deleting volumes and
+# files inside the guest frees ext4 blocks, but neither fstrim nor sparse
+# auto-shrink returns them to NTFS (verified: 1 TB trimmed inside the guest,
+# the vhdx did not move), so the vhdx keeps the high-water mark of every
+# build and grows toward tens of GB. The only reliable reclaim is rebuilding
+# the distro from an export (export -> unregister -> import; gist
+# iintothewind/07034cea4a89157a821321956d4957f1 section 3a): the new vhdx
+# is sized to the guest's actual usage and all data is kept.
+# Rebuild only when slack (vhdx allocated size - guest used size) exceeds
+# ZC_KIRI_COMPACT_MIN_MB (default 2048) so small runs do not needlessly
+# restart the engine. Requires Git Bash (du, cygpath); the .cmd fallback
+# without Git Bash cannot do this.
 # Convert %LOCALAPPDATA% to a bash path (same as _add_temp) so the vhdx
 # existence check does not depend on the shell's native path handling.
 _kiri_local="${LOCALAPPDATA:-}"
@@ -172,11 +183,58 @@ fi
 if [ -n "${LOCALAPPDATA:-}" ] \
   && [ -e "$_kiri_local/Kiri/wsl/kiri/ext4.vhdx" ] \
   && command -v wsl >/dev/null 2>&1; then
-  echo "==> Kiri host: fstrim -v / (returns freed vhdx blocks to NTFS)"
-  if wsl -d kiri -u root fstrim -v / >/dev/null 2>&1; then
-    removed_any=1
+  _kiri_vhdx="$_kiri_local/Kiri/wsl/kiri/ext4.vhdx"
+  _kiri_min_mb="${ZC_KIRI_COMPACT_MIN_MB:-2048}"
+  case "$_kiri_min_mb" in ''|*[!0-9]*) _kiri_min_mb=2048 ;; esac
+  # du reports allocated (not logical) size for sparse files; df -k gives
+  # guest usage in KiB.
+  _kiri_alloc="$(du -m -- "$_kiri_vhdx" 2>/dev/null | awk '{print $1}')" || _kiri_alloc=""
+  _kiri_used="$(wsl -d kiri -- df -k / 2>/dev/null | tail -1 | awk '{print int($3/1024)}')" || _kiri_used=""
+  if [ -z "$_kiri_alloc" ] || [ -z "$_kiri_used" ]; then
+    echo "    (kiri du/df unavailable; skipping vhdx rebuild)" >&2
   else
-    echo "    (fstrim failed; run C:\\tools\\clean_kiri.ps1 to reclaim)" >&2
+    _kiri_slack=$(( _kiri_alloc - _kiri_used ))
+    if [ "$_kiri_slack" -gt "$_kiri_min_mb" ]; then
+      echo "==> Kiri host: rebuilding ext4.vhdx (slack ${_kiri_slack} MB > ${_kiri_min_mb} MB)"
+      # kiri-win auto-restarts the distro and blocks unregister
+      # (WSL_E_DISTRO_NOT_STOPPED), so stop it first. --terminate kiri only
+      # (not --shutdown) leaves other distros alone.
+      taskkill //F //IM kiri-win.exe >/dev/null 2>&1 || true
+      wsl --terminate kiri >/dev/null 2>&1 || true
+      _kiri_tar="$_kiri_local/Kiri/kiri-reclaim.tar"
+      _kiri_tar_win="$(cygpath -w "$_kiri_tar")"
+      _kiri_dir_win="$(cygpath -w "$_kiri_local/Kiri/wsl/kiri")"
+      _kiri_ok=1
+      if ! wsl --export kiri "$_kiri_tar_win" >/dev/null 2>&1 || [ ! -s "$_kiri_tar" ]; then
+        echo "error: wsl --export kiri failed; nothing deleted" >&2
+        _kiri_ok=0
+      elif ! wsl --unregister kiri >/dev/null 2>&1; then
+        echo "error: wsl --unregister kiri failed; backup kept at $_kiri_tar" >&2
+        _kiri_ok=0
+      elif ! wsl --import kiri "$_kiri_dir_win" "$_kiri_tar_win" --version 2 >/dev/null 2>&1; then
+        # The distro is gone and the tar is the only copy — never delete it here.
+        echo "error: wsl --import kiri failed; recover with:" >&2
+        echo "  wsl --import kiri \"$_kiri_dir_win\" \"$_kiri_tar_win\" --version 2" >&2
+        _kiri_ok=0
+      fi
+      if [ "$_kiri_ok" -eq 1 ]; then
+        rm -f "$_kiri_tar"
+        # Restart Kiri (rebuilds the engine pipe); verify the distro boots.
+        cmd //c start "" "$(cygpath -w "$_kiri_local/Kiri/kiri-win.exe")" >/dev/null 2>&1 || true
+        for _ in 1 2 3 4 5 6; do
+          wsl -d kiri -- sh -c true >/dev/null 2>&1 && break
+          sleep 5
+        done
+        if wsl -d kiri -- sh -c true >/dev/null 2>&1; then
+          echo "    rebuilt: $(du -m -- "$_kiri_vhdx" | awk '{print $1}') MB (was ${_kiri_alloc} MB)"
+          removed_any=1
+        else
+          echo "    warning: kiri distro did not come back; check Kiri" >&2
+        fi
+      fi
+    else
+      echo "==> Kiri host: vhdx slack ${_kiri_slack} MB <= ${_kiri_min_mb} MB; no rebuild"
+    fi
   fi
 fi
 
