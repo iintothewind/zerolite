@@ -28,7 +28,6 @@ export function MarkdownEditor({
   onBlur,
   autoFocus,
 }: MarkdownEditorProps) {
-  // `resolvedTheme` is 'dark' | 'light' | 'oled'; only 'light' is a light scheme.
   const { resolvedTheme } = useTheme();
   const cmTheme = resolvedTheme === 'light' ? githubLight : oneDark;
   return (

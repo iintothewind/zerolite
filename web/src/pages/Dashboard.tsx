@@ -6,6 +6,7 @@ import {
   useRef,
   type CSSProperties,
 } from "react";
+import { createPortal } from "react-dom";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import {
   Clock,
@@ -1387,7 +1388,9 @@ function MessagesTab() {
         </div>
       )}
 
-      {detail && (
+      {detail && createPortal(
+        // Portalled: the card's entrance animation keeps a transform, which
+        // would confine a fixed overlay to the card.
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
           style={{ background: "rgba(0,0,0,0.5)" }}
@@ -1460,7 +1463,8 @@ function MessagesTab() {
               )}
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );
@@ -2596,14 +2600,16 @@ function MemoriesTab() {
         </div>
       )}
 
-      {showAddForm && (
+      {showAddForm && createPortal(
+        // Portalled: the card's entrance animation keeps a transform, which
+        // would confine a fixed overlay to the card.
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
           style={{ background: "rgba(0,0,0,0.5)" }}
           onClick={() => setShowAddForm(false)}
         >
           <div
-            className="card p-6 w-full max-w-md"
+            className="card p-6 w-full max-w-md max-h-full overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between mb-4">
@@ -2727,7 +2733,8 @@ function MemoriesTab() {
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
 
       <ConfirmDialog

@@ -130,7 +130,7 @@ export function InputBar(props: InputBarProps) {
 
   return (
     <div className={css.root}>
-      <div className={css.card}>
+      <div className={`pc-glass-edge ${css.card}`}>
         {canAttach && (
           <input
             ref={fileInputRef}

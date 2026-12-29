@@ -43,7 +43,7 @@ export function LanguageMenu({ placement }: { placement: 'side' | 'up' }) {
             placement === 'side' ? 'left-full bottom-0 ml-2' : 'left-0 bottom-full mb-2',
           ].join(' ')}
           style={{
-            background: 'var(--pc-bg-elevated)',
+            background: 'var(--pc-bg-float)',
             borderColor: 'var(--pc-border)',
             maxHeight: '360px',
             overflowY: 'auto',

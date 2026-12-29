@@ -1166,7 +1166,7 @@ export default function Canvas() {
 
   // ── Render ────────────────────────────────────────────────────────────────
   return (
-    <div className="h-dvh flex flex-col bg-pc-base text-pc-text">
+    <div className="pc-shell h-dvh flex flex-col bg-pc-base text-pc-text">
       <div className="flex items-center gap-2 flex-wrap min-h-10 px-3 py-1.5 border-b border-pc-border bg-pc-surface text-xs">
         <Monitor className="h-4 w-4 text-pc-accent shrink-0" aria-hidden="true" />
         <label htmlFor="canvas-pick" className="text-pc-text-muted">
@@ -1389,7 +1389,7 @@ export default function Canvas() {
                   className="absolute border-2 border-pc-accent bg-pc-accent/10 pointer-events-none"
                   style={{ left: box.x, top: box.y, width: box.w, height: box.h }}
                 >
-                  <span className="absolute -top-6 -left-0.5 flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-mono bg-pc-accent text-slate-900 pointer-events-auto">
+                  <span className="absolute -top-6 -left-0.5 flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-mono bg-pc-accent text-pc-on-accent pointer-events-auto">
                     {i + 1} · {Math.round(box.w)} × {Math.round(box.h)}
                     <button
                       type="button"

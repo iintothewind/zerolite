@@ -582,7 +582,7 @@ export default function SopCanvas({
           <button
             type="button"
             onClick={onAddStep}
-            className="inline-flex items-center gap-1 rounded bg-pc-accent px-2 py-1 text-xs text-[#0b1220] hover:bg-pc-accent-light"
+            className="inline-flex items-center gap-1 rounded bg-pc-accent px-2 py-1 text-xs text-pc-on-accent hover:bg-pc-accent-light"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden /> {t('sops.add_step')}
           </button>
@@ -1022,7 +1022,7 @@ export default function SopCanvas({
         <rect width={NODE_W} height={26} rx={10} fill="var(--pc-bg-elevated)" />
         <rect y={16} width={NODE_W} height={10} fill="var(--pc-bg-elevated)" />
         <circle cx={16} cy={13} r={9} fill="var(--pc-accent)" />
-        <text x={16} y={17} fontSize="11" textAnchor="middle" fill="#0b1220" fontWeight="600">
+        <text x={16} y={17} fontSize="11" textAnchor="middle" fill="var(--pc-on-accent)" fontWeight="600">
           {node.step}
         </text>
         <text x={32} y={17} fontSize="12" fill="var(--pc-text-primary)">

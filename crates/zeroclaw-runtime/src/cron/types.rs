@@ -40,10 +40,10 @@ impl From<JobType> for &'static str {
     }
 }
 
-impl TryFrom<&str> for JobType {
-    type Error = String;
+impl std::str::FromStr for JobType {
+    type Err = String;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.to_lowercase().as_str() {
             "shell" => Ok(JobType::Shell),
             "agent" => Ok(JobType::Agent),
@@ -310,16 +310,16 @@ mod tests {
 
     #[test]
     fn job_type_try_from_accepts_known_values_case_insensitive() {
-        assert_eq!(JobType::try_from("shell").unwrap(), JobType::Shell);
-        assert_eq!(JobType::try_from("SHELL").unwrap(), JobType::Shell);
-        assert_eq!(JobType::try_from("agent").unwrap(), JobType::Agent);
-        assert_eq!(JobType::try_from("AgEnT").unwrap(), JobType::Agent);
+        assert_eq!("shell".parse::<JobType>().unwrap(), JobType::Shell);
+        assert_eq!("SHELL".parse::<JobType>().unwrap(), JobType::Shell);
+        assert_eq!("agent".parse::<JobType>().unwrap(), JobType::Agent);
+        assert_eq!("AgEnT".parse::<JobType>().unwrap(), JobType::Agent);
     }
 
     #[test]
     fn job_type_try_from_rejects_invalid_values() {
-        assert!(JobType::try_from("").is_err());
-        assert!(JobType::try_from("unknown").is_err());
+        assert!("".parse::<JobType>().is_err());
+        assert!("unknown".parse::<JobType>().is_err());
     }
 
     #[test]

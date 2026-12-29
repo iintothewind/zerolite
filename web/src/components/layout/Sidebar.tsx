@@ -238,7 +238,7 @@ function RailNavItem({
               top: tooltipTop,
               left: tooltipLeft ?? 0, // set alongside tooltipTop in the `update` closure
               transform: 'translateY(-50%)',
-              background: 'var(--pc-bg-elevated)',
+              background: 'var(--pc-bg-float)',
               color: 'var(--pc-text-primary)',
               border: '1px solid var(--pc-border)',
             }}
@@ -449,7 +449,7 @@ export default function Sidebar({ open, onClose, onOpenPalette }: SidebarProps) 
       {/* Mobile drawer — labelled full version (icons + labels), slides in/out. */}
       <aside
         className={[
-          'md:hidden fixed top-0 left-0 h-dvh w-60 flex flex-col border-r z-50 transition-transform duration-200 ease-out',
+          'pc-drawer md:hidden fixed top-0 left-0 h-dvh w-60 flex flex-col border-r z-50 transition-transform duration-200 ease-out',
           open ? 'translate-x-0' : '-translate-x-full',
         ].join(' ')}
         style={{ background: 'var(--pc-bg-sidebar)', borderColor: 'var(--pc-border)' }}

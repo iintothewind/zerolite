@@ -2,6 +2,7 @@ import themesData from './themes.json';
 
 export type ColorThemeId =
   | 'operator-dark' | 'operator-light'
+  | 'glass-dark' | 'glass-navy' | 'glass-light'
   | 'default-dark' | 'default-light' | 'oled-black'
   | 'icy-blue'
   | 'nord-dark' | 'nord-light'
@@ -21,6 +22,8 @@ export interface ColorThemeDef {
   id: ColorThemeId;
   name: string;
   scheme: 'dark' | 'light';
+  /** Surface material beyond plain colors: `data-effect` on <html>, see index.css. */
+  effect?: 'glass';
   preview: [string, string, string, string, string];
   vars: Record<string, string>;
 }
@@ -29,8 +32,3 @@ export const colorThemes: ColorThemeDef[] = themesData as unknown as ColorThemeD
 
 export const colorThemeMap: Record<ColorThemeId, ColorThemeDef> =
   Object.fromEntries(colorThemes.map(t => [t.id, t])) as Record<ColorThemeId, ColorThemeDef>;
-
-// "Operator Console" supplies the default dark and light palettes; the other
-// themes remain selectable.
-export const DEFAULT_DARK_THEME: ColorThemeId = 'operator-dark';
-export const DEFAULT_LIGHT_THEME: ColorThemeId = 'operator-light';

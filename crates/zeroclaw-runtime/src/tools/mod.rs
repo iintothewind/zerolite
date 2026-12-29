@@ -2766,35 +2766,37 @@ fn all_tools_with_runtime_on_thread(
             "web_search_tool",
             Arc::new(RateLimitedTool::new(
                 WebSearchTool::new_with_config_and_anysearch_override(
-                root_config.web_search.search_provider.clone(),
-                root_config.web_search.brave_api_key.clone(),
-                root_config.web_search.tavily_api_key.clone(),
-                root_config.web_search.jina_api_key.clone(),
-                root_config
-                    .pre_override_snapshots
-                    .contains_key("web_search.anysearch_api_key")
-                    .then(|| root_config.web_search.anysearch_api_key.clone()),
-                root_config.web_search.searxng_instance_url.clone(),
-                root_config.web_search.max_results,
-                root_config.web_search.timeout_secs,
-                root_config.config_path.clone(),
-                root_config.secrets.encrypt,
-            )
-            .with_serply_api_key_override(serply_api_key_override(root_config))
-            .with_searxng_tls_ca_cert_path(root_config.web_search.searxng_tls_ca_cert_path.clone())
-            // The loader applies `ZEROCLAW_web_search__keenable_api_key` in
-            // memory only. Without handing it over, the tool would reread
-            // `config.toml` and miss an env-only key, or send a stored key
-            // that a blank override was meant to suppress.
-            .with_keenable_api_key_override(WebSearchTool::keenable_api_key_override(
-                root_config,
-            ))
-            .with_firecrawl_api_key_override(WebSearchTool::firecrawl_api_key_override(
-                root_config,
-            ))
-            .with_autom_api_key_override(WebSearchTool::autom_api_key_override(root_config))
-            .with_autom_engine_override(WebSearchTool::autom_engine_override(root_config))
-            .with_sofya_api_key_override(WebSearchTool::sofya_api_key_override(root_config)),
+                    root_config.web_search.search_provider.clone(),
+                    root_config.web_search.brave_api_key.clone(),
+                    root_config.web_search.tavily_api_key.clone(),
+                    root_config.web_search.jina_api_key.clone(),
+                    root_config
+                        .pre_override_snapshots
+                        .contains_key("web_search.anysearch_api_key")
+                        .then(|| root_config.web_search.anysearch_api_key.clone()),
+                    root_config.web_search.searxng_instance_url.clone(),
+                    root_config.web_search.max_results,
+                    root_config.web_search.timeout_secs,
+                    root_config.config_path.clone(),
+                    root_config.secrets.encrypt,
+                )
+                .with_serply_api_key_override(serply_api_key_override(root_config))
+                .with_searxng_tls_ca_cert_path(
+                    root_config.web_search.searxng_tls_ca_cert_path.clone()
+                )
+                // The loader applies `ZEROCLAW_web_search__keenable_api_key` in
+                // memory only. Without handing it over, the tool would reread
+                // `config.toml` and miss an env-only key, or send a stored key
+                // that a blank override was meant to suppress.
+                .with_keenable_api_key_override(WebSearchTool::keenable_api_key_override(
+                    root_config,
+                ))
+                .with_firecrawl_api_key_override(WebSearchTool::firecrawl_api_key_override(
+                    root_config,
+                ))
+                .with_autom_api_key_override(WebSearchTool::autom_api_key_override(root_config))
+                .with_autom_engine_override(WebSearchTool::autom_engine_override(root_config))
+                .with_sofya_api_key_override(WebSearchTool::sofya_api_key_override(root_config)),
                 security.clone(),
             ))
         );
@@ -3644,41 +3646,41 @@ fn all_tools_with_runtime_on_thread(
                 .collect();
             let parent_tools = Arc::new(RwLock::new(tool_arcs.clone()));
             let delegate_tool = DelegateTool::new_with_options(
-            delegate_agents,
-            delegate_global_credential.clone(),
-            security.clone(),
-            provider_runtime_options.clone(),
-        )
-        .with_owned_parent_tools(Arc::clone(&parent_tools), memory_origins.clone())
-        .with_runtime(runtime.clone())
-        .with_multimodal_config(root_config.multimodal.clone())
-        .with_delegate_config(root_config.delegate.clone())
-        .with_workspace_dir(workspace_dir.to_path_buf())
-        .with_memory(memory.clone())
-        .with_providers_models({
-            let mut m: std::collections::HashMap<
-                String,
-                std::collections::HashMap<String, zeroclaw_config::schema::ModelProviderConfig>,
-            > = std::collections::HashMap::new();
-            for (t, a, base) in root_config.providers.models.iter_entries() {
-                m.entry(t.to_string())
-                    .or_default()
-                    .insert(a.to_string(), base.clone());
-            }
-            m
-        })
-        .with_risk_profiles(root_config.risk_profiles.clone())
-        .with_runtime_profiles(root_config.runtime_profiles.clone())
-        .with_skill_bundles(root_config.skill_bundles.clone())
-        .with_root_config(config.clone())
-        // `with_root_config` above is only a snapshot. Delegated targets get
-        // their own nested registry, whose plugin tools and `send_via`
-        // authority resolve per execution; without the shared handle they would
-        // resolve against that snapshot forever. Same contract as the
-        // `live_config` argument this function received.
-        .with_live_config(live_config.clone())
-        .with_execution_capability(execution_capability.clone())
-        .with_caller_alias(agent_alias);
+                delegate_agents,
+                delegate_global_credential.clone(),
+                security.clone(),
+                provider_runtime_options.clone(),
+            )
+            .with_owned_parent_tools(Arc::clone(&parent_tools), memory_origins.clone())
+            .with_runtime(runtime.clone())
+            .with_multimodal_config(root_config.multimodal.clone())
+            .with_delegate_config(root_config.delegate.clone())
+            .with_workspace_dir(workspace_dir.to_path_buf())
+            .with_memory(memory.clone())
+            .with_providers_models({
+                let mut m: std::collections::HashMap<
+                    String,
+                    std::collections::HashMap<String, zeroclaw_config::schema::ModelProviderConfig>,
+                > = std::collections::HashMap::new();
+                for (t, a, base) in root_config.providers.models.iter_entries() {
+                    m.entry(t.to_string())
+                        .or_default()
+                        .insert(a.to_string(), base.clone());
+                }
+                m
+            })
+            .with_risk_profiles(root_config.risk_profiles.clone())
+            .with_runtime_profiles(root_config.runtime_profiles.clone())
+            .with_skill_bundles(root_config.skill_bundles.clone())
+            .with_root_config(config.clone())
+            // `with_root_config` above is only a snapshot. Delegated targets get
+            // their own nested registry, whose plugin tools and `send_via`
+            // authority resolve per execution; without the shared handle they would
+            // resolve against that snapshot forever. Same contract as the
+            // `live_config` argument this function received.
+            .with_live_config(live_config.clone())
+            .with_execution_capability(execution_capability.clone())
+            .with_caller_alias(agent_alias);
             capability_slots.push(delegate_tool.capabilities_slot());
             let delegate_tool = Arc::new(delegate_tool);
             built_delegate_tool = Some(Arc::clone(&delegate_tool));

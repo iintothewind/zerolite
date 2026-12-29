@@ -22,6 +22,7 @@
   --color-pc-accent-light: var(--pc-accent-light);
   --color-pc-accent-dim: var(--pc-accent-dim);
   --color-pc-accent-glow: var(--pc-accent-glow);
+  --color-pc-on-accent: var(--pc-on-accent);
 
   /* Status colors (fixed across themes) */
   --color-status-success: #00e68a;
@@ -57,6 +58,9 @@
      theme system overrides at runtime (see ThemeContext.applyVars). Defined
      here so referenced vars are never undefined in dark or light palettes. */
   --pc-bg-surface-subtle: color-mix(in srgb, var(--pc-bg-surface) 92%, var(--pc-text-primary) 8%);
+  /* Menus, popovers and tooltips: whatever floats over other content. Same as
+     the elevated surface, except where that surface is translucent (glass). */
+  --pc-bg-float: var(--pc-bg-elevated);
   --pc-bg-surface-elevated: color-mix(in srgb, var(--pc-bg-elevated) 85%, var(--pc-text-primary) 15%);
 
   /* Borders */
@@ -81,7 +85,7 @@
 
   /* ── Operator Console scale tokens (additive) ──
      Consistent radii + elevation for the redesign primitives. These do not
-     vary per theme; they are structural design tokens. */
+     vary per color theme (the glass effect below overrides them). */
   --radius-sm: 6px;
   --radius-md: 8px;
   --radius-lg: 12px;
@@ -92,6 +96,8 @@
 
   /* Focus ring color — tracks the per-theme accent for a strong, legible ring. */
   --pc-focus: var(--pc-accent);
+  /* Text and icons on an accent fill; set per accent (contexts/accents.ts). */
+  --pc-on-accent: #0b1220;
 
   /* Hover */
   --pc-hover: rgba(255, 255, 255, 0.05);
@@ -926,3 +932,104 @@ code, kbd, pre {
 @media (hover: none) { .chat-mermaid-toggle { opacity: 1; } }
 .chat-markdown .katex { font-size: 1.05em; }
 .chat-markdown .katex-display { overflow-x: auto; overflow-y: hidden; padding: 0.25em 0; }
+
+/* ---- Glass themes (`data-effect="glass"`) -------------------------------
+   The theme's surface variables are translucent; these rules supply the
+   colored page behind them and the edges that make them read as glass.
+   `--pc-bg-base` stays opaque: dialogs and full-pane overlays use it, and
+   Canvas parses it. Blur sits only on layers that content passes beneath.
+   The rail, headers and composer sit beside the scroll area, over a smooth
+   gradient, where blur shows nothing and `backdrop-filter` would trap the
+   fixed and absolute menus inside them. See docs/design/glass-theme.md. */
+:root {
+  --pc-glass-light-page:
+    radial-gradient(circle at 12% 14%, rgba(142, 197, 255, 0.85), transparent 42%),
+    radial-gradient(circle at 90% 8%, rgba(201, 166, 255, 0.7), transparent 40%),
+    radial-gradient(circle at 52% 50%, rgba(255, 198, 168, 0.5), transparent 36%),
+    radial-gradient(circle at 92% 92%, rgba(143, 232, 220, 0.66), transparent 42%),
+    radial-gradient(circle at 6% 96%, rgba(255, 184, 217, 0.55), transparent 40%),
+    linear-gradient(135deg, #f8fbff, #e8f0ff 50%, #f9eefb);
+  --pc-glass-dark-page:
+    radial-gradient(circle at 12% 14%, rgba(56, 110, 255, 0.42), transparent 42%),
+    radial-gradient(circle at 90% 8%, rgba(150, 90, 255, 0.38), transparent 40%),
+    radial-gradient(circle at 92% 92%, rgba(20, 184, 166, 0.32), transparent 42%),
+    radial-gradient(circle at 6% 96%, rgba(236, 72, 153, 0.22), transparent 40%),
+    linear-gradient(135deg, #0a0c14, #10131f);
+  --pc-glass-navy-page:
+    radial-gradient(circle at 8% 8%, rgba(43, 92, 255, 0.28), rgba(43, 92, 255, 0.1) 26%, transparent 52%),
+    radial-gradient(circle at 96% 96%, rgba(18, 179, 166, 0.22), rgba(18, 179, 166, 0.08) 25%, transparent 50%),
+    linear-gradient(#0a0c12, #0a0c12);
+}
+:root[data-effect="glass"] {
+  --radius-md: 11px;
+  --radius-lg: 16px;
+  --radius-xl: 22px;
+  --pc-glass-page: var(--pc-glass-dark-page);
+  --pc-bg-float: rgba(32, 34, 44, 0.86);
+  --pc-glass-solid: #20222c;
+  --pc-glass-edge: inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  --pc-shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.28), var(--pc-glass-edge);
+  --pc-shadow-md: 0 16px 34px rgba(0, 0, 0, 0.45), var(--pc-glass-edge);
+}
+:root[data-effect="glass"][data-scheme="light"] {
+  --pc-glass-page: var(--pc-glass-light-page);
+  --pc-bg-float: rgba(250, 251, 254, 0.86);
+  --pc-glass-solid: #fafbfe;
+  --pc-glass-edge: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --pc-shadow-sm: 0 2px 8px rgba(26, 48, 92, 0.08), var(--pc-glass-edge);
+  --pc-shadow-md: 0 16px 34px rgba(26, 48, 92, 0.16), var(--pc-glass-edge);
+}
+:root[data-color-theme="glass-navy"] {
+  --pc-glass-page: var(--pc-glass-navy-page);
+  --pc-bg-float: rgba(22, 27, 39, 0.86);
+  --pc-glass-solid: #161b27;
+  --pc-glass-edge: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+/* A fixed layer, not `background-attachment: fixed`, which iOS ignores. */
+:root[data-effect="glass"] body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: var(--pc-glass-page);
+}
+:root[data-effect="glass"] .pc-shell { background: transparent; }
+
+/* Edge highlight on resting surfaces. */
+:root[data-effect="glass"] :is(.card, .glass-card, .surface-panel, .pc-glass-edge) {
+  box-shadow: var(--pc-shadow-sm);
+}
+/* The user's bubble is a 10% accent tint; over the colored page it turns muddy
+   without a white base. */
+:root[data-effect="glass"][data-scheme="light"] .pc-glass-edge.bg-pc-accent\/10 {
+  background: color-mix(in srgb, var(--pc-accent) 14%, rgba(255, 255, 255, 0.6));
+}
+/* `.glass-card` and friends blur the plain gradient behind them: no visible
+   effect, one compositing layer each. */
+:root[data-effect="glass"] :is(.card, .glass-card, .surface-panel) { backdrop-filter: none; }
+
+/* Floating layers: denser, and blurred. */
+:root[data-effect="glass"] :is(.absolute, .fixed, .sticky):is(.bg-pc-elevated, .bg-pc-surface),
+:root[data-effect="glass"] :is(.absolute, .fixed)[style*="--pc-bg-float"],
+:root[data-effect="glass"] [role="dialog"].bg-pc-surface,
+:root[data-effect="glass"] .fixed.inset-0 > :is(.bg-pc-surface, .bg-pc-elevated, .surface-panel, .card),
+:root[data-effect="glass"] .table-electric thead th {
+  background: var(--pc-bg-float) !important;
+  backdrop-filter: blur(18px) saturate(150%);
+}
+/* Opaque: what lies under the mobile drawer is a black scrim, which would
+   grey the light theme. */
+:root[data-effect="glass"] .pc-drawer { background: var(--pc-glass-solid) !important; }
+:root[data-effect="glass"] .chat-mermaid-toggle { background: var(--pc-bg-float); }
+
+/* SVG node bodies must hide the wires that run under them. */
+:root[data-effect="glass"] svg {
+  --pc-bg-surface: var(--pc-glass-solid);
+  --pc-bg-elevated: var(--pc-glass-solid);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root[data-effect="glass"][data-color-theme] { --pc-bg-float: var(--pc-glass-solid); }
+  :root[data-effect="glass"] * { backdrop-filter: none !important; }
+}

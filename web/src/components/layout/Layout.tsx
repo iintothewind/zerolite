@@ -78,7 +78,7 @@ export default function Layout() {
     // (fitToVisualViewport); without a formatting context of its own that
     // margin collapses through this box and lengthens the document instead
     // of moving the shell.
-    <div className="min-h-dvh flow-root bg-pc-base text-pc-text">
+    <div className="pc-shell min-h-dvh flow-root bg-pc-base text-pc-text">
       {/* Fixed slim icon rail (desktop) + drawer (mobile). */}
       <Sidebar
         open={sidebarOpen}

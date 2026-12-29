@@ -760,10 +760,10 @@ enum PropertyKind {
     Object,
 }
 
-impl TryFrom<&str> for PropertyKind {
-    type Error = String;
+impl std::str::FromStr for PropertyKind {
+    type Err = String;
 
-    fn try_from(kind: &str) -> Result<Self, Self::Error> {
+    fn from_str(kind: &str) -> Result<Self, Self::Err> {
         match kind {
             "string" => Ok(Self::String),
             "boolean" => Ok(Self::Boolean),
@@ -780,7 +780,7 @@ fn property_type(root: &Value, property: &Value) -> Result<PropertyKind, String>
     let mut property = property;
     for _ in 0..=MAX_SCHEMA_DEPTH {
         if let Some(kind) = property.get("type").and_then(Value::as_str) {
-            return kind.try_into();
+            return kind.parse();
         }
         let reference = property
             .get("$ref")

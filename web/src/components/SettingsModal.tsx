@@ -1,26 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { X, Settings, Sun, Moon, Monitor, Laptop, Check, Type, CaseSensitive, Palette } from 'lucide-react';
+import { X, Settings, Check, Type, CaseSensitive, Palette } from 'lucide-react';
 import { useTheme } from '@/hooks/useTheme';
 import { t } from '@/lib/i18n';
-import type { AccentColor, UiFont, MonoFont, ThemeMode } from '@/contexts/ThemeContext';
+import type { UiFont, MonoFont } from '@/contexts/ThemeContext';
 import { uiFontStacks, monoFontStacks } from '@/contexts/ThemeContext';
+import { accentOptions } from '@/contexts/accents';
 import { colorThemes } from '@/contexts/colorThemes';
-
-const themeOptions: { value: ThemeMode; icon: typeof Sun; labelKey: string; previewBg: string; previewFg: string }[] = [
-  { value: 'system', icon: Laptop, labelKey: 'theme.system', previewBg: 'linear-gradient(135deg, #1e1e24 50%, #f4f4f5 50%)', previewFg: '#d4d4d8' },
-  { value: 'dark', icon: Moon, labelKey: 'theme.dark', previewBg: '#1e1e24', previewFg: '#d4d4d8' },
-  { value: 'light', icon: Sun, labelKey: 'theme.light', previewBg: '#f4f4f5', previewFg: '#18181b' },
-  { value: 'oled', icon: Monitor, labelKey: 'theme.oled', previewBg: '#000000', previewFg: '#d4d4d8' },
-];
-
-const accentOptions: { value: AccentColor; color: string }[] = [
-  { value: 'cyan', color: '#22d3ee' },
-  { value: 'violet', color: '#8b5cf6' },
-  { value: 'emerald', color: '#10b981' },
-  { value: 'amber', color: '#f59e0b' },
-  { value: 'rose', color: '#f43f5e' },
-  { value: 'blue', color: '#3b82f6' },
-];
 
 const uiFontOptions: { value: UiFont; label: string; sample: string }[] = [
   { value: 'system', label: 'System', sample: 'Segoe/UI' },
@@ -94,7 +79,7 @@ function ThemePreviewCard({
       {/* Mini terminal — keeps the theme's literal preview colors (it is a preview). */}
       <div
         className="w-full rounded-lg overflow-hidden"
-        style={{ background: bg, border: `1px solid ${theme.scheme === 'dark' ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)'}` }}
+        style={{ background: theme.effect === 'glass' ? `var(--pc-${theme.id}-page)` : bg, border: `1px solid ${theme.scheme === 'dark' ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)'}` }}
       >
         {/* Title bar dots */}
         <div className="flex gap-1 px-2 py-1.5">
@@ -141,8 +126,8 @@ interface Props {
 
 export function SettingsModal({ open, onClose }: Props) {
   const {
-    theme, accent, colorTheme, uiFont, monoFont, uiFontSize, monoFontSize,
-    setTheme, setAccent, setColorTheme, setUiFont, setMonoFont, setUiFontSize, setMonoFontSize,
+    accent, colorTheme, uiFont, monoFont, uiFontSize, monoFontSize,
+    setAccent, setColorTheme, setUiFont, setMonoFont, setUiFontSize, setMonoFontSize,
   } = useTheme();
 
   type TabId = 'appearance' | 'themes' | 'typography';
@@ -258,42 +243,6 @@ export function SettingsModal({ open, onClose }: Props) {
           {tab === 'appearance' && (
             <>
               <SectionTitle>{t('settings.appearance')}</SectionTitle>
-
-              <div className="mb-3">
-                <div className="text-xs mb-2 text-pc-text-secondary">{t('theme.mode')}</div>
-                <div className="flex gap-1.5">
-                  {themeOptions.map(opt => {
-                    const Icon = opt.icon;
-                    const active = theme === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => setTheme(opt.value)}
-                        aria-pressed={active}
-                        className={chip(
-                          active,
-                          'flex-1 flex flex-col items-center gap-1.5 py-2 rounded-[var(--radius-md)] text-xs',
-                        )}
-                      >
-                        {/* Theme preview swatch — keeps its literal colors (it previews a mode). */}
-                        <div
-                          className="w-8 h-5 rounded-md border"
-                          style={{
-                            background: opt.previewBg,
-                            borderColor: opt.value === 'light' ? 'rgba(0,0,0,0.12)' : 'rgba(255,255,255,0.12)',
-                          }}
-                        >
-                          <div className="flex items-center justify-center h-full">
-                            <Icon size={10} style={{ color: opt.previewFg }} />
-                          </div>
-                        </div>
-                        <span>{t(opt.labelKey)}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
 
               <div className="mb-4">
                 <div className="text-xs mb-2 text-pc-text-secondary">{t('theme.accent')}</div>

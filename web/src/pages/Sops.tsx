@@ -343,7 +343,7 @@ function StepEditor({
     >
       <div className="mb-2 flex items-center gap-2">
         <HelpTip text={sopFieldHelp('SopStep', 'number')}>
-          <span className="inline-flex h-6 w-6 items-center justify-center rounded bg-pc-accent text-xs font-semibold text-[#0b1220]">
+          <span className="inline-flex h-6 w-6 items-center justify-center rounded bg-pc-accent text-xs font-semibold text-pc-on-accent">
             {step.number}
           </span>
         </HelpTip>
@@ -1118,7 +1118,7 @@ function StepListRow({
       }`}
     >
       <button type="button" onClick={onSelect} className="flex min-w-0 flex-1 items-center gap-2 text-left">
-        <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded bg-pc-accent text-[11px] font-semibold text-[#0b1220]">
+        <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded bg-pc-accent text-[11px] font-semibold text-pc-on-accent">
           {step.number}
         </span>
         <span className="truncate text-sm text-pc-text">{step.title || t('sops.untitled')}</span>
@@ -1373,7 +1373,7 @@ function DraftSidebar({
             type="button"
             onClick={onSave}
             disabled={saving}
-            className="inline-flex items-center gap-1 rounded bg-pc-accent px-2 py-1 text-sm text-[#0b1220] hover:bg-pc-accent-light disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded bg-pc-accent px-2 py-1 text-sm text-pc-on-accent hover:bg-pc-accent-light disabled:opacity-50"
           >
             {saving ? (
               <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
@@ -1636,7 +1636,7 @@ function ManualRunPanel({ name, sop }: { name: string; sop: Sop | null }) {
           type="button"
           onClick={onRun}
           disabled={running}
-          className="inline-flex items-center gap-1 rounded border border-pc-border bg-pc-accent px-3 py-1 text-sm font-medium text-[#0b1220] hover:opacity-90 disabled:opacity-40"
+          className="inline-flex items-center gap-1 rounded border border-pc-border bg-pc-accent px-3 py-1 text-sm font-medium text-pc-on-accent hover:opacity-90 disabled:opacity-40"
         >
           {running ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : null}
           {t('sops.run')}
@@ -1680,7 +1680,7 @@ export function SopsList() {
         actions={
           <Link
             to="/sops/new"
-            className="inline-flex items-center gap-1 rounded bg-pc-accent px-3 py-1.5 text-sm text-[#0b1220] hover:bg-pc-accent-light"
+            className="inline-flex items-center gap-1 rounded bg-pc-accent px-3 py-1.5 text-sm text-pc-on-accent hover:bg-pc-accent-light"
           >
             <Plus className="h-4 w-4" aria-hidden /> {t('sops.new')}
           </Link>
