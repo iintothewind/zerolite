@@ -79,6 +79,8 @@ decided feature.
   (#12651).
 - ACP durable session management with its repeatable legacy `gw_*` import
   (#12652); the import is unused by the fork gateway.
+  How far the ACP path is from web chat, and what embedding would need, is
+  recorded in `docs/design/acp-web-parity.md` (analysis only, no decision).
 - Pre-turn tool-elicitation hints behind a default-off flag (#10325).
 - OIDC refresh grants: enrollment refresh/revocation requests, sealed grants in
   the certificate ledger, the redeem state machine and the gateway hand-off
