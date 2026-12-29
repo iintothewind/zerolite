@@ -154,8 +154,7 @@ function AppContent() {
   if (loading) {
     return (
       <div
-        className="min-h-dvh flex items-center justify-center"
-        style={{ background: "var(--pc-bg-base)" }}
+        className="pc-shell min-h-dvh flex items-center justify-center bg-pc-base"
       >
         <div className="flex flex-col items-center gap-4 animate-fade-in">
           <div

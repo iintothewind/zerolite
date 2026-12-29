@@ -31,6 +31,48 @@ pub(crate) const GENERATED_THEMES: &[(&str, Theme)] = &[
         },
     ),
     (
+        "glass_dark",
+        Theme {
+            title: Color::Rgb(142, 197, 255),
+            heading: Color::Rgb(182, 217, 255),
+            body: Color::Rgb(245, 245, 247),
+            dim: Color::Rgb(179, 181, 191),
+            accent: Color::Rgb(142, 197, 255),
+            warn: Color::Rgb(255, 198, 168),
+            selection_bg: Color::Rgb(44, 48, 66),
+            tool: Color::Rgb(201, 166, 255),
+            background: Color::Rgb(16, 19, 31),
+        },
+    ),
+    (
+        "glass_navy",
+        Theme {
+            title: Color::Rgb(143, 208, 255),
+            heading: Color::Rgb(195, 230, 255),
+            body: Color::Rgb(233, 236, 243),
+            dim: Color::Rgb(163, 171, 187),
+            accent: Color::Rgb(143, 208, 255),
+            warn: Color::Rgb(18, 179, 166),
+            selection_bg: Color::Rgb(27, 42, 68),
+            tool: Color::Rgb(95, 224, 176),
+            background: Color::Rgb(10, 12, 18),
+        },
+    ),
+    (
+        "glass_light",
+        Theme {
+            title: Color::Rgb(29, 95, 196),
+            heading: Color::Rgb(23, 76, 157),
+            body: Color::Rgb(29, 29, 31),
+            dim: Color::Rgb(80, 83, 94),
+            accent: Color::Rgb(29, 95, 196),
+            warn: Color::Rgb(168, 80, 31),
+            selection_bg: Color::Rgb(207, 220, 245),
+            tool: Color::Rgb(122, 63, 208),
+            background: Color::Rgb(237, 243, 255),
+        },
+    ),
+    (
         "ayu_dark",
         Theme {
             title: Color::Rgb(57, 186, 230),

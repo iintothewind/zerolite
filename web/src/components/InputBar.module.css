@@ -160,7 +160,7 @@
   width: 36px;
   height: 36px;
   background: var(--pc-accent);
-  color: #0b1220;
+  color: var(--pc-on-accent);
 }
 
 .send:hover:not(:disabled) {

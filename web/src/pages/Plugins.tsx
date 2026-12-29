@@ -171,7 +171,7 @@ export default function Plugins() {
                 "inline-flex h-7 cursor-pointer items-center rounded-[var(--radius-md)] border px-3 text-[13px] font-medium transition-colors",
                 "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]",
                 active
-                  ? "border-transparent bg-pc-accent text-[#0b1220]"
+                  ? "border-transparent bg-pc-accent text-pc-on-accent"
                   : "border-pc-border bg-transparent text-pc-text-secondary hover:border-pc-border-strong hover:bg-[var(--pc-hover)] hover:text-pc-text",
               ].join(" ")}
             >

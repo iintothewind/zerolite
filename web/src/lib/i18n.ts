@@ -376,6 +376,7 @@ const translations: Record<Locale, Record<string, string>> = {
     // Theme
     'theme.mode': '主题模式',
     'theme.accent': '强调色',
+    'theme.accent_deep': '深色系（适合浅色主题）',
     'theme.system': '跟随系统',
     'theme.dark': '深色',
     'theme.light': '浅色',
@@ -2007,6 +2008,7 @@ const translations: Record<Locale, Record<string, string>> = {
     // Theme
     'theme.mode': 'Theme Mode',
     'theme.accent': 'Accent Color',
+    'theme.accent_deep': 'Deep (for light themes)',
     'theme.system': 'System',
     'theme.dark': 'Dark',
     'theme.light': 'Light',

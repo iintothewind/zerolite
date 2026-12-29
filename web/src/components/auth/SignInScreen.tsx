@@ -170,8 +170,7 @@ export function PairingDialog({
 function SignInFrame({ status, children }: { status: ReactNode; children: ReactNode }) {
   return (
     <div
-      className="min-h-dvh flex items-center justify-center"
-      style={{ background: "var(--pc-bg-base)" }}
+      className="pc-shell min-h-dvh flex items-center justify-center bg-pc-base"
     >
       <div className="relative surface-panel p-8 w-full max-w-md animate-fade-in-scale">
         <div className="text-center mb-8">

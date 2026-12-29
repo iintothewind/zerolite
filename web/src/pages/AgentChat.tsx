@@ -961,7 +961,7 @@ export function AgentChatInner({
         >
           <span
             className="px-3 py-1.5 text-sm font-medium rounded-[var(--radius-md)]"
-            style={{ background: 'var(--pc-bg-surface)', color: 'var(--pc-accent)' }}
+            style={{ background: 'var(--pc-bg-float)', color: 'var(--pc-accent)' }}
           >
             {t('agent.drop_to_attach')}
           </span>
@@ -1366,7 +1366,7 @@ export function AgentChatInner({
           <div className="relative max-w-4xl mx-auto">
             <div
               className="absolute bottom-1 left-0 rounded-xl border shadow-lg z-50 py-1 min-w-[260px] overflow-hidden"
-              style={{ background: 'var(--pc-bg-elevated)', borderColor: 'var(--pc-border)' }}
+              style={{ background: 'var(--pc-bg-float)', borderColor: 'var(--pc-border)' }}
             >
               <div
                 className="px-3 py-1 text-[10px] uppercase tracking-wide"
@@ -1526,7 +1526,7 @@ const MessageItem = memo(function MessageItem({
           />
         )}
         <div
-          className={`relative ${compact ? 'rounded-[var(--radius-md)] px-2 py-1' : 'rounded-[var(--radius-md)] px-2.5 py-1.5'} border text-pc-text ${
+          className={`pc-glass-edge relative ${compact ? 'rounded-[var(--radius-md)] px-2 py-1' : 'rounded-[var(--radius-md)] px-2.5 py-1.5'} border text-pc-text ${
             msg.notice
               ? 'bg-status-warning/5 border-status-warning/30'
               : msg.role === 'user'
@@ -1562,7 +1562,7 @@ const MessageItem = memo(function MessageItem({
           <div
             className="mt-0.5 flex items-center gap-1 whitespace-nowrap rounded-[var(--radius-sm)] border border-pc-border px-1"
             style={{
-              background: 'color-mix(in srgb, var(--pc-bg-elevated) 94%, transparent)',
+              background: 'color-mix(in srgb, var(--pc-bg-float) 94%, transparent)',
             }}
           >
             {!msg.toolCall && msg.serverId !== undefined && (
@@ -1649,7 +1649,7 @@ const GroupItem = memo(function GroupItem({
             <div
               className="mt-0.5 flex items-center gap-1 whitespace-nowrap rounded-[var(--radius-sm)] border border-pc-border px-1"
               style={{
-                background: 'color-mix(in srgb, var(--pc-bg-elevated) 94%, transparent)',
+                background: 'color-mix(in srgb, var(--pc-bg-float) 94%, transparent)',
               }}
             >
               <button

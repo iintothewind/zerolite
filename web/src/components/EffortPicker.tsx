@@ -112,7 +112,7 @@ export function EffortPicker({ levels, value, onChange }: EffortPickerProps) {
               ))}
             </div>
             <span
-              className="pointer-events-none absolute top-2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-pc-accent shadow-[0_0_0_3px_var(--pc-bg-elevated)] peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--pc-focus)]"
+              className="pointer-events-none absolute top-2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-pc-accent shadow-[0_0_0_3px_var(--pc-bg-float)] peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--pc-focus)]"
               style={{ left: `calc(8px + (100% - 16px) * ${percent(index) / 100})` }}
             />
           </div>

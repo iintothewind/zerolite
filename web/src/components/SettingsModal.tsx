@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { X, Settings, Sun, Moon, Monitor, Laptop, Check, Type, CaseSensitive, Palette } from 'lucide-react';
 import { useTheme } from '@/hooks/useTheme';
 import { t } from '@/lib/i18n';
-import type { AccentColor, UiFont, MonoFont, ThemeMode } from '@/contexts/ThemeContext';
+import type { UiFont, MonoFont, ThemeMode } from '@/contexts/ThemeContext';
 import { uiFontStacks, monoFontStacks } from '@/contexts/ThemeContext';
+import { accentOptions, type AccentGroup } from '@/contexts/accents';
 import { colorThemes } from '@/contexts/colorThemes';
 
 const themeOptions: { value: ThemeMode; icon: typeof Sun; labelKey: string; previewBg: string; previewFg: string }[] = [
@@ -13,13 +14,9 @@ const themeOptions: { value: ThemeMode; icon: typeof Sun; labelKey: string; prev
   { value: 'oled', icon: Monitor, labelKey: 'theme.oled', previewBg: '#000000', previewFg: '#d4d4d8' },
 ];
 
-const accentOptions: { value: AccentColor; color: string }[] = [
-  { value: 'cyan', color: '#22d3ee' },
-  { value: 'violet', color: '#8b5cf6' },
-  { value: 'emerald', color: '#10b981' },
-  { value: 'amber', color: '#f59e0b' },
-  { value: 'rose', color: '#f43f5e' },
-  { value: 'blue', color: '#3b82f6' },
+const accentGroups: { group: AccentGroup; labelKey: string | null }[] = [
+  { group: 'bright', labelKey: null },
+  { group: 'deep', labelKey: 'theme.accent_deep' },
 ];
 
 const uiFontOptions: { value: UiFont; label: string; sample: string }[] = [
@@ -94,7 +91,7 @@ function ThemePreviewCard({
       {/* Mini terminal — keeps the theme's literal preview colors (it is a preview). */}
       <div
         className="w-full rounded-lg overflow-hidden"
-        style={{ background: bg, border: `1px solid ${theme.scheme === 'dark' ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)'}` }}
+        style={{ background: theme.effect === 'glass' ? `var(--pc-${theme.id}-page)` : bg, border: `1px solid ${theme.scheme === 'dark' ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)'}` }}
       >
         {/* Title bar dots */}
         <div className="flex gap-1 px-2 py-1.5">
@@ -300,8 +297,11 @@ export function SettingsModal({ open, onClose }: Props) {
                 {/* flex-wrap so swatches never overflow the modal on a phone; each
                     button carries a ≥44px hit area (min-h/min-w + padding) while the
                     visible swatch stays 28px. */}
+                {accentGroups.map(({ group, labelKey }) => (
+                <div key={group}>
+                {labelKey && <div className="text-xs mt-2 mb-1 text-pc-text-muted">{t(labelKey)}</div>}
                 <div className="flex flex-wrap gap-1">
-                  {accentOptions.map(opt => (
+                  {accentOptions.filter(opt => opt.group === group).map(opt => (
                     <button
                       key={opt.value}
                       type="button"
@@ -323,6 +323,8 @@ export function SettingsModal({ open, onClose }: Props) {
                     </button>
                   ))}
                 </div>
+                </div>
+                ))}
               </div>
             </>
           )}

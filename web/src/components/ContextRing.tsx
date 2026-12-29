@@ -118,7 +118,7 @@ export default function ContextRing({ used, max, trimBudget, source }: ContextRi
       {open && (
         <div
           className="absolute bottom-full right-0 z-50 mb-2 min-w-[180px] rounded-xl border py-2 shadow-lg"
-          style={{ background: 'var(--pc-bg-elevated)', borderColor: 'var(--pc-border)' }}
+          style={{ background: 'var(--pc-bg-float)', borderColor: 'var(--pc-border)' }}
         >
           <div
             className="px-3 py-1 text-[10px] uppercase tracking-wide"

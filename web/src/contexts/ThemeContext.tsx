@@ -1,10 +1,10 @@
 import { createContext, useState, useEffect, useCallback, type ReactNode } from 'react';
+import { accentColors, accentVars, type AccentColor } from './accents';
 import { colorThemeMap, DEFAULT_DARK_THEME, DEFAULT_LIGHT_THEME, type ColorThemeId } from './colorThemes';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
 export type ThemeMode = 'system' | 'dark' | 'light' | 'oled';
-export type AccentColor = 'cyan' | 'violet' | 'emerald' | 'amber' | 'rose' | 'blue';
 export type UiFont = 'system' | 'inter' | 'segoe' | 'sf';
 export type MonoFont = 'jetbrains' | 'fira' | 'cascadia' | 'system-mono';
 
@@ -119,7 +119,6 @@ const DEFAULTS: StoredTheme = {
 };
 
 const validThemes: ThemeMode[] = ['dark', 'light', 'oled', 'system'];
-const validAccents: AccentColor[] = ['cyan', 'violet', 'emerald', 'amber', 'rose', 'blue'];
 
 function migrateThemeToColorTheme(themeMode: ThemeMode): ColorThemeId {
   switch (themeMode) {
@@ -135,7 +134,7 @@ function loadStored(): StoredTheme {
     if (raw) {
       const parsed = JSON.parse(raw);
       const themeValid = validThemes.includes(parsed.theme);
-      const accentValid = validAccents.includes(parsed.accent);
+      const accentValid = accentColors.includes(parsed.accent);
       const uiFont: UiFont = uiFontStacks[parsed.uiFont as UiFont] ? parsed.uiFont as UiFont : DEFAULTS.uiFont;
       const monoFont: MonoFont = monoFontStacks[parsed.monoFont as MonoFont] ? parsed.monoFont as MonoFont : DEFAULTS.monoFont;
       const uiFontSize = Number.isFinite(parsed.uiFontSize) ? Math.min(20, Math.max(12, Number(parsed.uiFontSize))) : DEFAULTS.uiFontSize;
@@ -157,33 +156,6 @@ function loadStored(): StoredTheme {
 }
 
 // ── Provider ─────────────────────────────────────────────────────────────────
-
-const accents: Record<AccentColor, Record<string, string>> = {
-  cyan: {
-    '--pc-accent': '#22d3ee', '--pc-accent-light': '#67e8f9',
-    '--pc-accent-dim': 'rgba(34,211,238,0.3)', '--pc-accent-glow': 'rgba(34,211,238,0.1)', '--pc-accent-rgb': '34,211,238',
-  },
-  violet: {
-    '--pc-accent': '#8b5cf6', '--pc-accent-light': '#a78bfa',
-    '--pc-accent-dim': 'rgba(139,92,246,0.3)', '--pc-accent-glow': 'rgba(139,92,246,0.1)', '--pc-accent-rgb': '139,92,246',
-  },
-  emerald: {
-    '--pc-accent': '#10b981', '--pc-accent-light': '#34d399',
-    '--pc-accent-dim': 'rgba(16,185,129,0.3)', '--pc-accent-glow': 'rgba(16,185,129,0.1)', '--pc-accent-rgb': '16,185,129',
-  },
-  amber: {
-    '--pc-accent': '#f59e0b', '--pc-accent-light': '#fbbf24',
-    '--pc-accent-dim': 'rgba(245,158,11,0.3)', '--pc-accent-glow': 'rgba(245,158,11,0.1)', '--pc-accent-rgb': '245,158,11',
-  },
-  rose: {
-    '--pc-accent': '#f43f5e', '--pc-accent-light': '#fb7185',
-    '--pc-accent-dim': 'rgba(244,63,94,0.3)', '--pc-accent-glow': 'rgba(244,63,94,0.1)', '--pc-accent-rgb': '244,63,94',
-  },
-  blue: {
-    '--pc-accent': '#3b82f6', '--pc-accent-light': '#60a5fa',
-    '--pc-accent-dim': 'rgba(59,130,246,0.3)', '--pc-accent-glow': 'rgba(59,130,246,0.1)', '--pc-accent-rgb': '59,130,246',
-  },
-};
 
 function applyVars(vars: Record<string, string>) {
   const root = document.documentElement;
@@ -245,9 +217,13 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     const themeVars = ct?.vars ?? colorThemeMap[DEFAULT_DARK_THEME].vars;
     // Lets plain CSS (code highlighting) pick a light or dark palette.
     document.documentElement.dataset.scheme = ct?.scheme ?? 'dark';
+    document.documentElement.dataset.colorTheme = resolvedId;
+    // Selects the glass material rules in index.css; absent for flat themes.
+    if (ct?.effect) document.documentElement.dataset.effect = ct.effect;
+    else delete document.documentElement.dataset.effect;
     applyVars({
       ...themeVars,
-      ...accents[s.accent],
+      ...accentVars(s.accent),
       ...fontVars(s.uiFont, s.monoFont, s.uiFontSize, s.monoFontSize),
     });
   }, []);

@@ -2,6 +2,7 @@ import themesData from './themes.json';
 
 export type ColorThemeId =
   | 'operator-dark' | 'operator-light'
+  | 'glass-dark' | 'glass-navy' | 'glass-light'
   | 'default-dark' | 'default-light' | 'oled-black'
   | 'icy-blue'
   | 'nord-dark' | 'nord-light'
@@ -21,6 +22,8 @@ export interface ColorThemeDef {
   id: ColorThemeId;
   name: string;
   scheme: 'dark' | 'light';
+  /** Surface material beyond plain colors: `data-effect` on <html>, see index.css. */
+  effect?: 'glass';
   preview: [string, string, string, string, string];
   vars: Record<string, string>;
 }
