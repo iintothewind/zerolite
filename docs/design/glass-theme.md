@@ -24,7 +24,8 @@
 - **R3: What floats over content uses `--pc-bg-float`.** It equals
   `--pc-bg-elevated` in every flat theme and is about 86% opaque in glass.
   Menus positioned with `absolute`/`fixed`/`sticky` plus `bg-pc-elevated` or
-  `bg-pc-surface` are matched in CSS; a menu with an inline background names
+  `bg-pc-surface` are matched in CSS, and so is a dialog panel that is a direct
+  child of a `fixed inset-0` overlay; a menu with an inline background names
   the variable. The mobile drawer is opaque: it lies on a black scrim.
 - **R4: Blur only where content passes beneath.** The rail, the headers and
   the composer sit beside the scroll area, over a smooth gradient: blur there

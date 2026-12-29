@@ -1013,6 +1013,7 @@ code, kbd, pre {
 :root[data-effect="glass"] :is(.absolute, .fixed, .sticky):is(.bg-pc-elevated, .bg-pc-surface),
 :root[data-effect="glass"] :is(.absolute, .fixed)[style*="--pc-bg-float"],
 :root[data-effect="glass"] [role="dialog"].bg-pc-surface,
+:root[data-effect="glass"] .fixed.inset-0 > :is(.bg-pc-surface, .bg-pc-elevated, .surface-panel, .card),
 :root[data-effect="glass"] .table-electric thead th {
   background: var(--pc-bg-float) !important;
   backdrop-filter: blur(18px) saturate(150%);
