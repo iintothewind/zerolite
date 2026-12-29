@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { Button } from '@/components/ui/Button';
 import { t } from '@/lib/i18n';
 
@@ -92,7 +93,9 @@ export function ConfirmDialog({
 
   if (!open) return null;
 
-  return (
+  // Portalled: an ancestor that keeps a transform (a card's entrance animation)
+  // would confine a fixed overlay to itself.
+  return createPortal(
     <div
       role="dialog"
       aria-modal="true"
@@ -130,7 +133,8 @@ export function ConfirmDialog({
           </Button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
