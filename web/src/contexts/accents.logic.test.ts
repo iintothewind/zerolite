@@ -35,7 +35,8 @@ test('bright accents keep their variables', () => {
 
 test('deep accents are readable on white and under their own foreground', () => {
   const deep = accentOptions.filter((o) => o.group === 'deep');
-  assert.equal(deep.length, 9);
+  assert.equal(deep.length, 10);
+  assert.equal(accentOptions.length, 16);
   for (const { value } of deep) {
     const vars = accentVars(value) as Record<string, string>;
     for (const key of ['--pc-accent', '--pc-accent-light']) {

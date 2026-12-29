@@ -32,8 +32,3 @@ export const colorThemes: ColorThemeDef[] = themesData as unknown as ColorThemeD
 
 export const colorThemeMap: Record<ColorThemeId, ColorThemeDef> =
   Object.fromEntries(colorThemes.map(t => [t.id, t])) as Record<ColorThemeId, ColorThemeDef>;
-
-// "Operator Console" supplies the default dark and light palettes; the other
-// themes remain selectable.
-export const DEFAULT_DARK_THEME: ColorThemeId = 'operator-dark';
-export const DEFAULT_LIGHT_THEME: ColorThemeId = 'operator-light';

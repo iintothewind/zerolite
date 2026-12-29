@@ -30,6 +30,7 @@ const accentDefs = {
   forest: { group: 'deep', color: '#0f4526', light: '#166534' },
   pine: { group: 'deep', color: '#0b403c', light: '#115e59' },
   graphite: { group: 'deep', color: '#1e293b', light: '#334155' },
+  midnight: { group: 'deep', color: '#010110', light: '#1b1b4b' },
 } as const satisfies Record<string, AccentDef>;
 
 export type AccentColor = keyof typeof accentDefs;

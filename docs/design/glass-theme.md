@@ -33,14 +33,22 @@
   the menus inside it. Message bubbles are translucent without blur, so a long
   transcript stays cheap to scroll. `prefers-reduced-transparency` turns blur
   off and makes floating layers opaque.
-- **R5: Accents live in one table, in two groups.**
+- **R5: Accents live in one table and one list.**
   `web/src/contexts/accents.ts` feeds both the CSS variables and the Settings
-  picker. `bright` accents suit dark surfaces; the nine `deep` ones suit light
-  themes and keep at least 4.5:1 contrast on white. The picker labels the deep
-  group but does not restrict it. The chosen accent overrides the theme's own.
+  picker, which shows all 16 under "Accent Color" without group labels.
+  `bright` accents suit dark surfaces; the ten `deep` ones suit light themes
+  and keep at least 4.5:1 contrast on white. The group only decides the text
+  color on an accent fill (R6). The chosen accent overrides the theme's own.
 - **R6: Text on an accent fill is `text-pc-on-accent`.** It was a fixed
   `#0b1220`, unreadable on a deep accent. The variable is white for deep
   accents and `#0b1220` for the others.
+- **R7: The color theme is the only theme setting.** There was also a theme
+  mode (system, dark, light, OLED). It could contradict the chosen theme: in
+  OLED mode, or in system mode with the opposite scheme, picking a theme
+  changed nothing on screen. Every theme already has a scheme, and OLED Black
+  is itself a theme. `web/src/contexts/themeStorage.ts` turns a stored mode
+  into the theme it was showing, once. The dashboard no longer follows the
+  operating system's light or dark setting.
 
 ## Adding a glass theme
 

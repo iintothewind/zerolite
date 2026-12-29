@@ -374,13 +374,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': '界面语言',
 
     // Theme
-    'theme.mode': '主题模式',
     'theme.accent': '强调色',
-    'theme.accent_deep': '深色系（适合浅色主题）',
-    'theme.system': '跟随系统',
-    'theme.dark': '深色',
-    'theme.light': '浅色',
-    'theme.oled': '纯黑',
 
     // Turns/steps recount the current message list; no "本次" prefix.
     'agent.stats.turns': '{count} 轮',
@@ -2006,13 +2000,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Language',
 
     // Theme
-    'theme.mode': 'Theme Mode',
     'theme.accent': 'Accent Color',
-    'theme.accent_deep': 'Deep (for light themes)',
-    'theme.system': 'System',
-    'theme.dark': 'Dark',
-    'theme.light': 'Light',
-    'theme.oled': 'OLED Black',
 
     // Turns/steps recount the current message list; no "this session" prefix.
     'agent.stats.turns': '{count} turns',
@@ -2325,12 +2313,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Dil',
 
     // Theme
-    'theme.mode': 'Tema Modu',
     'theme.accent': 'Vurgu Rengi',
-    'theme.system': 'Sistem',
-    'theme.dark': 'Koyu',
-    'theme.light': 'Açık',
-    'theme.oled': 'OLED Siyah',
   },
 
   ar: {
@@ -2610,12 +2593,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'اللغة',
 
     // Theme
-    'theme.mode': 'وضع السمة',
     'theme.accent': 'لون التمييز',
-    'theme.system': 'النظام',
-    'theme.dark': 'داكن',
-    'theme.light': 'فاتح',
-    'theme.oled': 'OLED أسود',
   },
 
   bn: {
@@ -2895,12 +2873,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'ভাষা',
 
     // Theme
-    'theme.mode': 'থিম মোড',
     'theme.accent': 'অ্যাকসেন্ট রঙ',
-    'theme.system': 'সিস্টেম',
-    'theme.dark': 'ডার্ক',
-    'theme.light': 'লাইট',
-    'theme.oled': 'OLED কালো',
   },
 
   cs: {
@@ -3180,12 +3153,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Jazyk',
 
     // Theme
-    'theme.mode': 'Režim motivu',
     'theme.accent': 'Barva zvýraznění',
-    'theme.system': 'Systém',
-    'theme.dark': 'Tmavý',
-    'theme.light': 'Světlý',
-    'theme.oled': 'OLED černá',
   },
 
   da: {
@@ -3465,12 +3433,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Sprog',
 
     // Theme
-    'theme.mode': 'Tematilstand',
     'theme.accent': 'Accentfarve',
-    'theme.system': 'System',
-    'theme.dark': 'Mørk',
-    'theme.light': 'Lys',
-    'theme.oled': 'OLED sort',
   },
 
   de: {
@@ -3750,12 +3713,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Sprache',
 
     // Theme
-    'theme.mode': 'Design-Modus',
     'theme.accent': 'Akzentfarbe',
-    'theme.system': 'System',
-    'theme.dark': 'Dunkel',
-    'theme.light': 'Hell',
-    'theme.oled': 'OLED Schwarz',
   },
 
   el: {
@@ -4035,12 +3993,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Γλώσσα',
 
     // Theme
-    'theme.mode': 'Λειτουργία θέματος',
     'theme.accent': 'Χρώμα τονισμού',
-    'theme.system': 'Σύστημα',
-    'theme.dark': 'Σκοτεινό',
-    'theme.light': 'Φωτεινό',
-    'theme.oled': 'OLED Μαύρο',
   },
 
   es: {
@@ -4320,12 +4273,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Idioma',
 
     // Theme
-    'theme.mode': 'Modo del tema',
     'theme.accent': 'Color de acento',
-    'theme.system': 'Sistema',
-    'theme.dark': 'Oscuro',
-    'theme.light': 'Claro',
-    'theme.oled': 'OLED Negro',
   },
 
   fi: {
@@ -4605,12 +4553,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Kieli',
 
     // Theme
-    'theme.mode': 'Teeman tila',
     'theme.accent': 'Korostusväri',
-    'theme.system': 'Järjestelmä',
-    'theme.dark': 'Tumma',
-    'theme.light': 'Vaalea',
-    'theme.oled': 'OLED musta',
   },
 
   fr: {
@@ -4904,12 +4847,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Langue',
 
     // Theme
-    'theme.mode': 'Mode du thème',
     'theme.accent': 'Couleur d\'accentuation',
-    'theme.system': 'Système',
-    'theme.dark': 'Sombre',
-    'theme.light': 'Clair',
-    'theme.oled': 'Noir OLED',
   },
 
   he: {
@@ -5189,12 +5127,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'שפה',
 
     // Theme
-    'theme.mode': 'מצב ערכת נושא',
     'theme.accent': 'צבע הדגשה',
-    'theme.system': 'מערכת',
-    'theme.dark': 'כהה',
-    'theme.light': 'בהיר',
-    'theme.oled': 'שחור OLED',
   },
 
   hi: {
@@ -5474,12 +5407,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'भाषा',
 
     // Theme
-    'theme.mode': 'थीम मोड',
     'theme.accent': 'एक्सेंट रंग',
-    'theme.system': 'सिस्टम',
-    'theme.dark': 'डार्क',
-    'theme.light': 'लाइट',
-    'theme.oled': 'OLED ब्लैक',
   },
 
   hu: {
@@ -5759,12 +5687,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Nyelv',
 
     // Theme
-    'theme.mode': 'Téma mód',
     'theme.accent': 'Kiemelő szín',
-    'theme.system': 'Rendszer',
-    'theme.dark': 'Sötét',
-    'theme.light': 'Világos',
-    'theme.oled': 'OLED fekete',
   },
 
   id: {
@@ -6044,12 +5967,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Bahasa',
 
     // Theme
-    'theme.mode': 'Mode Tema',
     'theme.accent': 'Warna Aksen',
-    'theme.system': 'Sistem',
-    'theme.dark': 'Gelap',
-    'theme.light': 'Terang',
-    'theme.oled': 'Hitam OLED',
   },
 
   it: {
@@ -6329,12 +6247,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Lingua',
 
     // Theme
-    'theme.mode': 'Modalità tema',
     'theme.accent': 'Colore accento',
-    'theme.system': 'Sistema',
-    'theme.dark': 'Scuro',
-    'theme.light': 'Chiaro',
-    'theme.oled': 'Nero OLED',
   },
 
   ja: {
@@ -6628,12 +6541,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': '言語',
 
     // Theme
-    'theme.mode': 'テーマモード',
     'theme.accent': 'アクセントカラー',
-    'theme.system': 'システム',
-    'theme.dark': 'ダーク',
-    'theme.light': 'ライト',
-    'theme.oled': 'OLED ブラック',
   },
 
   ko: {
@@ -6913,12 +6821,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': '언어',
 
     // Theme
-    'theme.mode': '테마 모드',
     'theme.accent': '강조 색상',
-    'theme.system': '시스템',
-    'theme.dark': '다크',
-    'theme.light': '라이트',
-    'theme.oled': 'OLED 블랙',
   },
 
   nb: {
@@ -7198,12 +7101,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Språk',
 
     // Theme
-    'theme.mode': 'Temamodus',
     'theme.accent': 'Aksentfarge',
-    'theme.system': 'System',
-    'theme.dark': 'Mørk',
-    'theme.light': 'Lys',
-    'theme.oled': 'OLED Svart',
   },
 
   nl: {
@@ -7483,12 +7381,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Taal',
 
     // Theme
-    'theme.mode': 'Themamodus',
     'theme.accent': 'Accentkleur',
-    'theme.system': 'Systeem',
-    'theme.dark': 'Donker',
-    'theme.light': 'Licht',
-    'theme.oled': 'OLED Zwart',
   },
 
   pl: {
@@ -7768,12 +7661,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Język',
 
     // Theme
-    'theme.mode': 'Tryb motywu',
     'theme.accent': 'Kolor akcentu',
-    'theme.system': 'Systemowy',
-    'theme.dark': 'Ciemny',
-    'theme.light': 'Jasny',
-    'theme.oled': 'OLED Czarny',
   },
 
   pt: {
@@ -8073,12 +7961,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Idioma',
 
     // Theme
-    'theme.mode': 'Modo do Tema',
     'theme.accent': 'Cor de Destaque',
-    'theme.system': 'Sistema',
-    'theme.dark': 'Escuro',
-    'theme.light': 'Claro',
-    'theme.oled': 'OLED Preto',
   },
 
   ro: {
@@ -8358,12 +8241,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Limbă',
 
     // Theme
-    'theme.mode': 'Mod temă',
     'theme.accent': 'Culoare de accent',
-    'theme.system': 'Sistem',
-    'theme.dark': 'Întunecat',
-    'theme.light': 'Luminos',
-    'theme.oled': 'OLED Negru',
   },
 
   ru: {
@@ -8657,12 +8535,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Язык',
 
     // Theme
-    'theme.mode': 'Режим темы',
     'theme.accent': 'Цвет акцента',
-    'theme.system': 'Системная',
-    'theme.dark': 'Тёмная',
-    'theme.light': 'Светлая',
-    'theme.oled': 'OLED чёрная',
   },
 
   sv: {
@@ -8942,12 +8815,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Språk',
 
     // Theme
-    'theme.mode': 'Temaläge',
     'theme.accent': 'Accentfärg',
-    'theme.system': 'System',
-    'theme.dark': 'Mörkt',
-    'theme.light': 'Ljust',
-    'theme.oled': 'OLED svart',
   },
 
   th: {
@@ -9227,12 +9095,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'ภาษา',
 
     // Theme
-    'theme.mode': 'โหมดธีม',
     'theme.accent': 'สีเน้น',
-    'theme.system': 'ระบบ',
-    'theme.dark': 'มืด',
-    'theme.light': 'สว่าง',
-    'theme.oled': 'OLED ดำ',
   },
 
   tl: {
@@ -9512,12 +9375,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Wika',
 
     // Theme
-    'theme.mode': 'Mode ng Tema',
     'theme.accent': 'Kulay ng Accent',
-    'theme.system': 'Sistema',
-    'theme.dark': 'Madilim',
-    'theme.light': 'Maliwanag',
-    'theme.oled': 'OLED Itim',
   },
 
   uk: {
@@ -9797,12 +9655,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Мова',
 
     // Theme
-    'theme.mode': 'Режим теми',
     'theme.accent': 'Колір акценту',
-    'theme.system': 'Системна',
-    'theme.dark': 'Темна',
-    'theme.light': 'Світла',
-    'theme.oled': 'OLED чорна',
   },
 
   ur: {
@@ -10082,12 +9935,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'زبان',
 
     // Theme
-    'theme.mode': 'تھیم موڈ',
     'theme.accent': 'ایکسنٹ رنگ',
-    'theme.system': 'سسٹم',
-    'theme.dark': 'ڈارک',
-    'theme.light': 'لائٹ',
-    'theme.oled': 'OLED سیاہ',
   },
 
   vi: {
@@ -10381,12 +10229,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'settings.language': 'Ngôn ngữ',
 
     // Theme
-    'theme.mode': 'Chế độ giao diện',
     'theme.accent': 'Màu nhấn',
-    'theme.system': 'Hệ thống',
-    'theme.dark': 'Tối',
-    'theme.light': 'Sáng',
-    'theme.oled': 'OLED đen',
   },
 };
 

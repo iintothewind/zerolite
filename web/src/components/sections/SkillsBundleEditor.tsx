@@ -46,7 +46,6 @@ export default function SkillsBundleEditor({ bundle }: Props) {
 
   // Match the SKILL.md editor to the active console scheme — a dark CodeMirror
   // theme inside a light palette is the light-mode bug we're fixing.
-  // `resolvedTheme` is 'dark' | 'light' | 'oled'; only 'light' is a light scheme.
   const { resolvedTheme } = useTheme();
   const cmTheme = resolvedTheme === 'light' ? githubLight : oneDark;
 
