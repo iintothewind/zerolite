@@ -4963,10 +4963,11 @@ impl Agent {
         let resolved_agent = self
             .full_config()
             .and_then(|config| config.resolved_agent_config(&self.agent_alias));
-        let effort_policy = resolved_agent.as_ref().map_or_else(
-            || self.config.resolved.effort_routing.as_ref(),
-            |agent| agent.resolved.effort_routing.as_ref(),
-        );
+        let effort_policy = resolved_agent
+            .as_ref()
+            .map_or(self.config.resolved.effort_routing.as_ref(), |agent| {
+                agent.resolved.effort_routing.as_ref()
+            });
 
         if !self.automatic_model_routing && effort_policy.is_some() {
             return Ok(TurnModelSelection {

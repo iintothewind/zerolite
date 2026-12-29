@@ -4839,7 +4839,7 @@ mod tests {
             );
         }
 
-        let mut drain = Box::pin(authority.drain_agent_lifecycle_retaining_ownership());
+        let mut drain = std::pin::pin!(authority.drain_agent_lifecycle_retaining_ownership());
         assert!(
             tokio::time::timeout(Duration::from_millis(50), drain.as_mut())
                 .await

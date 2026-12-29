@@ -2713,7 +2713,11 @@ pub async fn run_gateway_with_plugin_webhooks(
             &inbound_auth,
             &state.config,
         )))
-        .merge(oidc_enrollment_routes(&inbound_auth, shared_cert_audit, oidc_handoff.clone()))
+        .merge(oidc_enrollment_routes(
+            &inbound_auth,
+            shared_cert_audit,
+            oidc_handoff.clone(),
+        ))
         // ── Admin routes (for CLI management) ──
         .route("/admin/shutdown", post(handle_admin_shutdown))
         .route("/admin/reload", post(handle_admin_reload))
@@ -2726,10 +2730,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         // ── Existing routes ──
         .route("/health", get(handle_health))
         .route("/metrics", get(handle_metrics))
-        .route(
-            "/pair",
-            post(handle_pair).layer(no_relayed_pairing.clone()),
-        )
+        .route("/pair", post(handle_pair).layer(no_relayed_pairing.clone()))
         .route("/pair/code", get(handle_pair_code))
         .merge(sop_webhook_routes())
         .merge(optional_channel_routes())
@@ -2898,7 +2899,10 @@ pub async fn run_gateway_with_plugin_webhooks(
         .route("/api/health", get(api::handle_api_health))
         .route("/api/tuis", get(api::handle_api_tuis))
         .route("/api/sessions", get(dashboard_core::sessions_list))
-        .route("/api/sessions/running", get(api::handle_api_sessions_running))
+        .route(
+            "/api/sessions/running",
+            get(api::handle_api_sessions_running),
+        )
         .route(
             "/api/sessions/{id}/messages",
             get(dashboard_core::session_messages).post(api::handle_api_session_message_post),
@@ -2907,12 +2911,27 @@ pub async fn run_gateway_with_plugin_webhooks(
             "/api/sessions/{id}/messages/{message_id}",
             get(api::handle_api_session_message),
         )
-        .route("/api/sessions/{id}", delete(dashboard_core::session_delete).put(dashboard_core::session_rename))
-        .route("/api/sessions/{id}/turns/{turn}", delete(dashboard_core::session_turn_delete))
-        .route("/api/sessions/{id}/state", get(api::handle_api_session_state))
-        .route("/api/sessions/{id}/abort", post(dashboard_core::session_abort))
+        .route(
+            "/api/sessions/{id}",
+            delete(dashboard_core::session_delete).put(dashboard_core::session_rename),
+        )
+        .route(
+            "/api/sessions/{id}/turns/{turn}",
+            delete(dashboard_core::session_turn_delete),
+        )
+        .route(
+            "/api/sessions/{id}/state",
+            get(api::handle_api_session_state),
+        )
+        .route(
+            "/api/sessions/{id}/abort",
+            post(dashboard_core::session_abort),
+        )
         .route("/api/messages/search", get(api::handle_api_messages_search))
-        .route("/api/agents/available", get(dashboard_core::agents_available))
+        .route(
+            "/api/agents/available",
+            get(dashboard_core::agents_available),
+        )
         // ── Pairing + Device management API ──
         .route(
             "/api/pairing/initiate",
@@ -2923,8 +2942,15 @@ pub async fn run_gateway_with_plugin_webhooks(
             post(api_pairing::submit_pairing_enhanced).layer(no_relayed_pairing.clone()),
         )
         .route("/api/devices", get(api_pairing::list_devices))
-        .route("/api/devices/{id}/voice", get(api_pairing::get_device_voice_preferences).put(api_pairing::put_device_voice_preferences))
-        .route("/api/devices/me/voice", get(api_pairing::get_my_voice_preferences).put(api_pairing::put_my_voice_preferences))
+        .route(
+            "/api/devices/{id}/voice",
+            get(api_pairing::get_device_voice_preferences)
+                .put(api_pairing::put_device_voice_preferences),
+        )
+        .route(
+            "/api/devices/me/voice",
+            get(api_pairing::get_my_voice_preferences).put(api_pairing::put_my_voice_preferences),
+        )
         .route(
             "/api/devices/me/capabilities",
             post(api_pairing::update_my_capabilities),

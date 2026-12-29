@@ -123,7 +123,8 @@ pub(crate) fn write_connection_count_for_tests(config: &Config) -> usize {
 impl rusqlite::types::FromSql for JobType {
     fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
         let text = value.as_str()?;
-        JobType::try_from(text).map_err(|e| rusqlite::types::FromSqlError::Other(e.into()))
+        text.parse::<JobType>()
+            .map_err(|e| rusqlite::types::FromSqlError::Other(e.into()))
     }
 }
 

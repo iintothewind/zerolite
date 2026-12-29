@@ -15760,10 +15760,8 @@ fn spawn_detached(program: &str, args: &[&str]) -> std::io::Result<std::process:
 fn open_url_in_system_browser(url: &str) -> bool {
     if cfg!(target_os = "macos") {
         spawn_detached("open", &[url]).is_ok()
-    } else if cfg!(target_os = "linux") {
-        spawn_detached("xdg-open", &[url]).is_ok()
     } else {
-        false
+        cfg!(target_os = "linux") && spawn_detached("xdg-open", &[url]).is_ok()
     }
 }
 
