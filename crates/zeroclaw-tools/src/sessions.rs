@@ -429,7 +429,7 @@ impl Tool for SessionSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search message content in this agent's own conversation sessions by keyword. Returns matching message IDs with their session key, turn, kind and a text snippet. Messages with the same text are returned once, with duplicates=N for the rest. Tool calls and tool results are searched too unless ignore_tool_calls is true; read around a hit with sessions_history (include_tools: true shows the tool rows)."
+        "Search message content in this agent's own conversation sessions by keyword. Returns matching message IDs with their session key, turn, kind and a text snippet. Messages with the same text are returned once, with duplicates=N for the rest. Tool calls and tool results are searched too unless ignore_tool_calls is true; read around a hit with sessions_history (include_tools: true shows the tool rows). The model's stored reasoning (thinking) is searched too only when include_reasoning is true."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -451,6 +451,10 @@ impl Tool for SessionSearchTool {
                 "ignore_tool_calls": {
                     "type": "boolean",
                     "description": "Search chat messages only: leave out tool calls, tool results and the assistant's notes between them (default: false)"
+                },
+                "include_reasoning": {
+                    "type": "boolean",
+                    "description": "Search the model's stored reasoning (thinking) as well as message content (default: false). Such a hit is marked in=reasoning; read it in full with sessions_history (around_message_id, include_reasoning=true, and include_tools=true for a step or tool_call)."
                 }
             },
             "required": ["query"]
@@ -500,14 +504,20 @@ impl Tool for SessionSearchTool {
             .map_or(20, |value| value as usize);
         // A non-boolean is refused, not read as false: a model that sends
         // "True" would otherwise get tool rows back without being told.
-        let ignore_tool_calls = match args.get("ignore_tool_calls") {
-            None | Some(serde_json::Value::Null) => false,
-            Some(serde_json::Value::Bool(value)) => *value,
-            Some(_) => {
-                return Ok(parameter_error(
-                    "Invalid 'ignore_tool_calls': must be a boolean (true or false), not a string or number.",
-                ));
-            }
+        let flag = |name: &str| match args.get(name) {
+            None | Some(serde_json::Value::Null) => Ok(false),
+            Some(serde_json::Value::Bool(value)) => Ok(*value),
+            Some(_) => Err(parameter_error(format!(
+                "Invalid '{name}': must be a boolean (true or false), not a string or number."
+            ))),
+        };
+        let ignore_tool_calls = match flag("ignore_tool_calls") {
+            Ok(value) => value,
+            Err(error) => return Ok(error),
+        };
+        let include_reasoning = match flag("include_reasoning") {
+            Ok(value) => value,
+            Err(error) => return Ok(error),
         };
 
         let (owner_agent_alias, owner_channel_ids) = self
@@ -528,6 +538,7 @@ impl Tool for SessionSearchTool {
                 // hits; they are never hits themselves.
                 exclude_tools: vec![self.name().to_string()],
                 chat_only: ignore_tool_calls,
+                include_reasoning,
             })
         };
         let mut hits = search(MessageMatch::Exact);
@@ -565,6 +576,9 @@ impl Tool for SessionSearchTool {
             );
             if hit.duplicates > 0 {
                 let _ = write!(output, " duplicates={}", hit.duplicates);
+            }
+            if hit.in_reasoning {
+                let _ = write!(output, " in=reasoning");
             }
             let _ = writeln!(output, " snippet={}", one_line(&hit.snippet));
         }
@@ -703,7 +717,7 @@ impl Tool for SessionsHistoryTool {
     }
 
     fn description(&self) -> &str {
-        "Read the message history of one of this agent's own sessions. Returns the last N messages of session_id, or the messages around around_message_id when that anchor is set; an anchored read starts with the user message of the anchor's turn, unless before and after are both 0, which returns exactly that one message. A message id (shown as #12345 in the web chat, returned by session_search) is unique across all sessions, so around_message_id alone is enough: omit session_id and the owning session is found from the id. Tool calls and tool results are left out unless include_tools is true; their bodies are shown 50 lines at a time (line_offset / line_limit), 2000 characters of each line (char_offset)."
+        "Read the message history of one of this agent's own sessions. Returns the last N messages of session_id, or the messages around around_message_id when that anchor is set; an anchored read starts with the user message of the anchor's turn, unless before and after are both 0, which returns exactly that one message. A message id (shown as #12345 in the web chat, returned by session_search) is unique across all sessions, so around_message_id alone is enough: omit session_id and the owning session is found from the id. Tool calls and tool results are left out unless include_tools is true; their bodies are shown 50 lines at a time (line_offset / line_limit), 2000 characters of each line (char_offset). The model's stored reasoning (thinking) is left out unless include_reasoning is true."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -733,6 +747,10 @@ impl Tool for SessionsHistoryTool {
                 "include_tools": {
                     "type": "boolean",
                     "description": "Include tool calls and tool results (default: false). The anchor message is always included."
+                },
+                "include_reasoning": {
+                    "type": "boolean",
+                    "description": "Show the stored reasoning (thinking) of each model response as a [reasoning] line under the first message that response wrote, cut like tool output (default: false). The reasoning of a response that called tools is on its text or first tool call: set include_tools=true too. Messages stored before reasoning was kept have none."
                 },
                 "line_offset": {
                     "type": "integer",
@@ -929,9 +947,10 @@ fn render_anchored_history(
 
 /// One transcript row as a history line, without its id. A tool row's body
 /// (call arguments, result output) is cut to `lines`; chat rows are whole.
+/// The row's reasoning follows on its own line when `lines` asks for it.
 fn render_row(row: &StoredRow, lines: LineWindow) -> String {
     let tool = || row.tool_name.as_deref().unwrap_or("?");
-    match row.kind {
+    let body = match row.kind {
         RowKind::User | RowKind::Assistant | RowKind::Runtime => {
             format!("[{}] {}", row.role, row.content)
         }
@@ -940,6 +959,10 @@ fn render_row(row: &StoredRow, lines: LineWindow) -> String {
         RowKind::ToolResult => {
             format!("[tool_result {}] {}", tool(), lines.apply(&row.content))
         }
+    };
+    match lines.reasoning(row.reasoning_content.as_deref()) {
+        Some(reasoning) => format!("{body}\n{reasoning}"),
+        None => body,
     }
 }
 
@@ -957,6 +980,9 @@ struct LineWindow {
     offset: usize,
     limit: usize,
     char_offset: usize,
+    /// Whether stored reasoning is shown, cut like a tool row's body
+    /// (`include_reasoning`).
+    show_reasoning: bool,
 }
 
 impl LineWindow {
@@ -966,7 +992,18 @@ impl LineWindow {
             offset: read("line_offset").map_or(0, |value| value as usize),
             limit: read("line_limit").map_or(TOOL_LINE_LIMIT, |value| (value as usize).max(1)),
             char_offset: read("char_offset").map_or(0, |value| value as usize),
+            show_reasoning: args
+                .get("include_reasoning")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
         }
+    }
+
+    /// The `[reasoning]` line of a message, when asked for and stored.
+    fn reasoning(self, reasoning: Option<&str>) -> Option<String> {
+        reasoning
+            .filter(|text| self.show_reasoning && !text.trim().is_empty())
+            .map(|text| format!("[reasoning] {}", self.apply(text)))
     }
 
     /// `body` cut to this window, each line to `TOOL_LINE_MAX_CHARS` from
@@ -1048,17 +1085,23 @@ fn render_acp_history(session: &AcpSessionData, limit: usize, lines: LineWindow)
         match message {
             zeroclaw_api::model_provider::ConversationMessage::Chat(chat) => {
                 let _ = writeln!(output, "[{}] {}", chat.role, chat.content);
+                if let Some(reasoning) = lines.reasoning(chat.reasoning_content.as_deref()) {
+                    let _ = writeln!(output, "{reasoning}");
+                }
             }
             zeroclaw_api::model_provider::ConversationMessage::AssistantToolCalls {
                 text,
                 tool_calls,
-                ..
+                reasoning_content,
             } => {
                 if let Some(text) = text.as_deref().filter(|text| !text.is_empty()) {
                     let _ = writeln!(output, "[assistant] {text}");
                 }
                 for call in tool_calls {
                     let _ = writeln!(output, "[assistant tool_call] {}", call.name);
+                }
+                if let Some(reasoning) = lines.reasoning(reasoning_content.as_deref()) {
+                    let _ = writeln!(output, "{reasoning}");
                 }
             }
             zeroclaw_api::model_provider::ConversationMessage::ToolResults(results) => {
@@ -1721,6 +1764,7 @@ mod tests {
                 content_bytes: content.len(),
                 tool_name: None,
                 tool_call_id: None,
+                reasoning_content: None,
                 created_at: None,
             };
             if session_key == "telegram__alice" && message_id == self.window_for {
@@ -2072,6 +2116,7 @@ mod tests {
             content: content.into(),
             tool_name: tool.then(|| "shell".to_string()),
             tool_call_id: tool.then(|| "call_1".to_string()),
+            reasoning_content: None,
         };
         let appended = backend
             .append_turn(
@@ -2124,6 +2169,124 @@ mod tests {
         assert!(with_tools.output.contains("[user] list the files"));
     }
 
+    #[tokio::test]
+    async fn stored_reasoning_is_shown_only_on_request() {
+        use zeroclaw_infra::session_backend::TranscriptRow;
+
+        let tmp = TempDir::new().unwrap();
+        let backend = zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path())
+            .expect("sqlite backend");
+        let key = "telegram__alice";
+        backend.set_session_agent_alias(key, "rowan").unwrap();
+        let row = |kind, role: &str, content: &str, reasoning: Option<&str>| TranscriptRow {
+            kind,
+            role: role.into(),
+            content: content.into(),
+            tool_name: (kind == RowKind::ToolCall).then(|| "shell".to_string()),
+            tool_call_id: (kind == RowKind::ToolCall).then(|| "call_1".to_string()),
+            reasoning_content: reasoning.map(str::to_string),
+        };
+        let long: String = (1..=60).map(|n| format!("thought {n}\n")).collect();
+        let appended = backend
+            .append_turn(
+                key,
+                &[
+                    row(RowKind::User, "user", "list the files", None),
+                    row(RowKind::ToolCall, "assistant", "{}", Some("need ls")),
+                    row(RowKind::Assistant, "assistant", "two files", Some(&long)),
+                ],
+            )
+            .unwrap()
+            .unwrap();
+        let answer = appended.last_message_id.unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(backend);
+        let search = SessionSearchTool::new(backend.clone(), test_security());
+        let find = |args: serde_json::Value| {
+            let search = &search;
+            async move { search.execute(args).await.unwrap() }
+        };
+        let silent = find(json!({"query": "thought"})).await;
+        assert!(silent.output.contains("No matching messages found."));
+        let found = find(json!({"query": "thought", "include_reasoning": true})).await;
+        assert!(
+            found.output.contains(&format!("message_id={answer} "))
+                && found.output.contains(" in=reasoning snippet="),
+            "{}",
+            found.output
+        );
+        let refused = find(json!({"query": "thought", "include_reasoning": "True"})).await;
+        assert!(refused.error.unwrap().contains("'include_reasoning'"));
+
+        let tool = SessionsHistoryTool::new(backend, test_security());
+        let read = |args: serde_json::Value| {
+            let tool = &tool;
+            async move { tool.execute(args).await.unwrap().output.to_string() }
+        };
+
+        let default = read(json!({"session_id": key, "include_tools": true})).await;
+        assert!(!default.contains("[reasoning]"), "{default}");
+
+        let chat = read(json!({"session_id": key, "include_reasoning": true})).await;
+        assert!(
+            chat.contains("[assistant] two files\n[reasoning] thought 1\n"),
+            "{chat}"
+        );
+        assert!(chat.contains("thought 50\n… [lines 1-50 of 60; line_offset=50 to continue]"));
+        assert!(!chat.contains("need ls"), "{chat}");
+
+        let full = read(json!({
+            "session_id": key, "include_tools": true, "include_reasoning": true
+        }))
+        .await;
+        assert!(
+            full.contains("[tool_call shell] {}\n[reasoning] need ls\n"),
+            "{full}"
+        );
+
+        let rest = read(json!({
+            "around_message_id": answer, "before": 0, "after": 0,
+            "include_reasoning": true, "line_offset": 50
+        }))
+        .await;
+        assert!(
+            rest.contains(&format!(
+                "[{answer}] [assistant] two files\n[reasoning] thought 51\n"
+            )),
+            "{rest}"
+        );
+        assert!(rest.contains("thought 60"));
+    }
+
+    #[test]
+    fn acp_history_shows_reasoning_only_on_request() {
+        use zeroclaw_api::model_provider::ConversationMessage;
+
+        let tmp = TempDir::new().unwrap();
+        let store = AcpSessionStore::new(tmp.path()).unwrap();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        store
+            .append_turn(
+                "s",
+                &[
+                    ConversationMessage::Chat(ChatMessage::user("q")),
+                    ConversationMessage::Chat(
+                        ChatMessage::assistant("a").with_reasoning(Some("why".into())),
+                    ),
+                ],
+            )
+            .unwrap();
+        let session = store.load_session("s").unwrap().unwrap();
+        let read = |args: serde_json::Value| {
+            render_acp_history(&session, 20, LineWindow::from_args(&args))
+                .output
+                .to_string()
+        };
+        assert!(!read(json!({})).contains("[reasoning]"));
+        assert!(
+            read(json!({"include_reasoning": true})).contains("[assistant] a\n[reasoning] why\n")
+        );
+    }
+
     /// Two one-turn sessions, `telegram__alice` owned by `rowan` and
     /// `telegram__bob` owned by `bob_owner`; returns bob's answer row id.
     fn two_owner_backend(
@@ -2140,6 +2303,7 @@ mod tests {
             content: content.into(),
             tool_name: None,
             tool_call_id: None,
+            reasoning_content: None,
         };
         let mut bob_answer = 0;
         for (key, owner, answer) in [
@@ -2260,6 +2424,7 @@ mod tests {
             content: content.into(),
             tool_name: tool.then(|| "shell".to_string()),
             tool_call_id: tool.then(|| "call_1".to_string()),
+            reasoning_content: None,
         };
         backend
             .append_turn(
@@ -2438,6 +2603,7 @@ mod tests {
                     snippet: "hello <b>world</b>\nnext".into(),
                     created_at: "2026-01-01T00:00:00Z".into(),
                     duplicates: 0,
+                    in_reasoning: false,
                 }],
                 expect_owner: None,
             }),
@@ -2473,6 +2639,7 @@ mod tests {
             content: content.into(),
             tool_name: tool.then(|| "session_search".to_string()),
             tool_call_id: tool.then(|| "call_1".to_string()),
+            reasoning_content: None,
         };
         let call = format!("{{\"query\":\"{QUESTION}\"}}");
         backend
@@ -2537,6 +2704,7 @@ mod tests {
             content: content.into(),
             tool_name: tool.map(str::to_string),
             tool_call_id: tool.map(|_| "call_1".to_string()),
+            reasoning_content: None,
         };
         backend.append("s", &ChatMessage::user(ANCHOR)).unwrap();
         let document = format!("文档：{QUESTION}，这是变更请求的正文。");
@@ -2627,6 +2795,7 @@ mod tests {
             content: content.into(),
             tool_name: tool.map(str::to_string),
             tool_call_id: tool.map(|_| "call_1".to_string()),
+            reasoning_content: None,
         };
         backend
             .append("s", &ChatMessage::user("先存一条记忆"))

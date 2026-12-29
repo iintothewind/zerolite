@@ -3200,6 +3200,7 @@ async fn run_tool_call_loop_impl<'a>(
             parsed_text,
             tool_calls,
             assistant_history_content,
+            response_reasoning,
             native_tool_calls,
             parse_issue_detected,
             unknown_tool_feedback,
@@ -3226,6 +3227,7 @@ async fn run_tool_call_loop_impl<'a>(
                     interpreted.parsed_text,
                     interpreted.tool_calls,
                     interpreted.assistant_history_content,
+                    interpreted.reasoning_content,
                     interpreted.native_tool_calls,
                     interpreted.parse_issue_detected,
                     interpreted.unknown_tool_feedback,
@@ -3583,7 +3585,8 @@ async fn run_tool_call_loop_impl<'a>(
                     .await?;
             }
 
-            let msg = ChatMessage::assistant(response_text.clone());
+            let msg =
+                ChatMessage::assistant(response_text.clone()).with_reasoning(response_reasoning);
             turn_state.push_dual(msg);
             // A terminal response never dispatches another request, so the only
             // reason to trim here is keeping the durable transcript inside the

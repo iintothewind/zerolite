@@ -1450,7 +1450,8 @@ fn session_queue_ws_error_code(error: &crate::session_queue::SessionQueueError) 
 }
 
 /// The rows one turn adds to the durable transcript, in history order. System
-/// messages are never persisted; `reasoning_content` is not persisted.
+/// messages are never persisted. A response's reasoning goes on the first row
+/// the response wrote.
 fn transcript_rows(new_messages: &[zeroclaw_providers::ConversationMessage]) -> Vec<TranscriptRow> {
     use zeroclaw_providers::ConversationMessage;
 
@@ -1477,11 +1478,17 @@ fn transcript_rows(new_messages: &[zeroclaw_providers::ConversationMessage]) -> 
                     content: chat.content.clone(),
                     tool_name: None,
                     tool_call_id: None,
+                    reasoning_content: chat.reasoning_content.clone(),
                 });
             }
             ConversationMessage::AssistantToolCalls {
-                text, tool_calls, ..
+                text,
+                tool_calls,
+                reasoning_content,
             } => {
+                let mut reasoning = reasoning_content
+                    .clone()
+                    .filter(|text| !text.trim().is_empty());
                 if let Some(text) = text.as_deref().filter(|text| !text.trim().is_empty()) {
                     rows.push(TranscriptRow {
                         kind: RowKind::Step,
@@ -1489,6 +1496,7 @@ fn transcript_rows(new_messages: &[zeroclaw_providers::ConversationMessage]) -> 
                         content: text.to_string(),
                         tool_name: None,
                         tool_call_id: None,
+                        reasoning_content: reasoning.take(),
                     });
                 }
                 rows.extend(tool_calls.iter().map(|call| TranscriptRow {
@@ -1497,6 +1505,7 @@ fn transcript_rows(new_messages: &[zeroclaw_providers::ConversationMessage]) -> 
                     content: call.arguments.clone(),
                     tool_name: Some(call.name.clone()),
                     tool_call_id: Some(call.id.clone()),
+                    reasoning_content: reasoning.take(),
                 }));
             }
             ConversationMessage::ToolResults(results) => {
@@ -1519,6 +1528,7 @@ fn transcript_rows(new_messages: &[zeroclaw_providers::ConversationMessage]) -> 
                         content: result.content.clone(),
                         tool_name,
                         tool_call_id: Some(result.tool_call_id.clone()),
+                        reasoning_content: None,
                     });
                 }
             }
@@ -3171,6 +3181,7 @@ async fn process_chat_message(
                     content: truncated,
                     tool_name: None,
                     tool_call_id: None,
+                    reasoning_content: None,
                 });
             }
             let crumb = agent.history_has_trim_breadcrumb();
@@ -7995,6 +8006,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             content: content.into(),
             tool_name: None,
             tool_call_id: None,
+            reasoning_content: None,
         }
     }
 
@@ -8090,6 +8102,7 @@ data: {\"type\":\"message_stop\"}\n\n",
                 content: "{}".into(),
                 tool_name: Some("shell".into()),
                 tool_call_id: Some("c1".into()),
+                reasoning_content: None,
             },
             chat_row(RowKind::Assistant, "assistant", "final reply"),
         ];
@@ -8193,7 +8206,9 @@ data: {\"type\":\"message_stop\"}\n\n",
                 "{}\n<tool_result>ok</tool_result>",
                 zeroclaw_api::tool_carrier::TOOL_RESULTS_PREFIX
             ))),
-            ConversationMessage::Chat(ChatMessage::assistant("done")),
+            ConversationMessage::Chat(
+                ChatMessage::assistant("done").with_reasoning(Some("concluding".into())),
+            ),
         ];
 
         let rows = transcript_rows(&history);
@@ -8214,6 +8229,34 @@ data: {\"type\":\"message_stop\"}\n\n",
         assert_eq!(rows[3].tool_name.as_deref(), Some("shell"));
         assert_eq!(rows[3].tool_call_id.as_deref(), Some("c1"));
         assert_eq!(rows[3].role, "tool");
+        let reasoning: Vec<_> = rows
+            .iter()
+            .map(|row| row.reasoning_content.as_deref())
+            .collect();
+        assert_eq!(
+            reasoning,
+            [None, Some("hidden"), None, None, None, Some("concluding")]
+        );
+    }
+
+    #[test]
+    fn a_tool_round_without_text_keeps_its_reasoning_on_the_first_call() {
+        use zeroclaw_providers::{ConversationMessage, ToolCall};
+
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            name: "shell".into(),
+            arguments: "{}".into(),
+            extra_content: None,
+        };
+        let rows = transcript_rows(&[ConversationMessage::AssistantToolCalls {
+            text: None,
+            tool_calls: vec![call("c1"), call("c2")],
+            reasoning_content: Some("hidden".into()),
+        }]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].reasoning_content.as_deref(), Some("hidden"));
+        assert_eq!(rows[1].reasoning_content, None);
     }
 
     #[test]

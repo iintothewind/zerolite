@@ -273,7 +273,10 @@ fn is_latin_letter_extended(ch: char) -> bool {
 /// placeholders keeps the plain-text formula. Single-sourced so the history
 /// and system-floor estimates stay in lock-step.
 fn estimate_message_tokens(message: &ChatMessage, disposition: ImageMarkerDisposition) -> usize {
-    let text_estimate = estimate_text_tokens(&message.content).saturating_add(4);
+    let reasoning = estimate_text_tokens(message.reasoning_content.as_deref().unwrap_or_default());
+    let text_estimate = estimate_text_tokens(&message.content)
+        .saturating_add(reasoning)
+        .saturating_add(4);
     if disposition == ImageMarkerDisposition::Literal {
         return text_estimate;
     }
@@ -287,7 +290,7 @@ fn estimate_message_tokens(message: &ChatMessage, disposition: ImageMarkerDispos
             // as any other message: a CJK caption costs a token per character
             // whether or not an image rides along with it.
             let (text, _) = zeroclaw_providers::multimodal::message_image_text(message);
-            estimate_text_tokens(&text) + summary.image_refs * IMAGE_TOKEN_ESTIMATE + 4
+            estimate_text_tokens(&text) + reasoning + summary.image_refs * IMAGE_TOKEN_ESTIMATE + 4
         }
         // Unreachable after the guard; keeps the arm total.
         ImageMarkerDisposition::Literal => text_estimate,

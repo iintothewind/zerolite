@@ -1991,8 +1991,9 @@ impl Agent {
         snapshot: &crate::agent::conversation_context::ConversationSnapshot,
     ) -> bool {
         let is_system = |message: &ConversationMessage| matches!(message, ConversationMessage::Chat(chat) if chat.role == "system");
-        // A store keeps a tool result's text and not what it declared, so the
-        // declarations are left out of the comparison and taken over below.
+        // A store keeps a tool result's text and not what it declared, and may
+        // not keep a final answer's reasoning, so both are left out of the
+        // comparison and taken over below.
         let wire = |message: &ConversationMessage| match message {
             ConversationMessage::ToolResults(results) => {
                 let mut results = results.clone();
@@ -2001,6 +2002,10 @@ impl Agent {
                 }
                 serde_json::to_string(&ConversationMessage::ToolResults(results)).ok()
             }
+            ConversationMessage::Chat(chat) => serde_json::to_string(&ConversationMessage::Chat(
+                chat.clone().with_reasoning(None),
+            ))
+            .ok(),
             other => serde_json::to_string(other).ok(),
         };
         let theirs: Vec<(usize, &ConversationMessage)> = snapshot
@@ -2025,14 +2030,19 @@ impl Agent {
             return false;
         }
         for ((_, theirs), ours) in theirs.iter().zip(&ours) {
-            if let (
-                ConversationMessage::ToolResults(theirs),
-                ConversationMessage::ToolResults(ours),
-            ) = (*theirs, &mut self.history[*ours])
-            {
-                for (theirs, ours) in theirs.iter().zip(ours) {
-                    ours.attachments.clone_from(&theirs.attachments);
+            match (*theirs, &mut self.history[*ours]) {
+                (
+                    ConversationMessage::ToolResults(theirs),
+                    ConversationMessage::ToolResults(ours),
+                ) => {
+                    for (theirs, ours) in theirs.iter().zip(ours) {
+                        ours.attachments.clone_from(&theirs.attachments);
+                    }
                 }
+                (ConversationMessage::Chat(theirs), ConversationMessage::Chat(ours)) => {
+                    ours.reasoning_content.clone_from(&theirs.reasoning_content);
+                }
+                _ => {}
             }
         }
         if let Some(search) = &self.tool_search {

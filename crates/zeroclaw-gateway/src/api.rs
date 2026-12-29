@@ -8281,6 +8281,7 @@ pub(crate) mod tests {
             content: content.into(),
             tool_name: tool.then(|| "shell".to_string()),
             tool_call_id: tool.then(|| "call_1".to_string()),
+            reasoning_content: None,
         };
         for question in ["q1", "q2", "q3"] {
             backend
@@ -8465,6 +8466,7 @@ pub(crate) mod tests {
                             content: question.into(),
                             tool_name: None,
                             tool_call_id: None,
+                            reasoning_content: None,
                         },
                         TranscriptRow {
                             kind: RowKind::Assistant,
@@ -8472,6 +8474,7 @@ pub(crate) mod tests {
                             content: format!("answer {question}"),
                             tool_name: None,
                             tool_call_id: None,
+                            reasoning_content: None,
                         },
                     ],
                 )

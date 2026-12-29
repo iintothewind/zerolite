@@ -918,6 +918,62 @@ async fn an_agent_restored_from_the_store_takes_the_pictures_back() {
     );
 }
 
+/// A final answer's reasoning is in the next request, and stays with the
+/// history whether the conversation goes on from memory or from the store.
+#[tokio::test]
+async fn a_final_answer_keeps_its_reasoning() {
+    let reasoned = |reply: &str, reasoning: &str| zeroclaw_providers::ChatResponse {
+        reasoning_content: Some(reasoning.into()),
+        ..text(reply)
+    };
+    let reasoning_of = |rows: &[ChatMessage], reply: &str| {
+        rows.iter()
+            .find(|row| row.role == "assistant" && row.content == reply)
+            .expect("the reply is in the rows")
+            .reasoning_content
+            .clone()
+    };
+    let mut fx = fixture(facts(), vec![reasoned("one", "because"), text("two")]);
+    fx.agent.turn("first").await.unwrap();
+    let snapshot = fx.agent.conversation_snapshot();
+    let stored = stored_rows(&fx.agent);
+    assert_eq!(reasoning_of(&stored, "one").as_deref(), Some("because"));
+    fx.agent.turn("second").await.unwrap();
+    let last = fx.requests.lock().last().unwrap().clone();
+    assert_eq!(reasoning_of(&last, "one").as_deref(), Some("because"));
+
+    // After a restart: the store's rows alone.
+    let mut restarted = fixture(facts(), vec![text("two")]);
+    restarted.agent.seed_history(&stored);
+    restarted.agent.turn("second").await.unwrap();
+    let first = restarted.requests.lock().first().unwrap().clone();
+    assert_eq!(reasoning_of(&first, "one").as_deref(), Some("because"));
+
+    // A store that kept no reasoning is still the same conversation.
+    let bare: Vec<ChatMessage> = stored
+        .iter()
+        .map(|row| row.clone().with_reasoning(None))
+        .collect();
+    let mut adopting = fixture(facts(), Vec::new());
+    adopting.agent.seed_history(&bare);
+    assert!(adopting.agent.adopt_conversation_context(&snapshot));
+    assert_eq!(
+        reasoning_of(&stored_rows(&adopting.agent), "one").as_deref(),
+        Some("because")
+    );
+    let mut resumed = fixture(facts(), Vec::new());
+    resumed.agent.resume_conversation(&snapshot);
+    let report = resumed
+        .agent
+        .keep_history_shared_with(&bare, false)
+        .expect("no breadcrumb on either side");
+    assert_eq!((report.dropped, report.appended), (0, 0));
+    assert_eq!(
+        reasoning_of(&stored_rows(&resumed.agent), "one").as_deref(),
+        Some("because")
+    );
+}
+
 /// Resuming replaces what the agent held, and the system prompt is the
 /// resuming agent's own: a snapshot's system message is never taken over,
 /// and a snapshot without one resumes the same way.

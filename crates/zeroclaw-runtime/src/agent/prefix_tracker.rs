@@ -19,7 +19,7 @@ use zeroclaw_providers::ChatMessage;
 /// What one request kept of the conversation's previous request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefixObservation {
-    /// Leading messages identical, role and content, to the previous
+    /// Leading messages identical, role, content and reasoning, to the previous
     /// request's messages at the same positions.
     pub prefix_kept: usize,
     /// Messages the previous request carried. The prefix is intact when
@@ -65,13 +65,17 @@ impl PrefixTracker {
     }
 }
 
-/// Role and content, length-prefixed so `("a", "bc")` and `("ab", "c")`
+/// Role, content and reasoning, length-prefixed so `("a", "bc")` and `("ab", "c")`
 /// digest differently.
 fn message_digest(message: &ChatMessage) -> [u8; 8] {
     let mut hasher = Sha256::new();
     hasher.update((message.role.len() as u64).to_le_bytes());
     hasher.update(message.role.as_bytes());
+    hasher.update((message.content.len() as u64).to_le_bytes());
     hasher.update(message.content.as_bytes());
+    if let Some(reasoning) = &message.reasoning_content {
+        hasher.update(reasoning.as_bytes());
+    }
     let digest = hasher.finalize();
     let mut short = [0u8; 8];
     short.copy_from_slice(&digest[..8]);
@@ -88,6 +92,7 @@ mod tests {
             .map(|(role, content)| ChatMessage {
                 role: (*role).to_string(),
                 content: (*content).to_string(),
+                reasoning_content: None,
             })
             .collect()
     }

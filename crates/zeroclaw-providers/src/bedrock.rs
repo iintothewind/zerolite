@@ -2490,6 +2490,7 @@ mod tests {
             messages.push(ChatMessage {
                 role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
                 content: format!("Message {i}"),
+                reasoning_content: None,
             });
         }
         assert!(BedrockModelProvider::should_cache_conversation(&messages));
@@ -2885,10 +2886,7 @@ mod tests {
             ChatMessage::assistant(
                 r#"{"content":"","tool_calls":[{"id":"tool_1","name":"shell","arguments":"{}"}]}"#,
             ),
-            ChatMessage {
-                role: "tool".to_string(),
-                content: "not valid json".to_string(),
-            },
+            ChatMessage::tool("not valid json"),
         ];
         let (_, msgs) = BedrockModelProvider::convert_messages(&messages);
         let tool_msg = &msgs[2];
@@ -2907,10 +2905,7 @@ mod tests {
             ChatMessage::assistant(
                 r#"{"content":"","tool_calls":[{"id":"tool_abc","name":"shell","arguments":"{}"}]}"#,
             ),
-            ChatMessage {
-                role: "tool".to_string(),
-                content: "raw output with no json".to_string(),
-            },
+            ChatMessage::tool("raw output with no json"),
         ];
         let (_, msgs) = BedrockModelProvider::convert_messages(&messages);
         if let ContentBlock::ToolResult(ref wrapper) = msgs[2].content[0] {
@@ -3046,10 +3041,7 @@ mod tests {
     fn convert_messages_empty_assistant_gets_placeholder() {
         let messages = vec![
             ChatMessage::user("Hello"),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: String::new(),
-            },
+            ChatMessage::assistant(String::new()),
             ChatMessage::user("Continue"),
         ];
         let (_, converse) = BedrockModelProvider::convert_messages(&messages);

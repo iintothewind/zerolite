@@ -12,6 +12,7 @@ use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
@@ -152,7 +153,8 @@ impl SqliteSessionBackend {
                 kind         TEXT NOT NULL DEFAULT 'user',
                 turn         INTEGER,
                 tool_name    TEXT,
-                tool_call_id TEXT
+                tool_call_id TEXT,
+                reasoning_content TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_sessions_key ON sessions(session_key);
              CREATE INDEX IF NOT EXISTS idx_sessions_key_id ON sessions(session_key, id);
@@ -246,6 +248,7 @@ impl SqliteSessionBackend {
                 .with_context(|| format!("Failed to create session index {index}"))?;
         }
         Self::migrate_to_v2(&tx)?;
+        Self::ensure_reasoning_column(&tx)?;
         tx.commit().context("Failed to commit the session schema")?;
 
         Ok(Self {
@@ -357,6 +360,70 @@ impl SqliteSessionBackend {
         Ok(())
     }
 
+    /// Add `sessions.reasoning_content` and its full-text index to a store
+    /// from before them. Nullable and outside `user_version`: an older build
+    /// ignores the column, and the trigger keeps the index right when that
+    /// build deletes rows.
+    fn ensure_reasoning_column(conn: &Connection) -> Result<()> {
+        let present: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('sessions') \
+                 WHERE name = 'reasoning_content'",
+                [],
+                |row| row.get(0),
+            )
+            .context("Failed to inspect the sessions table for reasoning_content")?;
+        if !present {
+            conn.execute("ALTER TABLE sessions ADD COLUMN reasoning_content TEXT", [])
+                .context("Failed to add sessions.reasoning_content")?;
+        }
+        let indexed: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM sqlite_master WHERE name = 'sessions_reasoning_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .context("Failed to look for the reasoning full-text index")?;
+        if indexed {
+            return Ok(());
+        }
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE sessions_reasoning_fts USING fts5(
+                content, content='', contentless_delete=1, tokenize='unicode61'
+             );
+             CREATE TRIGGER sessions_reasoning_ad AFTER DELETE ON sessions
+             WHEN old.reasoning_content IS NOT NULL BEGIN
+                DELETE FROM sessions_reasoning_fts WHERE rowid = old.id;
+             END;",
+        )
+        .context("Failed to create the reasoning full-text index")?;
+        let mut select = conn.prepare(
+            "SELECT id, reasoning_content FROM sessions WHERE reasoning_content IS NOT NULL",
+        )?;
+        let mut rows = select.query([])?;
+        while let Some(row) = rows.next()? {
+            let reasoning: String = row.get(1)?;
+            Self::index_reasoning(conn, row.get(0)?, Some(&reasoning))?;
+        }
+        Ok(())
+    }
+
+    /// Index one row's reasoning. It has its own index, so a search of the
+    /// content never meets it.
+    fn index_reasoning(
+        conn: &Connection,
+        id: i64,
+        reasoning: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        if let Some(reasoning) = reasoning {
+            conn.prepare_cached(
+                "INSERT INTO sessions_reasoning_fts(rowid, content) VALUES (?1, ?2)",
+            )?
+            .execute(params![id, session_fts::index_text(reasoning)])?;
+        }
+        Ok(())
+    }
+
     fn ensure_metadata_column(conn: &Connection, column: &str, ddl: &str) -> Result<()> {
         let present: bool = conn
             .query_row(
@@ -415,6 +482,7 @@ impl SqliteSessionBackend {
             content: &message.content,
             tool_name: None,
             tool_call_id: None,
+            reasoning_content: message.reasoning_content.as_deref(),
         };
         Self::insert_row(conn, session_key, &row, turn, now)
     }
@@ -429,8 +497,9 @@ impl SqliteSessionBackend {
     ) -> rusqlite::Result<i64> {
         conn.prepare_cached(
             "INSERT INTO sessions
-                (session_key, role, content, created_at, kind, turn, tool_name, tool_call_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                (session_key, role, content, created_at, kind, turn, tool_name, tool_call_id,
+                 reasoning_content)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?
         .execute(params![
             session_key,
@@ -440,12 +509,14 @@ impl SqliteSessionBackend {
             row.kind.as_str(),
             turn,
             row.tool_name,
-            row.tool_call_id
+            row.tool_call_id,
+            row.reasoning_content
         ])?;
         let id = conn.last_insert_rowid();
         let source = session_fts::index_source(row.kind, row.tool_name, row.content);
         conn.prepare_cached("INSERT INTO sessions_fts(rowid, content) VALUES (?1, ?2)")?
             .execute(params![id, session_fts::index_text(&source)])?;
+        Self::index_reasoning(conn, id, row.reasoning_content)?;
         Ok(id)
     }
 
@@ -1008,7 +1079,8 @@ impl SqliteSessionBackend {
 
 /// Columns `read_stored_row` reads, in its order.
 const STORED_ROW_COLUMNS: &str = "id, turn, kind, role, content, \
-     length(CAST(content AS BLOB)), tool_name, tool_call_id, created_at";
+     length(CAST(content AS BLOB)), tool_name, tool_call_id, created_at, \
+     reasoning_content";
 
 /// Predicate selecting chat-kind rows (the ones `load`/`load_context` see).
 const CHAT_KINDS: &str = "kind IN ('user', 'assistant', 'runtime')";
@@ -1051,6 +1123,7 @@ fn read_stored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRow> {
         content_bytes: usize::try_from(content_bytes).unwrap_or(0),
         tool_name: row.get(6)?,
         tool_call_id: row.get(7)?,
+        reasoning_content: row.get(9)?,
         created_at,
     })
 }
@@ -1074,18 +1147,35 @@ fn search_messages_sql(query: &MessageQuery) -> Option<(String, Vec<rusqlite::ty
         .unwrap_or(i64::MAX);
     let scoped = query.owner_agent_alias.is_some() || !query.owner_channel_ids.is_empty();
 
-    let mut sql = String::from(
-        "SELECT s.id, s.session_key, s.role, s.created_at, s.kind, s.turn, s.tool_name, s.content
+    // With reasoning, both indexes are read and merged, which sorts every
+    // match; without it the one index is read in order.
+    let mut sql = String::from(if query.include_reasoning {
+        "SELECT s.id, s.session_key, s.role, s.created_at, s.kind, s.turn, s.tool_name,
+                CASE WHEN hit.in_reasoning THEN s.reasoning_content ELSE s.content END,
+                hit.in_reasoning
+         FROM (SELECT rowid AS id, rank, 0 AS in_reasoning
+               FROM sessions_fts WHERE sessions_fts MATCH ?1
+               UNION ALL
+               SELECT rowid AS id, rank, 1 AS in_reasoning
+               FROM sessions_reasoning_fts WHERE sessions_reasoning_fts MATCH ?1) hit
+         JOIN sessions s ON s.id = hit.id"
+    } else {
+        "SELECT s.id, s.session_key, s.role, s.created_at, s.kind, s.turn, s.tool_name, s.content,
+                0
          FROM sessions_fts
-         JOIN sessions s ON s.id = sessions_fts.rowid",
-    );
+         JOIN sessions s ON s.id = sessions_fts.rowid"
+    });
     if scoped {
         sql.push_str(" JOIN session_metadata m ON m.session_key = s.session_key");
     }
-    sql.push_str(
-        " WHERE sessions_fts MATCH ?1
-           AND (?2 IS NULL OR s.session_key = ?2)",
-    );
+    if query.include_reasoning {
+        sql.push_str(" WHERE (?2 IS NULL OR s.session_key = ?2)");
+    } else {
+        sql.push_str(
+            " WHERE sessions_fts MATCH ?1
+               AND (?2 IS NULL OR s.session_key = ?2)",
+        );
+    }
 
     let mut bind: Vec<Value> = vec![
         Value::Text(fts_query),
@@ -1117,9 +1207,11 @@ fn search_messages_sql(query: &MessageQuery) -> Option<(String, Vec<rusqlite::ty
     // Exact hits are read newest first, so a common term stops at the scan
     // limit instead of sorting every match. Approximate hits are ranked: FTS5
     // returns them in BM25 order itself.
-    let order = match query.mode {
-        MessageMatch::Exact => "sessions_fts.rowid DESC",
-        MessageMatch::Approximate => "sessions_fts.rank",
+    let order = match (query.mode, query.include_reasoning) {
+        (MessageMatch::Exact, false) => "sessions_fts.rowid DESC",
+        (MessageMatch::Approximate, false) => "sessions_fts.rank",
+        (MessageMatch::Exact, true) => "hit.id DESC, hit.in_reasoning",
+        (MessageMatch::Approximate, true) => "hit.rank, hit.id DESC, hit.in_reasoning",
     };
     sql.push_str(&format!(" ORDER BY {order} LIMIT ?{next}"));
     bind.push(Value::Integer(scan));
@@ -1256,6 +1348,7 @@ struct RowInsert<'a> {
     content: &'a str,
     tool_name: Option<&'a str>,
     tool_call_id: Option<&'a str>,
+    reasoning_content: Option<&'a str>,
 }
 
 impl SessionBackend for SqliteSessionBackend {
@@ -1266,7 +1359,7 @@ impl SessionBackend for SqliteSessionBackend {
     fn load(&self, session_key: &str) -> Vec<ChatMessage> {
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(&format!(
-            "SELECT role, content FROM sessions WHERE session_key = ?1 AND {CHAT_KINDS}
+            "SELECT role, content, reasoning_content FROM sessions WHERE session_key = ?1 AND {CHAT_KINDS}
              ORDER BY id ASC"
         )) {
             Ok(s) => s,
@@ -1277,6 +1370,7 @@ impl SessionBackend for SqliteSessionBackend {
             Ok(ChatMessage {
                 role: row.get(0)?,
                 content: row.get(1)?,
+                reasoning_content: row.get(2)?,
             })
         }) {
             Ok(r) => r,
@@ -1289,7 +1383,7 @@ impl SessionBackend for SqliteSessionBackend {
     fn load_with_timestamps(&self, session_key: &str) -> Vec<TimestampedMessage> {
         let conn = self.conn.lock();
         let Ok(mut stmt) = conn.prepare(&format!(
-            "SELECT role, content, created_at FROM sessions WHERE session_key = ?1 AND {CHAT_KINDS}
+            "SELECT role, content, created_at, reasoning_content FROM sessions WHERE session_key = ?1 AND {CHAT_KINDS}
              ORDER BY id ASC"
         )) else {
             return Vec::new();
@@ -1300,6 +1394,7 @@ impl SessionBackend for SqliteSessionBackend {
                 message: ChatMessage {
                     role: row.get(0)?,
                     content: row.get(1)?,
+                    reasoning_content: row.get(3)?,
                 },
                 created_at: created_at
                     .and_then(|raw| DateTime::parse_from_rfc3339(&raw).ok())
@@ -1317,7 +1412,7 @@ impl SessionBackend for SqliteSessionBackend {
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT role, content FROM sessions WHERE session_key = ?1 AND {CHAT_KINDS}
+                "SELECT role, content, reasoning_content FROM sessions WHERE session_key = ?1 AND {CHAT_KINDS}
                  ORDER BY id ASC"
             ))
             .map_err(std::io::Error::other)?;
@@ -1326,6 +1421,7 @@ impl SessionBackend for SqliteSessionBackend {
                 Ok(ChatMessage {
                     role: row.get(0)?,
                     content: row.get(1)?,
+                    reasoning_content: row.get(2)?,
                 })
             })
             .map_err(std::io::Error::other)?;
@@ -1487,8 +1583,15 @@ impl SessionBackend for SqliteSessionBackend {
 
         let kind = RowKind::from_role(&message.role);
         conn.execute(
-            "UPDATE sessions SET role = ?1, content = ?2, kind = ?3 WHERE id = ?4",
-            params![message.role, message.content, kind.as_str(), id],
+            "UPDATE sessions SET role = ?1, content = ?2, kind = ?3, reasoning_content = ?4
+             WHERE id = ?5",
+            params![
+                message.role,
+                message.content,
+                kind.as_str(),
+                message.reasoning_content,
+                id
+            ],
         )
         .map_err(std::io::Error::other)?;
         conn.execute("DELETE FROM sessions_fts WHERE rowid = ?1", params![id])
@@ -1501,6 +1604,14 @@ impl SessionBackend for SqliteSessionBackend {
             ],
         )
         .map_err(std::io::Error::other)?;
+
+        conn.execute(
+            "DELETE FROM sessions_reasoning_fts WHERE rowid = ?1",
+            params![id],
+        )
+        .map_err(std::io::Error::other)?;
+        Self::index_reasoning(&conn, id, message.reasoning_content.as_deref())
+            .map_err(std::io::Error::other)?;
 
         let now = chrono::Utc::now().to_rfc3339();
         conn.execute(
@@ -2155,6 +2266,7 @@ impl SessionBackend for SqliteSessionBackend {
                 tool_name: row.get(6)?,
                 snippet: String::new(),
                 duplicates: 0,
+                in_reasoning: row.get(8)?,
             };
             Ok((hit, row.get::<_, String>(7)?))
         }) {
@@ -2165,16 +2277,18 @@ impl SessionBackend for SqliteSessionBackend {
         // One hit per distinct message, in search order: a row repeating an
         // earlier hit's kind, tool name and content is counted on that hit.
         let mut hits: Vec<MessageHit> = Vec::new();
-        let mut seen: HashMap<(RowKind, Option<String>, String), usize> = HashMap::new();
+        let mut seen: HashMap<(RowKind, Option<String>, bool, String), usize> = HashMap::new();
         for (mut hit, content) in rows.filter_map(|row| row.ok()) {
-            let key = (hit.kind, hit.tool_name.clone(), content);
+            let key = (hit.kind, hit.tool_name.clone(), hit.in_reasoning, content);
             if let Some(&at) = seen.get(&key) {
                 hits[at].duplicates += 1;
             } else if hits.len() < limit {
-                hit.snippet = session_fts::snippet(
-                    &session_fts::index_source(hit.kind, hit.tool_name.as_deref(), &key.2),
-                    &snippet_terms,
-                );
+                let source = if hit.in_reasoning {
+                    Cow::Borrowed(key.3.as_str())
+                } else {
+                    session_fts::index_source(hit.kind, hit.tool_name.as_deref(), &key.3)
+                };
+                hit.snippet = session_fts::snippet(&source, &snippet_terms);
                 seen.insert(key, hits.len());
                 hits.push(hit);
             }
@@ -2214,6 +2328,7 @@ impl SessionBackend for SqliteSessionBackend {
                 ),
                 tool_name,
                 duplicates: usize::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
+                in_reasoning: false,
             })
         }) {
             Ok(rows) => rows,
@@ -2337,6 +2452,7 @@ impl SessionBackend for SqliteSessionBackend {
                 content: &row.content,
                 tool_name: row.tool_name.as_deref(),
                 tool_call_id: row.tool_call_id.as_deref(),
+                reasoning_content: row.reasoning_content.as_deref(),
             };
             last_id = Self::insert_row(&tx, session_key, &insert, turn, &now)
                 .map_err(std::io::Error::other)?;
@@ -2365,7 +2481,7 @@ impl SessionBackend for SqliteSessionBackend {
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT role, content FROM sessions
+                "SELECT role, content, reasoning_content FROM sessions
                  WHERE session_key = ?1 AND {CHAT_KINDS}
                    AND id >= COALESCE(
                        (SELECT context_start_id FROM session_metadata WHERE session_key = ?1), 0)
@@ -2377,6 +2493,7 @@ impl SessionBackend for SqliteSessionBackend {
                 Ok(ChatMessage {
                     role: row.get(0)?,
                     content: row.get(1)?,
+                    reasoning_content: row.get(2)?,
                 })
             })
             .map_err(std::io::Error::other)?;
@@ -2466,7 +2583,8 @@ impl SessionBackend for SqliteSessionBackend {
         let mut stmt = match conn.prepare(
             "SELECT id, turn, kind, role,
                     CASE WHEN kind = 'tool_result' AND ?4 = 0 THEN '' ELSE content END,
-                    length(CAST(content AS BLOB)), tool_name, tool_call_id, created_at
+                    length(CAST(content AS BLOB)), tool_name, tool_call_id, created_at,
+                    reasoning_content
              FROM sessions
              WHERE session_key = ?1 AND turn >= ?3 AND (?2 IS NULL OR turn < ?2)
              ORDER BY id",
@@ -4575,6 +4693,7 @@ mod tests {
             mode: MessageMatch::Exact,
             exclude_tools: Vec::new(),
             chat_only: false,
+            include_reasoning: false,
         })
     }
 
@@ -4596,6 +4715,7 @@ mod tests {
             mode: MessageMatch::Exact,
             exclude_tools: Vec::new(),
             chat_only: false,
+            include_reasoning: false,
         })
     }
 
@@ -4791,6 +4911,7 @@ mod tests {
             content: content.into(),
             tool_name: tool.map(str::to_string),
             tool_call_id: tool.map(|_| "call_1".to_string()),
+            reasoning_content: None,
         }
     }
 
@@ -4811,6 +4932,155 @@ mod tests {
 
     fn kinds(rows: &[StoredRow]) -> Vec<RowKind> {
         rows.iter().map(|row| row.kind).collect()
+    }
+
+    #[test]
+    fn reasoning_is_stored_read_back_and_left_out_of_search() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.set_session_agent_alias("s", "default").unwrap();
+        let mut rows = tool_turn("q1", "out one", "a1");
+        rows[1].reasoning_content = Some("stepthought".into());
+        rows[4].reasoning_content = Some("finalthought".into());
+        backend.append_turn("s", &rows).unwrap().unwrap();
+
+        let expected = [None, Some("stepthought"), None, None, Some("finalthought")];
+        let page = backend.load_turn_page("s", None, 1, false);
+        let stored: Vec<_> = page
+            .iter()
+            .map(|row| row.reasoning_content.as_deref())
+            .collect();
+        assert_eq!(stored, expected);
+        let answer = backend.load_message("s", page[4].message_id).unwrap();
+        assert_eq!(answer.reasoning_content.as_deref(), Some("finalthought"));
+
+        for chat in [
+            backend.load("s"),
+            backend.try_load("s").unwrap(),
+            backend.load_context("s").unwrap(),
+            backend
+                .load_with_timestamps("s")
+                .into_iter()
+                .map(|row| row.message)
+                .collect(),
+        ] {
+            let reasoning: Vec<_> = chat
+                .iter()
+                .map(|message| message.reasoning_content.as_deref())
+                .collect();
+            assert_eq!(reasoning, [None, Some("finalthought")]);
+        }
+        assert!(message_hits(&backend, "finalthought", None, None).is_empty());
+        assert!(message_hits(&backend, "stepthought", None, None).is_empty());
+
+        let search = |backend: &SqliteSessionBackend, keyword: &str, mode, chat_only| {
+            backend
+                .search_messages(&crate::session_backend::MessageQuery {
+                    keyword: keyword.into(),
+                    session_key: Some("s".into()),
+                    limit: None,
+                    owner_agent_alias: Some("default".into()),
+                    owner_channel_ids: Vec::new(),
+                    mode,
+                    exclude_tools: vec!["session_search".into()],
+                    chat_only,
+                    include_reasoning: true,
+                })
+                .into_iter()
+                .map(|hit| (hit.message_id, hit.in_reasoning, hit.snippet))
+                .collect::<Vec<_>>()
+        };
+        let (step, last) = (page[1].message_id, page[4].message_id);
+        let exact = MessageMatch::Exact;
+        assert_eq!(
+            search(&backend, "finalthought", exact, false),
+            [(last, true, "<b>finalthought</b>".to_string())]
+        );
+        assert!(!search(&backend, "a1", exact, false)[0].1);
+        let both = search(&backend, "stepthought checking", exact, false);
+        assert_eq!(
+            both.iter().map(|hit| (hit.0, hit.1)).collect::<Vec<_>>(),
+            [(step, false), (step, true)]
+        );
+        // A tool round's reasoning is no chat message's.
+        assert!(search(&backend, "stepthought", exact, true).is_empty());
+        assert_eq!(search(&backend, "finalthought", exact, true).len(), 1);
+        assert_eq!(
+            search(&backend, "finalthought", MessageMatch::Approximate, false)[0].0,
+            last
+        );
+
+        // Replacing the last message replaces its reasoning too.
+        assert!(
+            backend
+                .update_last("s", &ChatMessage::assistant("a2"))
+                .unwrap()
+        );
+        assert_eq!(backend.load("s")[1].reasoning_content, None);
+        assert!(search(&backend, "finalthought", exact, false).is_empty());
+        backend.delete_session("s").unwrap();
+        let indexed: i64 = backend
+            .conn
+            .lock()
+            .query_row("SELECT COUNT(*) FROM sessions_reasoning_fts", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(indexed, 0);
+    }
+
+    #[test]
+    fn opening_a_store_without_the_reasoning_index_builds_it() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let answer = ChatMessage::assistant("a").with_reasoning(Some("量子纠缠的预算".into()));
+        backend.append("s", &answer).unwrap();
+        backend
+            .conn
+            .lock()
+            .execute_batch("DROP TRIGGER sessions_reasoning_ad; DROP TABLE sessions_reasoning_fts;")
+            .unwrap();
+        drop(backend);
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let hits = backend.search_messages(&crate::session_backend::MessageQuery {
+            keyword: "纠缠".into(),
+            session_key: None,
+            limit: None,
+            owner_agent_alias: None,
+            owner_channel_ids: Vec::new(),
+            mode: MessageMatch::Exact,
+            exclude_tools: Vec::new(),
+            chat_only: false,
+            include_reasoning: true,
+        });
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].in_reasoning);
+    }
+
+    #[test]
+    fn opening_a_v2_store_adds_the_reasoning_column() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("s", &ChatMessage::user("before")).unwrap();
+        backend
+            .conn
+            .lock()
+            .execute_batch(
+                "DROP TRIGGER sessions_reasoning_ad;
+                 DROP TABLE sessions_reasoning_fts;
+                 ALTER TABLE sessions DROP COLUMN reasoning_content;",
+            )
+            .unwrap();
+        drop(backend);
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let answer = ChatMessage::assistant("after").with_reasoning(Some("why".into()));
+        backend.append("s", &answer).unwrap();
+        let chat = backend.load("s");
+        assert_eq!(chat[0].content, "before");
+        assert_eq!(chat[0].reasoning_content, None);
+        assert_eq!(chat[1].reasoning_content.as_deref(), Some("why"));
     }
 
     #[test]
@@ -5151,6 +5421,7 @@ mod tests {
                         mode,
                         exclude_tools: vec!["session_search".to_string()],
                         chat_only,
+                        include_reasoning: false,
                     })
                     .unwrap();
                     let conn = backend.conn.lock();
@@ -5221,6 +5492,7 @@ mod tests {
                 .map(|tool| (*tool).to_string())
                 .collect(),
             chat_only: false,
+            include_reasoning: false,
         })
     }
 
@@ -5238,6 +5510,7 @@ mod tests {
             mode,
             exclude_tools: Vec::new(),
             chat_only: true,
+            include_reasoning: false,
         })
     }
 
@@ -5301,6 +5574,7 @@ mod tests {
             mode: MessageMatch::Exact,
             exclude_tools: Vec::new(),
             chat_only: true,
+            include_reasoning: false,
         })[0]
             .message_id;
 
