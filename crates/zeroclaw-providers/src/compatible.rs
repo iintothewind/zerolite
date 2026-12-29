@@ -3799,10 +3799,7 @@ impl OpenAiCompatibleModelProvider {
                 .iter()
                 .map(|message| {
                     if message.role == "tool" {
-                        ChatMessage {
-                            role: message.role.clone(),
-                            content: Self::sanitize_tool_result_message(&message.content),
-                        }
+                        message.with_content(Self::sanitize_tool_result_message(&message.content))
                     } else {
                         message.clone()
                     }
@@ -4133,6 +4130,16 @@ impl OpenAiCompatibleModelProvider {
                     (None, None)
                 };
 
+                // ZeroLite (provider-compat 27): a final answer replays its
+                // reasoning under the same rules as a tool-call message.
+                let replay = match &message.reasoning_content {
+                    Some(reasoning) if message.role == "assistant" => self
+                        .assistant_thinking_replay(
+                            &serde_json::json!({ "reasoning_content": reasoning }),
+                        ),
+                    _ => AssistantThinkingReplay::none(),
+                };
+
                 NativeMessage {
                     role: message.role.clone(),
                     content: Some(self.message_content_for_role(
@@ -4142,9 +4149,9 @@ impl OpenAiCompatibleModelProvider {
                     )),
                     tool_call_id,
                     tool_calls: None,
-                    reasoning_content: None,
-                    reasoning: None,
-                    thinking_blocks: None,
+                    reasoning_content: replay.reasoning_content,
+                    reasoning: replay.reasoning,
+                    thinking_blocks: replay.thinking_blocks,
                     name,
                 }
             })
@@ -4842,10 +4849,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         // Normalize image markers (e.g. local file paths from channel
         // attachments) into base64 data URIs before this message reaches the
         // upstream provider.
-        let user_msg = ChatMessage {
-            role: "user".to_string(),
-            content: message.to_string(),
-        };
+        let user_msg = ChatMessage::user(message.to_string());
         let normalized_user = self
             .normalize_messages_for_upstream(std::slice::from_ref(&user_msg))
             .await?
@@ -5554,10 +5558,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             // Normalize image markers in the user-supplied message before
             // forwarding upstream — seefor the OpenAI-compatible
             // remote-vs-local file path problem.
-            let user_msg = ChatMessage {
-                role: "user".to_string(),
-                content: message_owned,
-            };
+            let user_msg = ChatMessage::user(message_owned);
             let normalized_user = match provider
                 .normalize_messages_for_upstream(std::slice::from_ref(&user_msg))
                 .await
@@ -15014,10 +15015,7 @@ mod tests {
         std::fs::write(&path, png).expect("write pixel.png");
         let path_str = path.to_string_lossy().into_owned();
 
-        let msg = ChatMessage {
-            role: "user".into(),
-            content: format!("Caption please [IMAGE:{}]", path_str),
-        };
+        let msg = ChatMessage::user(format!("Caption please [IMAGE:{}]", path_str));
 
         // Omit-policy tool-result stripping must not touch user-message
         // normalization: this user image still rewrites to a data URI with
@@ -15305,10 +15303,7 @@ mod tests {
     #[tokio::test]
     async fn chat_with_tools_without_key_attempts_request() {
         let p = make_model_provider("TestProvider", "http://127.0.0.1:1", None);
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: "hello".to_string(),
-        }];
+        let messages = vec![ChatMessage::user("hello")];
         let tools = vec![serde_json::json!({
             "type": "function",
             "function": {
@@ -15380,6 +15375,39 @@ mod tests {
         );
         assert_eq!(value["tools"][0]["function"]["name"], "shell");
         assert_eq!(value["tool_choice"], "auto");
+    }
+
+    #[test]
+    fn final_answer_history_replays_its_reasoning() {
+        let answer_for = |p: &OpenAiCompatibleModelProvider| {
+            let mut question = ChatMessage::user("q");
+            question.reasoning_content = Some("never sent".into());
+            let messages = vec![
+                question,
+                ChatMessage::assistant("a").with_reasoning(Some("R".into())),
+                ChatMessage::user("continue"),
+            ];
+            let native = p.convert_messages_for_native(&messages, true);
+            let value = serde_json::to_value(&native).unwrap();
+            assert!(value[0].get("reasoning_content").is_none(), "{value}");
+            value[1].clone()
+        };
+
+        let provider = make_model_provider("test", "https://example.com/v1", None);
+        let answer = answer_for(&provider);
+        assert_eq!(answer["content"], "a");
+        assert_eq!(answer["reasoning_content"], "R");
+
+        let no_replay = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("test")
+            .base_url("https://example.com/v1")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .without_assistant_reasoning_replay()
+            .build();
+        let answer = answer_for(&no_replay);
+        assert_eq!(answer["content"], "a");
+        assert!(answer.get("reasoning_content").is_none(), "{answer}");
     }
 
     #[test]
@@ -18318,10 +18346,7 @@ mod tests {
     #[test]
     fn strip_native_tool_messages_drops_internal_pruning_markers_before_coalescing() {
         let messages = vec![
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: ChatMessage::pruned_tool_exchange_summary(1),
-            },
+            ChatMessage::assistant(ChatMessage::pruned_tool_exchange_summary(1)),
             ChatMessage::pruned_context_separator(),
             ChatMessage::assistant(
                 r#"{"content":"","tool_calls":[{"id":"t1","name":"shell","arguments":"{}"}]}"#,

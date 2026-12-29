@@ -737,7 +737,11 @@ pub(crate) fn estimate_conversation_tokens(history: &[ConversationMessage]) -> u
     history
         .iter()
         .map(|message| match message {
-            ConversationMessage::Chat(chat) => text_tokens(&chat.content).saturating_add(4),
+            ConversationMessage::Chat(chat) => text_tokens(&chat.content)
+                .saturating_add(text_tokens(
+                    chat.reasoning_content.as_deref().unwrap_or_default(),
+                ))
+                .saturating_add(4),
             ConversationMessage::AssistantToolCalls {
                 text,
                 tool_calls,

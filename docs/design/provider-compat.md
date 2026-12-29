@@ -48,8 +48,14 @@
 | 24 | Anthropic sends one `output_config`: the per-turn effort (row 19) when a turn scopes one, else the configured `output_config` (upstream #12379) | `anthropic.rs` `NativeOutputConfig`, `per_turn_output_config.or_else(\|\| self.output_config())`; tests `per_turn_effort_overrides_configured_output_config`, `configured_effort_applies_when_no_turn_effort_is_scoped` |
 | 25 | `deepseek` stays a `web_search` provider after upstream moved provider names to `zeroclaw_config::web_search_providers::WebSearchProvider` (#13137): variant `DeepSeek`, canonical `deepseek`, aliases `deepseek-search` / `deepseek_search` | `WebSearchProvider::DeepSeek`; test `deepseek_is_an_accepted_search_provider` |
 | 26 | No limit on the number of images in a request: `multimodal.max_images` and its eviction are removed (owner decision 2026-12-21, `prompt-cache-prefix.md` R9), which also voids the earlier note about images omitted over that limit. Upstream evicts the oldest images past the cap. An image already validated by this process is not charged to the 256 MiB decode budget again, so the provider-boundary pass does not drop images as a conversation grows | `ValidatedImages` in `multimodal.rs`, `RETIRED_KEYS` in `zeroclaw-config/src/migration.rs`; tests `images_over_many_turns_never_change_an_earlier_message`, `images_already_validated_do_not_use_the_decode_budget` |
+| 27 | A final answer's reasoning is kept in the history (`ChatMessage::reasoning_content`) and replayed by OpenAI-compatible providers under the same rules as a tool-call message's: `replay_assistant_reasoning = false` sends none, `thinking_passthrough` sends signed blocks only. Upstream keeps reasoning on tool-call messages only, so a model that preserves thinking lost it on every turn's last response. ZeroLite always sends what it holds and never drops old reasoning to save context; whether past reasoning enters the prompt is the chat template's decision (`preserve_thinking`; owner decision 2026-12-29). Other providers ignore the field | `convert_messages_for_native`, `ChatMessage::with_content` (media rewrites keep the field); tests `final_answer_history_replays_its_reasoning`, `a_final_answer_keeps_its_reasoning` |
 
 ## Merge notes
+
+- `ChatMessage` has a fork field (row 27). Build messages with
+  `ChatMessage::{system,user,assistant,tool}` and rewrite text with
+  `with_content`; an upstream struct literal fails to compile and is
+  converted the same way.
 
 - **Verify post-merge per shim, by provider behavior where possible.**
   Shims have no shared test file; each is guarded by its own provider

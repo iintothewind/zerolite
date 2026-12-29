@@ -758,7 +758,8 @@ pub(crate) async fn finish_after_max_iterations(
     // History and result payloads keep the unmodified provider text; only the
     // display path is normalized, matching the final-response contract.
     history.push(summary_prompt);
-    let summary_msg = ChatMessage::assistant(raw_text.clone());
+    let summary_msg =
+        ChatMessage::assistant(raw_text.clone()).with_reasoning(resp.reasoning_content.clone());
     if let Some(out) = &mut new_messages_out {
         out.push(summary_prompt_mirror);
         out.push(summary_msg.clone());

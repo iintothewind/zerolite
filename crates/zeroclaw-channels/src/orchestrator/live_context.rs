@@ -105,6 +105,7 @@ fn fold_groups(turns: &[ChatMessage]) -> Vec<Vec<usize>> {
         } else {
             "x".into()
         },
+        reasoning_content: None,
     };
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut leading: Vec<usize> = Vec::new();
@@ -647,10 +648,7 @@ mod tests {
         let transcript = vec![user("probe")];
         let request = turn_rows(None, &transcript);
         let call = assistant("{\"tool_calls\":[1]}");
-        let result = ChatMessage {
-            role: "tool".into(),
-            content: "{\"tool_call_id\":\"1\"}".into(),
-        };
+        let result = ChatMessage::tool("{\"tool_call_id\":\"1\"}");
         let after = history(
             "sys",
             &[

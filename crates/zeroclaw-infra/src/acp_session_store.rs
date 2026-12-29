@@ -1782,7 +1782,11 @@ impl AcpSessionStore {
             // scores the parent row once for its text and each unmatched
             // result once, so the reload must present the same entries.
             if ins.is_empty() {
-                out.push(ConversationMessage::Chat(ChatMessage { role, content }));
+                out.push(ConversationMessage::Chat(ChatMessage {
+                    role,
+                    content,
+                    reasoning_content,
+                }));
                 if !outs.is_empty() {
                     out.push(ConversationMessage::ToolResults(outs));
                 }
@@ -1957,8 +1961,14 @@ impl AcpSessionStore {
                     tx.execute(
                         "INSERT INTO acp_messages
                            (session_id, role, content, reasoning_content, created_at)
-                         VALUES (?1, ?2, ?3, NULL, ?4)",
-                        params![session_id, chat.role, chat.content, row_at],
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            session_id,
+                            chat.role,
+                            chat.content,
+                            chat.reasoning_content,
+                            row_at
+                        ],
                     )
                     .context("Failed to insert chat message")?;
                     projected_increment += 1;
@@ -2211,6 +2221,7 @@ impl AcpSessionStore {
                     ConversationMessage::Chat(ChatMessage {
                         role: SYNTHETIC_INTERRUPTION_ROLE.to_string(),
                         content: chat.content.clone(),
+                        reasoning_content: None,
                     })
                 }
                 other => other.clone(),
@@ -2802,6 +2813,8 @@ impl AcpSessionStore {
         Ok(())
     }
 
+    /// The context a restored session is given leaves out its tool rounds'
+    /// reasoning; a final answer keeps its own (ZeroLite, gateway-session 13).
     fn without_hidden_reasoning(messages: &[ConversationMessage]) -> Vec<ConversationMessage> {
         messages
             .iter()
@@ -3793,6 +3806,7 @@ impl ProjectedGroup {
                         self.role.clone()
                     },
                     content: self.content.clone(),
+                    reasoning_content: self.reasoning_content.clone(),
                 }));
             }
             return Ok(messages);
@@ -3803,10 +3817,9 @@ impl ProjectedGroup {
         let mut selected_ids = std::collections::HashSet::new();
         let narration = usize::from(!self.content.is_empty());
         if range.start < narration && !self.content.is_empty() {
-            messages.push(ConversationMessage::Chat(ChatMessage {
-                role: "assistant".to_string(),
-                content: self.content.clone(),
-            }));
+            messages.push(ConversationMessage::Chat(ChatMessage::assistant(
+                self.content.clone(),
+            )));
         }
 
         let input_start = range.start.saturating_sub(narration);
@@ -6160,7 +6173,9 @@ mod tests {
                 content: "file.txt\n".into(),
                 tool_name: String::new(),
             }]),
-            ConversationMessage::Chat(ChatMessage::assistant("done")),
+            ConversationMessage::Chat(
+                ChatMessage::assistant("done").with_reasoning(Some("concluding".into())),
+            ),
         ];
         store.append_turn("sess-variants", &msgs).unwrap();
 
@@ -6193,6 +6208,30 @@ mod tests {
             }
             other => panic!("expected ToolResults, got {other:?}"),
         }
+
+        // Round-trip: a final answer preserves its reasoning.
+        match &data.messages[3] {
+            ConversationMessage::Chat(chat) => {
+                assert_eq!(chat.content, "done");
+                assert_eq!(chat.reasoning_content.as_deref(), Some("concluding"));
+            }
+            other => panic!("expected Chat, got {other:?}"),
+        }
+
+        // The restored context keeps the final answer's reasoning only.
+        let context = AcpSessionStore::without_hidden_reasoning(&msgs);
+        assert!(matches!(
+            &context[1],
+            ConversationMessage::AssistantToolCalls {
+                reasoning_content: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &context[3],
+            ConversationMessage::Chat(chat)
+                if chat.reasoning_content.as_deref() == Some("concluding")
+        ));
     }
 
     #[test]
@@ -6438,10 +6477,7 @@ mod tests {
                 &[
                     ConversationMessage::Chat(ChatMessage::user("question")),
                     ConversationMessage::Chat(ChatMessage::assistant("answer")),
-                    ConversationMessage::Chat(ChatMessage {
-                        role: "user".into(),
-                        content: String::new(),
-                    }),
+                    ConversationMessage::Chat(ChatMessage::user(String::new())),
                 ],
             )
             .unwrap();

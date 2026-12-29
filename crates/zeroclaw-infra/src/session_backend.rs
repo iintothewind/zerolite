@@ -130,6 +130,9 @@ pub struct TranscriptRow {
     pub content: String,
     pub tool_name: Option<String>,
     pub tool_call_id: Option<String>,
+    /// The model's reasoning, on the first row its response wrote; `None` on
+    /// that response's other rows and on rows no model wrote.
+    pub reasoning_content: Option<String>,
 }
 
 /// A persisted row read back. `content` is empty and `content_bytes` is the
@@ -145,6 +148,7 @@ pub struct StoredRow {
     pub content_bytes: usize,
     pub tool_name: Option<String>,
     pub tool_call_id: Option<String>,
+    pub reasoning_content: Option<String>,
     pub created_at: Option<DateTime<Utc>>,
 }
 
@@ -160,6 +164,7 @@ impl StoredRow {
             content: message.content,
             tool_name: None,
             tool_call_id: None,
+            reasoning_content: message.reasoning_content,
             created_at: None,
         }
     }
@@ -204,6 +209,9 @@ pub struct MessageHit {
     /// and content. They are not hits of their own. Counted among the rows
     /// the search read, so a lower bound.
     pub duplicates: usize,
+    /// The match is in the row's stored reasoning, not its content; the
+    /// snippet is of the reasoning.
+    pub in_reasoning: bool,
 }
 
 /// How a message search reads its keyword and orders its hits.
@@ -241,6 +249,8 @@ pub struct MessageQuery {
     /// Only chat rows (`RowKind::is_chat`: `user`, `assistant`, `runtime`)
     /// are returned; `step`, `tool_call` and `tool_result` rows are left out.
     pub chat_only: bool,
+    /// Match the rows' stored reasoning as well as their content.
+    pub include_reasoning: bool,
 }
 
 /// Which row kinds a paged message search returns.
@@ -372,6 +382,7 @@ pub trait SessionBackend: Send + Sync {
                 &ChatMessage {
                     role: row.role.clone(),
                     content: row.content.clone(),
+                    reasoning_content: None,
                 },
             )?;
         }

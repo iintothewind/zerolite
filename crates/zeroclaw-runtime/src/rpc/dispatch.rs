@@ -39100,10 +39100,7 @@ mod tests {
             .append_turn(
                 sid,
                 &[
-                    ConversationMessage::Chat(ChatMessage {
-                        role: "user".into(),
-                        content: "hello from prior turn".into(),
-                    }),
+                    ConversationMessage::Chat(ChatMessage::user("hello from prior turn")),
                     ConversationMessage::AssistantToolCalls {
                         text: Some("let me check the logs".into()),
                         tool_calls: vec![ToolCall {
@@ -39136,10 +39133,7 @@ mod tests {
                         content: "no errors".into(),
                         tool_name: String::new(),
                     }]),
-                    ConversationMessage::Chat(ChatMessage {
-                        role: "assistant".into(),
-                        content: "ack from prior turn".into(),
-                    }),
+                    ConversationMessage::Chat(ChatMessage::assistant("ack from prior turn")),
                 ],
             )
             .expect("append turn");

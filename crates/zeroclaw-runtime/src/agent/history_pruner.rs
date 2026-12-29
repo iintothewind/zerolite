@@ -230,6 +230,7 @@ mod tests {
         ChatMessage {
             role: role.to_string(),
             content: content.to_string(),
+            reasoning_content: None,
         }
     }
 

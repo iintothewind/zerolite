@@ -116,6 +116,9 @@ pub(crate) struct InterpretedResponse {
     pub(crate) parsed_text: String,
     pub(crate) tool_calls: Vec<ParsedToolCall>,
     pub(crate) assistant_history_content: String,
+    /// The response's reasoning, for the final answer's history message. A
+    /// tool round carries it inside `assistant_history_content`.
+    pub(crate) reasoning_content: Option<String>,
     pub(crate) native_tool_calls: Vec<ToolCall>,
     pub(crate) parse_issue_detected: bool,
     /// ZeroLite: when the response was rejected and it called tools by names
@@ -346,6 +349,7 @@ pub(crate) async fn interpret_chat_response(
         parsed_text,
         tool_calls: calls,
         assistant_history_content,
+        reasoning_content,
         native_tool_calls: native_calls,
         parse_issue_detected: parse_issue.is_some(),
         unknown_tool_feedback,

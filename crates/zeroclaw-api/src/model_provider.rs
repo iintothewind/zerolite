@@ -126,6 +126,12 @@ impl ReasoningSupport {
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    /// ZeroLite (provider-compat 27): the reasoning a model produced with a
+    /// final answer, replayed like the reasoning of a tool-call message. A
+    /// tool-call message keeps its own inside the `content` envelope. `None`
+    /// on every other message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 pub const PRUNED_TOOL_EXCHANGE_SUMMARY_PREFIX: &str = "[Tool exchange:";
@@ -137,6 +143,7 @@ impl ChatMessage {
         Self {
             role: "system".into(),
             content: content.into(),
+            reasoning_content: None,
         }
     }
 
@@ -144,6 +151,7 @@ impl ChatMessage {
         Self {
             role: "user".into(),
             content: content.into(),
+            reasoning_content: None,
         }
     }
 
@@ -151,6 +159,7 @@ impl ChatMessage {
         Self {
             role: "assistant".into(),
             content: content.into(),
+            reasoning_content: None,
         }
     }
 
@@ -158,7 +167,26 @@ impl ChatMessage {
         Self {
             role: "tool".into(),
             content: content.into(),
+            reasoning_content: None,
         }
+    }
+
+    /// This message with its text replaced; everything else is kept.
+    #[must_use]
+    pub fn with_content(&self, content: impl Into<String>) -> Self {
+        Self {
+            role: self.role.clone(),
+            content: content.into(),
+            reasoning_content: self.reasoning_content.clone(),
+        }
+    }
+
+    /// This message carrying the reasoning it was produced with. Blank
+    /// reasoning is none.
+    #[must_use]
+    pub fn with_reasoning(mut self, reasoning: Option<String>) -> Self {
+        self.reasoning_content = reasoning.filter(|text| !text.trim().is_empty());
+        self
     }
 
     pub fn pruned_tool_exchange_summary(tool_count: usize) -> String {

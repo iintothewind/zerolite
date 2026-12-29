@@ -1185,18 +1185,17 @@ pub fn strip_message_media(message: &ChatMessage) -> ChatMessage {
     if let Some(parts) = classify(&message.role, &message.content) {
         if parts.declared {
             let emptied: Vec<RenderedMarker> = Vec::new();
-            return ChatMessage {
-                role: message.role.clone(),
-                content: rebuild_carrier(&message.role, &message.content, &parts, &emptied),
-            };
+            return message.with_content(rebuild_carrier(
+                &message.role,
+                &message.content,
+                &parts,
+                &emptied,
+            ));
         }
         // Legacy carrier: the body is text; nothing to degrade.
         return message.clone();
     }
-    ChatMessage {
-        role: message.role.clone(),
-        content: strip_media_markers_model_visible(message),
-    }
+    message.with_content(strip_media_markers_model_visible(message))
 }
 
 pub fn strip_media_markers(text: &str) -> String {
@@ -1401,19 +1400,13 @@ pub fn sanitize_audio_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
                     .collect();
                 if retained.len() != parts.attachments.len() {
                     stripped += parts.attachments.len() - retained.len();
-                    return ChatMessage {
-                        role: m.role.clone(),
-                        content: rebuild_carrier(&m.role, &m.content, &parts, &retained),
-                    };
+                    return m.with_content(rebuild_carrier(&m.role, &m.content, &parts, &retained));
                 }
                 return m.clone();
             }
             let (content, n) = rewrite_model_visible_text(m, strip_unplayable_audio_markers);
             stripped += n;
-            ChatMessage {
-                role: m.role.clone(),
-                content,
-            }
+            m.with_content(content)
         })
         .collect();
 
@@ -1557,10 +1550,7 @@ pub fn sanitize_image_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
                     .collect();
                 if retained.len() != parts.attachments.len() {
                     stripped += parts.attachments.len() - retained.len();
-                    return ChatMessage {
-                        role: m.role.clone(),
-                        content: rebuild_carrier(&m.role, &m.content, &parts, &retained),
-                    };
+                    return m.with_content(rebuild_carrier(&m.role, &m.content, &parts, &retained));
                 }
                 return m.clone();
             }
@@ -1570,10 +1560,7 @@ pub fn sanitize_image_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
             // sees ordinary message text only.
             let (content, n) = rewrite_model_visible_text(m, strip_undeliverable_image_markers);
             stripped += n;
-            ChatMessage {
-                role: m.role.clone(),
-                content,
-            }
+            m.with_content(content)
         })
         .collect();
 
@@ -1803,15 +1790,12 @@ async fn normalize_carrier_attachments(
         kind: parts.kind,
     };
     Some((
-        ChatMessage {
-            role: message.role.clone(),
-            content: rebuild_carrier(
-                &message.role,
-                &message.content,
-                &rebuilt_parts,
-                &rebuilt_parts.attachments,
-            ),
-        },
+        message.with_content(rebuild_carrier(
+            &message.role,
+            &message.content,
+            &rebuilt_parts,
+            &rebuilt_parts.attachments,
+        )),
         !normalized.data_uris.is_empty(),
     ))
 }
@@ -1990,10 +1974,7 @@ async fn prepare_messages_inner(
             } else {
                 cleaned_text
             };
-            normalized_messages.push(ChatMessage {
-                role: message.role.clone(),
-                content,
-            });
+            normalized_messages.push(message.with_content(content));
             continue;
         }
 
@@ -2016,10 +1997,7 @@ async fn prepare_messages_inner(
             normalized.skipped_count,
             refs.len(),
         );
-        normalized_messages.push(ChatMessage {
-            role: message.role.clone(),
-            content,
-        });
+        normalized_messages.push(message.with_content(content));
     }
 
     // Undo the newest-first traversal: callers require original order.
@@ -2122,16 +2100,18 @@ pub fn omit_provider_image_ids(
                 if retained.len() == parts.attachments.len() {
                     return message.clone();
                 }
-                return ChatMessage {
-                    role: message.role.clone(),
-                    content: rebuild_carrier(&message.role, &message.content, &parts, &retained),
-                };
+                return message.with_content(rebuild_carrier(
+                    &message.role,
+                    &message.content,
+                    &parts,
+                    &retained,
+                ));
             }
 
-            ChatMessage {
-                role: message.role.clone(),
-                content: omit_provider_image_ids_from_content(&message.content, omitted),
-            }
+            message.with_content(omit_provider_image_ids_from_content(
+                &message.content,
+                omitted,
+            ))
         })
         .collect()
 }
@@ -2177,10 +2157,7 @@ fn trim_images_by_age(messages: &[ChatMessage], max_turns: usize) -> Vec<ChatMes
                 } else {
                     parsed.cleaned
                 };
-                ChatMessage {
-                    role: m.role.clone(),
-                    content: text,
-                }
+                m.with_content(text)
             } else {
                 m.clone()
             }
@@ -10990,10 +10967,7 @@ mod tests {
                 "generated screenshot",
                 &[tool_path.display().to_string()],
             )),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "I generated the screenshot.".to_string(),
-            },
+            ChatMessage::assistant("I generated the screenshot."),
             ChatMessage::user(format!("Now inspect this [IMAGE:{}]", fresh_path.display())),
         ];
 
@@ -11217,15 +11191,9 @@ mod tests {
     fn trim_images_by_age_still_strips_real_user_images_past_the_limit() {
         let messages = vec![
             ChatMessage::user("[IMAGE:/old/user-image.png]".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Done.".to_string(),
-            },
+            ChatMessage::assistant("Done."),
             ChatMessage::user("Next question".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Answered.".to_string(),
-            },
+            ChatMessage::assistant("Answered."),
             ChatMessage::user("Follow-up".to_string()),
         ];
 
@@ -11242,18 +11210,12 @@ mod tests {
     fn trim_images_by_age_ignores_prompt_mode_carriers_when_counting() {
         let messages = vec![
             ChatMessage::user("Inspect this screenshot.".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "On it.".to_string(),
-            },
+            ChatMessage::assistant("On it."),
             ChatMessage::user(prompt_carrier(
                 "<tool_result name=\"image_gen\">Generated</tool_result>",
                 &["/tmp/tool-image.png".to_string()],
             )),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Checked.".to_string(),
-            },
+            ChatMessage::assistant("Checked."),
             ChatMessage::user(prompt_carrier(
                 "<tool_result name=\"weather\">Sunny, 25C</tool_result>",
                 &[],
@@ -11275,10 +11237,7 @@ mod tests {
                 "Generated",
                 &["/tmp/earlier-tool.png".to_string()],
             )),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Done.".to_string(),
-            },
+            ChatMessage::assistant("Done."),
             ChatMessage::user("Next question".to_string()),
         ];
 
@@ -11307,10 +11266,7 @@ mod tests {
                 "Generated",
                 &["/tmp/same-turn-tool.png".to_string()],
             )),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "Checking the weather next.".to_string(),
-            },
+            ChatMessage::assistant("Checking the weather next."),
             ChatMessage::tool(native_carrier("tc2", "Sunny, 25C", &[])),
         ];
 
@@ -11357,10 +11313,7 @@ mod tests {
         // sent it; the vision router surfaces a capability error).
         let just_sent = vec![
             ChatMessage::user("hi".to_string()),
-            ChatMessage {
-                role: "assistant".to_string(),
-                content: "hello".to_string(),
-            },
+            ChatMessage::assistant("hello"),
             ChatMessage::user("look at this [IMAGE:/tmp/a.png]".to_string()),
         ];
         assert_eq!(count_latest_user_image_markers(&just_sent), 1);

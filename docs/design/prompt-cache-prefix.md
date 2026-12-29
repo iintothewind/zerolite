@@ -59,6 +59,9 @@
   conversation itself changed, not from its start. A context that cannot
   be checked (the two sides disagree on the trim breadcrumb) is dropped
   and logged, at the cost of one miss.
+  A final answer's reasoning is part of the sent prefix
+  (`provider-compat.md` row 27). These comparisons leave it out, because a
+  store may not keep it, and the kept context gives it back.
   Nothing of it is written to disk: a process restart costs each
   conversation one miss, by decision (owner, 2026-12-18), because the
   recalled-memory preambles must not enter a persisted history.
