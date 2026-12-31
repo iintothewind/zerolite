@@ -885,6 +885,20 @@ code, kbd, pre {
 }
 
 
+/* ---- Composer meter bands (rate, cache hit, context ring) ---------------
+   Bands: lib/meterBands.logic.ts. The dark set is too pale to read at 11px on
+   a light composer, so light themes get deeper shades and no glow. */
+:root {
+  --pc-meter-coral: #ff6f61; --pc-meter-amber: #ffb020; --pc-meter-mint: #3ddc97;
+  --pc-meter-sky: #4cc3ff; --pc-meter-neon: #c77dff;
+}
+:root[data-scheme="light"] {
+  --pc-meter-coral: #c9302c; --pc-meter-amber: #8f5600; --pc-meter-mint: #0b7048;
+  --pc-meter-sky: #0a66a8; --pc-meter-neon: #8b2fd6;
+}
+.pc-meter-arc { filter: drop-shadow(0 0 3px currentColor); }
+:root[data-scheme="light"] .pc-meter-arc { filter: none; }
+
 /* ---- Code highlighting palette ------------------------------------------ */
 :root, :root[data-scheme="dark"], :root[data-scheme="oled"] {
   --hl-keyword: #ff7b72; --hl-string: #a5d6ff; --hl-comment: #8b949e;

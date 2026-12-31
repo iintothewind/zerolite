@@ -102,6 +102,25 @@ from a single published `LiveStats` snapshot
 - The cumulative `X tok` segment is retired; session totals live in the
   session dashboard.
 
+### Composer meter colors
+
+The composer colors its readings by band (`web/src/lib/meterBands.logic.ts`,
+colors `--pc-meter-*` in `web/src/index.css`). A band includes its lower bound,
+and the number as displayed (rounded) picks the band.
+
+| Reading | coral | amber | mint | sky | neon |
+|---|---|---|---|---|---|
+| tok/s | <10 | 10–30 | 30–50 | 50–100 | ≥100 |
+| cache hit % | <10 | 10–30 | 30–50 | ≥50 | — |
+| context ring % | ≥80 | 60–80 | <30 | 30–60 | — |
+
+- Only the reading is colored; labels and the turn/step counts stay muted.
+- No usage yet means no color: `cache hit 0%` and a `0%` ring stay muted, and
+  the ring shows no number until the gateway reports a window.
+- The dimmed rate after a turn keeps its band color at reduced opacity.
+- Light themes use a deeper set, because the dark set has a contrast of only
+  1.5–2.7 on their composers, and drop the ring's glow.
+
 ## Merge notes
 
 - **Verify post-merge by behavior:** trigger a trim and confirm the

@@ -2416,13 +2416,13 @@ function rateReading(mounted: MountedChat): { rate: number | null; rateMuted: bo
 }
 
 /** The rendered rate segment's own props: its dimming and its `est` flag. */
-function rateSegment(mounted: MountedChat): { style?: { color?: string } | undefined; title?: string } | undefined {
+function rateSegment(mounted: MountedChat): { style?: { color?: string; opacity?: number } | undefined; title?: string } | undefined {
   const matches = mounted.renderer.root
     .findAllByType('span')
     .filter((instance) => /tok\/s/.test(nodeText(instance)));
   // Tree order is outermost-first, so the last match is the segment span itself.
   return matches.length > 0
-    ? matches[matches.length - 1]!.props as { style?: { color?: string } | undefined; title?: string }
+    ? matches[matches.length - 1]!.props as { style?: { color?: string; opacity?: number } | undefined; title?: string }
     : undefined;
 }
 
@@ -2483,7 +2483,8 @@ test('the composer rate ignores silent prefill, bills decode speed on usage, hol
   await publishOnce();
   const live = mounted.context().liveStats.rate;
   assert.ok(live !== null && live > 55 && live < 65, `the streamed speed reads ${live}`);
-  assert.equal(rateSegment(mounted)?.style, undefined, 'an active reading is not dimmed');
+  assert.equal(rateSegment(mounted)?.style?.color, 'var(--pc-meter-sky)', 'the band colors the reading');
+  assert.equal(rateSegment(mounted)?.style?.opacity, undefined, 'an active reading is not dimmed');
 
   await act(async () => {
     mock.timers.tick(200);
@@ -2515,8 +2516,9 @@ test('the composer rate ignores silent prefill, bills decode speed on usage, hol
   assert.equal(terminal.rateMuted, true);
   assert.ok(terminal.rate !== null && Math.abs(terminal.rate - (billed.rate ?? 0)) < 0.01,
     'the terminal keeps the last reading on screen');
-  assert.equal(rateSegment(mounted)?.style?.color, 'var(--pc-text-faint)',
-    'the retained reading is dimmed');
+  assert.equal(rateSegment(mounted)?.style?.color, 'var(--pc-meter-sky)',
+    'the retained reading keeps its band color');
+  assert.equal(rateSegment(mounted)?.style?.opacity, 0.6, 'the retained reading is dimmed');
   assert.match(renderedText(mounted), /cache hit \d+% · \d+(?:\.\d+)? tok\/s/,
     'the retained reading keeps its tail position after cache hit');
 
