@@ -133,6 +133,24 @@ fn archive_recoverable() -> bool {
     TRIM_ARCHIVE_RECOVERABLE.try_with(|v| *v).unwrap_or(false)
 }
 
+/// The closing message of a turn the runtime ends at the context floor: the
+/// newest turn alone is over the trim budget and no older row is left to
+/// remove (`context-management.md`, "How a trim works"). The wording follows
+/// the surface's [`scope_trim_archive_recoverable`], like the breadcrumb.
+pub(crate) fn context_floor_pause_text(tokens: u64, budget: usize) -> String {
+    crate::i18n::get_required_cli_string_with_args(
+        if archive_recoverable() {
+            "turn-context-floor-paused-recoverable"
+        } else {
+            "turn-context-floor-paused"
+        },
+        &[
+            ("tokens", &tokens.to_string()),
+            ("budget", &budget.to_string()),
+        ],
+    )
+}
+
 /// The breadcrumb's localized text, kept in one place so the writer, the
 /// machinery predicate, and its tests cannot drift apart. `recoverable`
 /// selects the wording that names the session tools holding the dropped turns.

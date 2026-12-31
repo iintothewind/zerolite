@@ -1406,6 +1406,11 @@ turn-model-fallback-notice = ⚡ { $requested_model } ({ $requested_provider }) 
 # iteration budget and the agent cannot continue without exceeding limits.
 turn-max-iterations-reached = *Turn paused: reached maximum tool iterations ({ $max_iterations }). Reply "continue" to go on, or say what to change.*
 turn-execution-tree-budget-reached = *Turn paused: exhausted the execution-tree iteration budget. Reply "continue" to go on, or say what to change.*
+# Closing message of a turn the runtime ended because its own rows fill the
+# trim budget and no older row is left to remove (context-management.md).
+# The -recoverable text is used where the session tools can read the rows back.
+turn-context-floor-paused = *Turn paused: the context window is nearly full ({ $tokens } tokens against a budget of { $budget }) and nothing older is left to remove, so nothing more was sent to the model. This is not a failure. Reply "continue" to go on: the tool calls and tool results of this turn then leave the context to make room.*
+turn-context-floor-paused-recoverable = *Turn paused: the context window is nearly full ({ $tokens } tokens against a budget of { $budget }) and nothing older is left to remove, so nothing more was sent to the model. This is not a failure. Reply "continue" to go on: the tool calls and tool results of this turn then leave the context to make room. They are archived, not lost: read them back with sessions_history (limit, or around_message_id with before=10, and include_tools=true).*
 turn-context-window-exceeded-error = This request exceeds the selected model's context window. Reduce the request or enabled tools, or choose a model with a larger context window.
 # Breadcrumb injected into history where older turns were dropped to fit the
 # context budget; user-visible across channels, WS, RPC, ACP.

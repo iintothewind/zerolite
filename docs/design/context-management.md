@@ -2,12 +2,13 @@
 
 > **Status: specification.** The code conforms to this page, not the other way
 > round. Where upstream ZeroClaw differs, upstream is the one that is different
-> — cite `§1 #N` or `R1–R9` in merge reports.
+> — cite `§1 #N` or `R1–R11` in merge reports.
 
 ## 1. Decision record: why these semantics
 
 ZeroLite's context management is an independent design, not a modified copy of
-upstream's. Nine reasons; a change that cannot answer them has not made its case.
+upstream's. Eleven reasons; a change that cannot answer them has not made its
+case.
 
 - **R1 — Cache economics come first.** Replaying the prefix is the dominant cost
   of a turn: every changed byte forces a re-prefill. Everything below is
@@ -94,6 +95,28 @@ upstream's. Nine reasons; a change that cannot answer them has not made its case
   removed: dropping one would break that mapping, so prompt-mode tool
   rounds (`native_tools = false`, carried as `[Tool results]` chat
   messages) are left in place.
+- **R11 — A turn that fills the budget by itself is paused, not sent.**
+  When the in-turn guard finds a request over the trim budget and the trim
+  has nothing left to remove (only the newest turn remains), the runtime
+  ends the turn: it writes one closing assistant message
+  (`turn-context-floor-paused`, or the `-recoverable` wording where the
+  session tools can read the turn's tool rounds back, naming
+  `sessions_history`) and sends nothing more to the model, not even a
+  request for a report, because any request carries the same oversized
+  turn (owner decision 2026-12-30). The next turn makes this one an older
+  turn, so the trim's first stage strips its tool rounds and the context
+  falls back under the budget; the model reads back what it needs. It
+  holds for a first request too, where the turn is only the user's
+  message. Observed cause: trimmed down to the newest turn at 105k tokens
+  against a 98k budget, a turn ran four more tool rounds, each sent as a
+  "soft floor", until the request reached the 131k window and failed,
+  leaving no closing message. There is no pause when the system prompt
+  and tool definitions alone reach the budget: no later turn is smaller,
+  so the request is sent as before and the remediation is logged
+  (`context_floor_exceeds_budget`). A budget that is not set (`0`) has no pause:
+  the guard then measures against the model window alone. The round-cap
+  summary (`delegation-turn.md` R8) is not this guard and still sends its
+  one request when it fits the window.
 
 Divergences, decision by decision (`#N` is the merge-report citation):
 
@@ -113,6 +136,7 @@ Divergences, decision by decision (`#N` is the merge-report citation):
 | 12 | The delegated task text is stamped with the current date and time (#12488) | Not taken: the delegate receives the task text only (locked decision "No runtime wall-clock injection"); merge 2026-12 | R1 |
 | 13 | Turn-end summary compaction (#13123) gets an exception row in `crates/zeroclaw-runtime/AGENTS.md` (#13146) | Row not taken; #13123 itself is not upstream yet and would be a new subsystem under R7; merge 2026-12-16 | R6, R7 |
 | 14 | `[CURRENT DATE & TIME: …]` user-message prefix and its `strip_user_message_timestamp` helper (`agent/prompt.rs`, brought along by #13174) | Not taken: the fork injects no wall-clock, so there is nothing to strip; merge 2026-12-16 | R1 |
+| 15 | A newest turn over the budget but inside the window is dispatched, round after round | The turn loop ends the turn on a pause message and sends nothing (owner decision 2026-12-30) | R4, R11 |
 
 **`[runtime_profiles.<alias>.context]` is the only place context policy is
 configured.** A knob that exists upstream and not here was rejected, not
@@ -150,7 +174,8 @@ already happened once: `ContextConfig` still parsed and its unit tests passed
 while no runtime code read it. Verify the resolution path is consumed, and that:
 `[context]` is the only effective surface; one budget is both trigger and fit
 target; `keep_recent_turns` is the only retention rule, cascading to a floor of
-one and hard-failing there; trimming cannot be disabled; size is anchored by
+one, pausing the turn there when it is over the budget (R11) and hard-failing
+when it is over the window; trimming cannot be disabled; size is anchored by
 `ContextCalibration`; no summarization exists in the retention path.
 
 **Diagnostics are not semantics.** The overflow error carries a breakdown
@@ -222,12 +247,15 @@ One trigger (replayed tokens `> trim_budget`) and one action, at every site:
 | 1. Strip | Remove the native tool rounds of every turn but the newest, in **one step** (a prompt-mode turn has no native rows, so it gives up none; a native turn that ended on the round-cap summary prompt, itself a `[Tool results]` row, is stripped like any other and keeps that row). Always taken when a trigger fired and there is something to strip | retained ≤ `trim_budget`: every turn is kept |
 | 2. Retention | Keep the newest `keep_recent_turns` whole turns, plus the non-droppable system/tools prefix, in **one cut**. Taken first when there was nothing to strip | retained ≤ `trim_budget` |
 | 3. Cascade | Drop **one more** whole turn at a time, re-measuring between drops; warn when the keep is below preferred | retained ≤ `trim_budget`, or `kept_turns == 1` |
-| 4. Floor | The floor (system prefix + newest turn) still exceeds the **model window** | hard failure: error only, no `HistoryTrimmed` |
+| 4. Pause | In the turn loop, the floor (system prefix + newest turn) still exceeds `trim_budget` but fits the model window | the turn ends on the runtime's pause message; no request is sent (R11) |
+| 5. Floor | The floor still exceeds the **model window** | hard failure: error only, no `HistoryTrimmed` |
 
 A turn's user message and answer are never separated (a strip removes only its
 tool rounds), and the newest turn is never stripped or
-dropped. An oversized newest turn that still fits the window is a *soft floor* —
-dispatched, not failed. Trimming is always on (R4), and "replayed context" means
+dropped. An oversized newest turn that still fits the window is a *soft floor*:
+the turn loop pauses on it (R11); the round-cap summary and the trims that
+run outside the loop (turn start, post-response, overflow recovery) leave it
+in place for the loop's guard to judge. Trimming is always on (R4), and "replayed context" means
 the messages **plus the tool definitions** the request carries; pricing only the
 messages put the effective trigger a whole catalog above the configured
 percentage.
