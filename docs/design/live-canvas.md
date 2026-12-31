@@ -377,6 +377,19 @@ rendered.
   elements". Names only, no element boxes: the text stays one line per box
   (R23), and `outline` gives the numbers (`elementsAt`,
   `describeElementsAt`).
+- **R27: The html frame keeps every WebGL drawing buffer.** By default the
+  browser clears that buffer once it has shown it. A capture or export runs
+  in a message handler, after that, so `toDataURL` returned blank pixels
+  without an error. The bridge runs before the frame's scripts and wraps
+  `getContext` to set `preserveDrawingBuffer: true`. Reading inside a
+  `requestAnimationFrame` callback was rejected: it does not fire in a
+  background tab, and a page that draws on demand has nothing in that frame.
+  The `<img>` that stands in for a canvas in the serialized page carries the
+  canvas's id, class and whole computed style (`serializeDocument`), because
+  rules for `canvas` do not match it, rules for `img` do, and the drawing
+  buffer is often not the displayed size. `canvasCapture.browser.test.ts`
+  checks both in a real browser; it needs a Chromium, so it is not part of
+  `npm test`: `CANVAS_TEST_BROWSER=<path> npm run test:canvas-browser`.
 
 ## Limits
 
@@ -391,6 +404,10 @@ rendered.
   http(s) without server inlining, cross-origin fonts, nested frames and video
   come out blank. Many image viewers cannot open a PNG taller than about
   32767 px.
+- WebGL (R27): a page that relies on the browser clearing the buffer between
+  frames, and never calls `clear` itself, shows trails in the canvas window.
+  Keeping the buffer costs a copy per frame. `OffscreenCanvas` and WebGPU
+  canvases are not covered.
 - Rasterizing SVG `foreignObject` depends on the browser. If a browser taints
   the canvas, the capture fails with a named error.
 - A selection is offered to every chat tab of that agent in the browser.

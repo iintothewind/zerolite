@@ -96,6 +96,13 @@ export interface CanvasExportValue {
 //   cancel  — stops a running export at its next tile (the dashboard gave
 //             the frame to an agent request).
 const bridgeSource = `(function () {
+  // A WebGL drawing buffer is cleared once the browser has shown it, so reading
+  // it later (capture, export) gives blank pixels and no error. Keep it.
+  var getContext = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (type, attributes) {
+    if (!/webgl/.test(type)) return getContext.apply(this, arguments);
+    return getContext.call(this, type, Object.assign({}, attributes, { preserveDrawingBuffer: true }));
+  };
   var serializeDocument = ${serializeDocument.toString()};
   var rasterize = ${rasterizeXhtml.toString()};
   var measure = ${measureDocument.toString()};
