@@ -2943,6 +2943,72 @@ async fn run_tool_call_loop_impl<'a>(
                 ),
             ));
         }
+        // The context floor (owner decision 2026-12-30): the request is over
+        // the trim budget and the trim has nothing left to remove, because the
+        // newest turn alone fills the budget. Sending it anyway let a turn
+        // climb, one tool round at a time, from the budget to the window and
+        // fail there with nothing to show for it. The turn ends here instead,
+        // on a message the runtime writes; no request goes out, not even one
+        // asking for a report, since any request carries the same oversized
+        // turn. The next turn's trim strips this turn's tool rounds.
+        //
+        // Not when the system prompt and tool definitions alone reach the
+        // budget: no later turn is smaller than that, so a pause would repeat
+        // on every message. That request is sent as before, with the
+        // remediation logged above.
+        if trim_budget != 0
+            && retained_tokens > trim_budget as u64
+            && crate::agent::history::estimate_system_floor_tokens(&provider_request_messages)
+                + tool_schema_tokens
+                < trim_budget
+            && crate::agent::history_trim::plan_next_chat_trim_step(
+                turn_state.history,
+                active_context_limits.keep_recent_turns,
+                turn_state.crumb_present,
+            )
+            .is_none()
+        {
+            let __zc_floor_span = ::zeroclaw_log::info_span!(
+                target: "zeroclaw_log_internal_scope",
+                "zeroclaw_scope",
+                model = %provider_request_model,
+                model_provider = %active_model_provider_name,
+            );
+            {
+                let _zc_floor_guard = __zc_floor_span.entered();
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_category(::zeroclaw_log::EventCategory::Agent)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "error_key": "context_floor_pause",
+                            "estimated_tokens": retained_tokens,
+                            "token_count_source": dispatch_token_source,
+                            "context_token_budget": trim_budget,
+                            "model_context_window": model_context_window,
+                            "iteration": iteration + 1,
+                            "trace_id": turn_id,
+                        })),
+                    "Turn paused at the context floor: the newest turn alone exceeds the trim budget"
+                );
+            }
+            let notice =
+                crate::agent::history_trim::context_floor_pause_text(retained_tokens, trim_budget);
+            turn_state.push_dual(ChatMessage::assistant(notice.clone()));
+            let segment = if accumulated_display_text.trim().is_empty() {
+                notice
+            } else {
+                format!("\n\n{notice}")
+            };
+            events::emit_posthoc_turn_chunk(event_tx.as_ref(), &segment).await;
+            if let Some(ref tx) = on_delta {
+                let _ = tx.send(StreamDelta::Text(segment.clone())).await;
+            }
+            accumulated_display_text.push_str(&segment);
+            *history_has_trim_breadcrumb = turn_state.crumb_present;
+            return Ok(accumulated_display_text);
+        }
 
         // Recovery must use the final dispatch population, never a snapshot
         // containing turns removed by the pre-dispatch budget trim.
@@ -12118,8 +12184,10 @@ mod tool_lifecycle_abandonment_tests {
         };
         let registry = registry_with(vec![Box::new(PayloadTool {
             name: "payload_tool".to_string(),
-            // ~20k tokens: far past the 8k budget the test configures.
-            payload: "p".repeat(80_000),
+            // ~6k tokens: with the old turn the request is past the 8k
+            // budget the test configures, without it under. A payload over
+            // the budget by itself would pause the turn at the floor.
+            payload: "p".repeat(24_000),
         })]);
         let mut history = vec![
             ChatMessage::system("s"),

@@ -1320,11 +1320,13 @@ async fn safety_net_agent_turn_agent_end_reports_token_totals() {
 async fn safety_net_turn_survives_in_loop_history_pruning() {
     let filler = "x".repeat(400);
     let runtime = zeroclaw_config::schema::ResolvedRuntime {
-        // ~40 seeded messages × (100 tokens content + 4 framing) ≫ 500.
-        // A 1% trim threshold on a 50k window keeps proactive trimming at 500.
+        // ~40 seeded messages × (100 tokens content + 4 framing) ≫ 1000.
+        // A 2% trim threshold on a 50k window keeps proactive trimming at
+        // 1000, above the newest turn with its tool round: over the budget by
+        // itself, that turn would pause at the context floor.
         model_context_window: 50_000,
         context: zeroclaw_config::scattered_types::ContextConfig {
-            trim_threshold_percent: 1,
+            trim_threshold_percent: 2,
             ..Default::default()
         },
         ..zeroclaw_config::schema::ResolvedRuntime::default()

@@ -22385,8 +22385,19 @@ This is an example, not an invocation."#;
                     initial_tokens + schema_tokens,
                 ) + 100
             }
-            HookBudgetScenario::PlainToNativeTrim => schema_tokens + result_tokens + 200,
-            HookBudgetScenario::PlainToNativeFloor => schema_tokens - 1,
+            // Sized against the conservative pre-send number: the request
+            // has to fit once the older turn is gone, or the turn pauses at
+            // the floor instead of trimming and going on.
+            HookBudgetScenario::PlainToNativeTrim => {
+                crate::agent::history_trim::conservative_estimate_tokens(
+                    schema_tokens + result_tokens,
+                ) + 400
+            }
+            // Above the system prompt and the schemas, which no trim can
+            // remove, and below what the newest turn adds to them.
+            HookBudgetScenario::PlainToNativeFloor => {
+                schema_tokens + estimate_history_tokens(&history[..1]) + 200
+            }
             HookBudgetScenario::SameModelCalibrated => initial_tokens + result_tokens + 200,
             // Sized against the conservative pre-send number, so the opening
             // request fits and the trim this scenario is about is the summary
@@ -22410,6 +22421,10 @@ This is an example, not an invocation."#;
             HookBudgetScenario::PlainToNativeFloor | HookBudgetScenario::SummaryFloor
         );
         let floor = over_soft_budget && !allow_soft_floor;
+        // Over the budget with nothing left to trim, inside the window: the
+        // in-loop guard ends the turn there. The summary exit is not that
+        // guard and still sends its one request.
+        let pause = over_soft_budget && allow_soft_floor && !summary;
         let capacity = if floor { budget } else { 32_768 };
         let hook_calls = Arc::new(AtomicUsize::new(0));
         let mut hooks = HookRunner::new();
@@ -22501,6 +22516,36 @@ This is an example, not an invocation."#;
         )
         .await;
 
+        if pause {
+            let text = result.expect("a pause at the context floor is not an error");
+            assert!(
+                text.starts_with(&context_floor_pause_prefix()),
+                "the turn must end on the pause message, got: {text}"
+            );
+            let captured = requests.lock().unwrap();
+            assert_eq!(
+                captured.len(),
+                1,
+                "no request may follow the tool round that filled the budget"
+            );
+            assert!(
+                history
+                    .iter()
+                    .any(|m| m.content.contains(&"r".repeat(1600))),
+                "the tool round that was run stays in the turn"
+            );
+            let last = history.last().expect("history is not empty");
+            assert_eq!(last.role, "assistant");
+            assert_eq!(last.content, text);
+            let mut delivered = String::new();
+            while let Ok(event) = event_rx.try_recv() {
+                if let zeroclaw_api::agent::TurnEvent::Chunk { delta } = event {
+                    delivered.push_str(&delta);
+                }
+            }
+            assert_eq!(delivered, text, "the pause message reaches the client");
+            return;
+        }
         let untrimmed = matches!(
             scenario,
             HookBudgetScenario::NativeToPlain | HookBudgetScenario::NativeToPlainWithCalibration
@@ -22766,8 +22811,11 @@ This is an example, not an invocation."#;
         assert_hook_selected_request_budget(HookBudgetScenario::SummaryFloor, false).await;
     }
 
+    /// Seen live (2026-12-30): trimmed down to the newest turn and still over
+    /// the budget, a turn went on for four more tool rounds until the request
+    /// reached the model window and failed. It ends at the first such request.
     #[tokio::test]
-    async fn hook_selected_native_schema_soft_floor_still_dispatches() {
+    async fn tool_round_over_budget_at_the_floor_pauses_the_turn() {
         assert_hook_selected_request_budget(HookBudgetScenario::PlainToNativeFloor, true).await;
     }
 
@@ -22990,13 +23038,34 @@ This is an example, not an invocation."#;
         );
     }
 
+    /// The localized pause message up to its first figure.
+    fn context_floor_pause_prefix() -> String {
+        crate::agent::history_trim::context_floor_pause_text(0, 0)
+            .split('(')
+            .next()
+            .expect("split yields a first piece")
+            .to_string()
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FloorOutcome {
+        /// The request goes out: no budget is set and it fits the window.
+        Dispatch,
+        /// Over the budget, inside the window: the turn ends on the runtime's
+        /// pause message and no request goes out.
+        Pause,
+        /// Over the window: the typed capacity error.
+        Refuse,
+    }
+
     async fn assert_context_floor_dispatch(
         context_token_budget: usize,
         model_context_window: usize,
         mut history: Vec<ChatMessage>,
-        should_dispatch: bool,
+        outcome: FloorOutcome,
         streaming: bool,
     ) {
+        let should_dispatch = outcome == FloorOutcome::Dispatch;
         // Both the fixed prompt and newest turn exceed the soft threshold.
         // Neither may be discarded to make that threshold fit.
         use crate::agent::turn::{ToolProtocolPrompts, scope_tool_protocol_prompts};
@@ -23130,6 +23199,20 @@ This is an example, not an invocation."#;
                 _ => {}
             }
         }
+        if outcome == FloorOutcome::Pause {
+            let text = result.expect("a pause at the context floor is not an error");
+            assert!(
+                text.starts_with(&context_floor_pause_prefix()),
+                "the turn must end on the pause message, got: {text}"
+            );
+            assert_eq!(delivered, text, "the pause message reaches the client");
+            assert!(!saw_floor, "a pause is not the unsatisfiable floor");
+            assert_eq!(history.len(), retained.len() + 1);
+            let last = history.last().expect("history is not empty");
+            assert_eq!(last.role, "assistant");
+            assert_eq!(last.content, text);
+            return;
+        }
         assert_eq!(delivered, if should_dispatch { "done" } else { "" });
         assert_eq!(saw_floor, !should_dispatch);
         if should_dispatch {
@@ -23155,17 +23238,42 @@ This is an example, not an invocation."#;
         ]
     }
 
+    /// A first request that is already over the budget with nothing to trim
+    /// is not sent either: the turn holds only the user's message, and the
+    /// runtime's pause message answers it.
     #[tokio::test]
-    async fn soft_context_floor_dispatches_the_complete_latest_turn() {
-        assert_context_floor_dispatch(100, 32_768, context_floor_history(), true, false).await;
-        // The bar is capacity, not the 100-token soft budget: a capacity just
-        // above the conservative size still dispatches, having missed the
-        // budget by three orders of magnitude.
+    async fn over_budget_at_the_floor_pauses_before_the_first_request() {
+        // 2k: above the ~1k system prompt, which a pause could never shed,
+        // and below the turn's ~5k user message.
+        assert_context_floor_dispatch(
+            2_000,
+            32_768,
+            context_floor_history(),
+            FloorOutcome::Pause,
+            false,
+        )
+        .await;
+        // Capacity just above the conservative size: inside the window, so
+        // this is the pause and not the capacity error.
         let history = context_floor_history();
         let capacity = crate::agent::history_trim::conservative_estimate_tokens(
             estimate_history_tokens(&history),
         ) + 100;
-        assert_context_floor_dispatch(100, capacity, history, true, false).await;
+        assert_context_floor_dispatch(2_000, capacity, history, FloorOutcome::Pause, false).await;
+    }
+
+    /// A budget the system prompt alone reaches has no pause: no later turn
+    /// would be smaller, so the request is sent as it was before.
+    #[tokio::test]
+    async fn a_budget_under_the_system_prompt_does_not_pause() {
+        assert_context_floor_dispatch(
+            100,
+            32_768,
+            context_floor_history(),
+            FloorOutcome::Dispatch,
+            false,
+        )
+        .await;
     }
 
     /// The raw estimate under-counts — that is why every pre-send number
@@ -23177,19 +23285,42 @@ This is an example, not an invocation."#;
     async fn a_population_within_the_margin_of_capacity_fails_closed() {
         let history = context_floor_history();
         let exact_capacity = estimate_history_tokens(&history);
-        assert_context_floor_dispatch(100, exact_capacity, history, false, false).await;
+        assert_context_floor_dispatch(100, exact_capacity, history, FloorOutcome::Refuse, false)
+            .await;
     }
 
     #[tokio::test]
     async fn genuine_floor_with_no_droppable_turn_never_dispatches() {
-        assert_context_floor_dispatch(100, 100, context_floor_history(), false, false).await;
-        assert_context_floor_dispatch(100_000, 100, context_floor_history(), false, false).await;
+        assert_context_floor_dispatch(
+            100,
+            100,
+            context_floor_history(),
+            FloorOutcome::Refuse,
+            false,
+        )
+        .await;
+        assert_context_floor_dispatch(
+            100_000,
+            100,
+            context_floor_history(),
+            FloorOutcome::Refuse,
+            false,
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn disabled_soft_budget_still_enforces_model_capacity() {
-        assert_context_floor_dispatch(0, 100, context_floor_history(), false, false).await;
-        assert_context_floor_dispatch(0, 32_768, context_floor_history(), true, false).await;
+        assert_context_floor_dispatch(0, 100, context_floor_history(), FloorOutcome::Refuse, false)
+            .await;
+        assert_context_floor_dispatch(
+            0,
+            32_768,
+            context_floor_history(),
+            FloorOutcome::Dispatch,
+            false,
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -23210,14 +23341,29 @@ This is an example, not an invocation."#;
             estimate_history_tokens(&history) > 100,
             "the image's fixed token cost must exceed model capacity"
         );
-        assert_context_floor_dispatch(0, 100, history, false, false).await;
+        assert_context_floor_dispatch(0, 100, history, FloorOutcome::Refuse, false).await;
     }
 
     #[tokio::test]
     async fn streaming_context_floor_uses_model_capacity_not_the_soft_budget() {
-        assert_context_floor_dispatch(100, 32_768, context_floor_history(), true, true).await;
-        assert_context_floor_dispatch(100, 100, context_floor_history(), false, true).await;
-        assert_context_floor_dispatch(0, 100, context_floor_history(), false, true).await;
+        assert_context_floor_dispatch(
+            2_000,
+            32_768,
+            context_floor_history(),
+            FloorOutcome::Pause,
+            true,
+        )
+        .await;
+        assert_context_floor_dispatch(
+            100,
+            100,
+            context_floor_history(),
+            FloorOutcome::Refuse,
+            true,
+        )
+        .await;
+        assert_context_floor_dispatch(0, 100, context_floor_history(), FloorOutcome::Refuse, true)
+            .await;
     }
 
     #[tokio::test]
