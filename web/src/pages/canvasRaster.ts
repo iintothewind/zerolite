@@ -301,7 +301,23 @@ export function serializeDocument(source: Document): string {
         const pixels = (from as HTMLCanvasElement).toDataURL('image/png');
         const img = source.createElement('img');
         img.setAttribute('src', pixels);
-        img.setAttribute('style', to.getAttribute('style') || '');
+        for (const name of ['id', 'class']) {
+          const value = to.getAttribute(name);
+          if (value !== null) img.setAttribute(name, value);
+        }
+        // Rules for "canvas" do not match the image and rules for "img" now do,
+        // so the canvas's whole computed style goes inline and wins. It already
+        // holds the current state of an animation, which must not start over.
+        const computed = source.defaultView && source.defaultView.getComputedStyle(from);
+        let style = to.getAttribute('style') || '';
+        if (computed) {
+          style = '';
+          for (let j = 0; j < computed.length; j++) {
+            style += computed[j]! + ':' + computed.getPropertyValue(computed[j]!) + '!important;';
+          }
+          style += 'animation:none!important;transition:none!important';
+        }
+        img.setAttribute('style', style);
         img.setAttribute('width', String((from as HTMLCanvasElement).width));
         img.setAttribute('height', String((from as HTMLCanvasElement).height));
         to.replaceWith(img);
