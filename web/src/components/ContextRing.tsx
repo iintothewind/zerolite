@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { t } from '@/lib/i18n';
+import { contextBand, meterColor } from '@/lib/meterBands.logic';
 import type { ContextInputSource } from '@/contexts/contextMeter.logic';
 
 interface ContextRingProps {
@@ -27,7 +28,7 @@ interface ContextRingProps {
   source?: ContextInputSource;
 }
 
-const SIZE = 22;
+const SIZE = 30;
 const STROKE = 3;
 const RADIUS = (SIZE - STROKE) / 2;
 const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
@@ -38,7 +39,8 @@ function formatExactTokens(n: number): string {
 
 /**
  * Circular context-occupancy meter for the composer, replacing the footer's
- * linear `ContextBar`. Clicking it opens a panel with the exact figures.
+ * linear `ContextBar`. The percentage sits inside the ring, both in the
+ * occupancy band's color. Clicking it opens a panel with the exact figures.
  *
  * Degrades to an empty ring when the gateway has not reported a window yet
  * (a freshly loaded conversation, before any `done` frame) rather than
@@ -77,6 +79,7 @@ export default function ContextRing({ used, max, trimBudget, source }: ContextRi
   // title wants the sign, and it is not a template.
   const pctNumber = Math.round(pct);
   const pctLabel = `${pctNumber}%`;
+  const color = usedTokens > 0 ? meterColor(contextBand(pctNumber)) : 'var(--pc-text-muted)';
 
   return (
     <div ref={rootRef} className="relative flex-shrink-0">
@@ -86,9 +89,9 @@ export default function ContextRing({ used, max, trimBudget, source }: ContextRi
         aria-label={t('agent.context.ring_label')}
         aria-expanded={open}
         title={`${t('agent.context.ring_label')} ${hasWindow ? pctLabel : ''}`.trim()}
-        className="flex h-10 w-10 items-center justify-center rounded-full transition-colors hover:bg-pc-elevated focus:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40"
+        className="relative flex h-10 w-10 items-center justify-center rounded-full transition-colors hover:bg-pc-elevated focus:outline-none focus-visible:ring-2 focus-visible:ring-pc-accent/40"
       >
-        <svg width={SIZE} height={SIZE} viewBox={`0 0 ${SIZE} ${SIZE}`} aria-hidden>
+        <svg width={SIZE} height={SIZE} viewBox={`0 0 ${SIZE} ${SIZE}`} className="overflow-visible" aria-hidden>
           <circle
             cx={SIZE / 2}
             cy={SIZE / 2}
@@ -103,7 +106,9 @@ export default function ContextRing({ used, max, trimBudget, source }: ContextRi
               cy={SIZE / 2}
               r={RADIUS}
               fill="none"
-              stroke="var(--pc-accent)"
+              stroke="currentColor"
+              className="pc-meter-arc"
+              style={{ color }}
               strokeWidth={STROKE}
               strokeLinecap="round"
               strokeDasharray={CIRCUMFERENCE}
@@ -113,6 +118,15 @@ export default function ContextRing({ used, max, trimBudget, source }: ContextRi
             />
           )}
         </svg>
+        {hasWindow && (
+          <span
+            className="absolute inset-0 flex items-center justify-center font-mono text-[8.5px] font-semibold leading-none"
+            style={{ color }}
+            aria-hidden
+          >
+            {pctLabel}
+          </span>
+        )}
       </button>
 
       {open && (
