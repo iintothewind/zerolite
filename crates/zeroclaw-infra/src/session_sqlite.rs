@@ -2540,6 +2540,27 @@ impl SessionBackend for SqliteSessionBackend {
         Ok(true)
     }
 
+    fn recent_tool_calls(&self, session_key: &str, tool_name: &str, limit: usize) -> Vec<String> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT content FROM sessions
+             WHERE session_key = ?1 AND kind = 'tool_call' AND tool_name = ?2
+             ORDER BY id DESC LIMIT ?3",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(
+            params![
+                session_key,
+                tool_name,
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |row| row.get(0),
+        )
+        .map(|rows| rows.filter_map(|row| row.ok()).collect())
+        .unwrap_or_default()
+    }
+
     fn last_message_id(&self, session_key: &str) -> Option<i64> {
         let conn = self.conn.lock();
         conn.query_row(
@@ -5914,6 +5935,31 @@ mod tests {
             [RowKind::User, RowKind::ToolResult, RowKind::Assistant]
         );
         assert_eq!(window[1].content, "output");
+    }
+
+    #[test]
+    fn recent_tool_calls_are_one_tools_newest_first() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        for session in ["s", "other"] {
+            backend.set_session_agent_alias(session, "default").unwrap();
+        }
+        let turn = |arguments: &str, tool: &str| {
+            vec![
+                row(RowKind::User, "user", "q", None),
+                row(RowKind::ToolCall, "assistant", arguments, Some(tool)),
+                row(RowKind::ToolResult, "tool", "out", Some(tool)),
+            ]
+        };
+        backend.append_turn("s", &turn("1", "TodoWrite")).unwrap();
+        backend.append_turn("s", &turn("2", "TodoWrite")).unwrap();
+        backend.append_turn("s", &turn("3", "shell")).unwrap();
+        backend
+            .append_turn("other", &turn("4", "TodoWrite"))
+            .unwrap();
+
+        assert_eq!(backend.recent_tool_calls("s", "TodoWrite", 5), ["2", "1"]);
+        assert_eq!(backend.recent_tool_calls("s", "TodoWrite", 1), ["2"]);
     }
 
     #[test]

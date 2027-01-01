@@ -600,6 +600,53 @@ async fn a_turn_on_another_route_starts_from_the_transcript() {
     assert!(h.ctx.live_contexts.snapshot_at(&key, &other).is_none());
 }
 
+/// The transcript a turn on another route starts from does not hold the todo
+/// list the conversation was last sent, so its message carries it.
+#[tokio::test]
+async fn a_turn_on_another_route_keeps_the_todo_list() {
+    let h = Harness::plain();
+    h.turn("first").await;
+    let key = h.history_key();
+    let mut sent = (*h.ctx.live_contexts.latest_snapshot(&key).unwrap()).clone();
+    let arguments = r#"{"todos":[{"content":"ship it","status":"in_progress"}]}"#;
+    let round = [
+        ChatMessage::assistant(
+            serde_json::json!({"content": "", "tool_calls": [
+                {"id": "t1", "name": "TodoWrite", "arguments": arguments}
+            ]})
+            .to_string(),
+        ),
+        ChatMessage::tool(
+            serde_json::json!({"tool_call_id": "t1", "content": "1 todos tracked (0 done)"})
+                .to_string(),
+        ),
+    ];
+    let reply = sent.rows.len() - 1;
+    sent.rows.splice(
+        reply..reply,
+        round.map(|sent| super::live_context::LiveRow {
+            sent,
+            transcript: Vec::new(),
+        }),
+    );
+    h.ctx
+        .live_contexts
+        .store_snapshot(&key, "another route", sent);
+    h.turn("second").await;
+    h.turn("third").await;
+
+    let second = h.request(1);
+    let asked = &second.last().unwrap().content;
+    assert!(asked.contains("- [in_progress] ship it\n"), "{asked}");
+    assert_extends(2, &second, &h.request(2));
+    assert!(
+        !h.request(2).last().unwrap().content.contains("ship it"),
+        "the note is sent once"
+    );
+    assert_transcript_is_clean(&h.transcript());
+    assert!(!h.transcript().iter().any(|m| m.content.contains("ship it")));
+}
+
 /// A trim inside a turn drops the oldest turns. The request after it repeats
 /// the trimmed one, and the transcript the trim wrote back is clean.
 #[tokio::test]

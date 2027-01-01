@@ -135,7 +135,7 @@ pub struct MemoryPreamble {
 /// Put `text` in front of the user message at `index` and record it in
 /// that message's row, in front of what the row already holds: one row per
 /// message, its preamble the exact prefix the message is sent with.
-fn put_in_front_of_user_message(
+pub(crate) fn put_in_front_of_user_message(
     history: &mut [ChatMessage],
     injected: &mut Option<MemoryPreamble>,
     index: usize,
@@ -1236,6 +1236,9 @@ struct PreDispatchTrimResult {
     removed_rows: Vec<usize>,
     /// Post-removal position where this step inserted the breadcrumb.
     crumb_inserted_at: Option<usize>,
+    /// The todo list this step took out of the context, and the post-step
+    /// position of the user message it was put back in front of.
+    carried_todo: Option<(usize, String)>,
 }
 
 fn record_dispatch_trim(
@@ -1317,6 +1320,7 @@ fn trim_whole_turns_for_dispatch(
     let mut dropped_turns = 0;
     let mut removed_rows = Vec::new();
     let mut crumb_inserted_at = None;
+    let mut todo = None;
     if budget != 0 && measured_population > budget as u64 {
         match crate::agent::history_trim::plan_next_chat_trim_step(
             history,
@@ -1325,6 +1329,7 @@ fn trim_whole_turns_for_dispatch(
         ) {
             None => outcome = PreDispatchOutcome::Floor,
             Some(step) => {
+                todo = crate::agent::todo_carry::latest_in_loop(history, injected_memory_preamble);
                 crate::agent::history_trim::apply_trim_step(history, &step);
                 dropped_messages = step.removed.len();
                 dropped_turns = step.dropped_turns;
@@ -1347,6 +1352,8 @@ fn trim_whole_turns_for_dispatch(
         }
     }
     remap_memory_after_step(injected_memory_preamble, &removed_rows, crumb_inserted_at);
+    let carried_todo =
+        crate::agent::todo_carry::keep_in_loop(todo.as_ref(), injected_memory_preamble, history);
     let kept_turns = crate::agent::history_trim::count_turns(history)
         .saturating_sub(usize::from(*crumb_present));
     PreDispatchTrimResult {
@@ -1356,6 +1363,7 @@ fn trim_whole_turns_for_dispatch(
         kept_turns,
         removed_rows,
         crumb_inserted_at,
+        carried_todo,
     }
 }
 
@@ -1435,6 +1443,7 @@ async fn enforce_reported_budget(
         // difference the trim cannot close.
         return Ok(());
     }
+    let todo = crate::agent::todo_carry::latest_in_loop(history, injected_memory_preamble);
     let taken = std::mem::take(history);
     // The synthetic crumb is not a turn: it must not consume a keep-N slot nor
     // be dropped by the cascade.
@@ -1458,13 +1467,15 @@ async fn enforce_reported_budget(
         let mut trimmed = result.history;
         crate::agent::history_trim::place_breadcrumb(&mut trimmed, taken_had_crumb, omitted);
         *crumb_present = true;
-        // The crumb is part of the population that will actually be
-        // dispatched next, so the reported post-trim size must include it —
-        // and the tool definitions the next request carries with it.
-        result.tokens_after =
-            crate::agent::history::estimate_history_tokens(&trimmed) + tool_schema_tokens;
         *history = trimmed;
         realign_memory_rows(injected_memory_preamble, history);
+        crate::agent::todo_carry::keep_in_loop(todo.as_ref(), injected_memory_preamble, history);
+        // The crumb and a carried todo list are part of the population that
+        // will actually be dispatched next, so the reported post-trim size
+        // must include them — and the tool definitions the next request
+        // carries with them.
+        result.tokens_after =
+            crate::agent::history::estimate_history_tokens(history) + tool_schema_tokens;
         let reason = crate::i18n::get_required_cli_string("history-trim-reason-budget");
         if let Some(tx) = event_tx {
             let _ = tx
@@ -2701,6 +2712,14 @@ async fn run_tool_call_loop_impl<'a>(
             active_context_limits.keep_recent_turns,
         );
         track_trim_origin(&mut origin, &trim_result);
+        // The todo list a step put back in front of a user message, by that
+        // message's pre-trim position. The request is rebuilt from rows
+        // prepared before the trim, so it is put there too. One at most: the
+        // message opens the newest turn, which no later step removes.
+        let mut carried_todo = trim_result
+            .carried_todo
+            .take()
+            .map(|(at, note)| (origin[at], note));
         *history_has_trim_breadcrumb = turn_state.crumb_present;
         let trimmed_this_pass = turn_state.history.len() != history_len_before
             || turn_state.crumb_present != crumb_before;
@@ -2748,7 +2767,15 @@ async fn run_tool_call_loop_impl<'a>(
                     .iter()
                     .zip(&prepared_source_rows)
                     .filter(|(_, source_row)| **source_row >= alive.len() || alive[**source_row])
-                    .map(|(message, _)| message.clone())
+                    .map(|(message, source_row)| {
+                        let mut message = message.clone();
+                        if let Some((row, note)) = &carried_todo
+                            && row == source_row
+                        {
+                            message.content.insert_str(0, note);
+                        }
+                        message
+                    })
                     .collect();
                 // If the durable trim inserted a fresh breadcrumb, mirror it
                 // in the post-hook request so the dispatched population
@@ -2816,6 +2843,9 @@ async fn run_tool_call_loop_impl<'a>(
                     active_context_limits.keep_recent_turns,
                 );
                 track_trim_origin(&mut origin, &trim_result);
+                if let Some((at, note)) = trim_result.carried_todo.take() {
+                    carried_todo = Some((origin[at], note));
+                }
                 *history_has_trim_breadcrumb = turn_state.crumb_present;
                 total_dropped_messages += trim_result.dropped_messages;
                 dropped_turns += trim_result.dropped_turns;

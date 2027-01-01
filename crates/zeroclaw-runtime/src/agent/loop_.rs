@@ -3303,6 +3303,10 @@ pub async fn run_with_capability_source(
                                     .with_category(::zeroclaw_log::EventCategory::Agent),
                                     "Context overflow in interactive loop, attempting recovery"
                                 );
+                                let todo = super::todo_carry::latest_in_loop(
+                                    &history,
+                                    &interactive_memory,
+                                );
                                 let taken = std::mem::take(&mut history);
                                 let recovery_budget = interactive_context_recovery_budget(context_limits);
                                 let crumb_present_before_recovery = history_has_trim_breadcrumb;
@@ -3340,6 +3344,11 @@ pub async fn run_with_capability_source(
                                     super::turn::realign_memory_rows(
                                         &mut interactive_memory,
                                         &history,
+                                    );
+                                    super::todo_carry::keep_in_loop(
+                                        todo.as_ref(),
+                                        &mut interactive_memory,
+                                        &mut history,
                                     );
                                     {
                                         let __zc_trim_span = ::zeroclaw_log::info_span!(

@@ -703,6 +703,9 @@ pub struct Agent {
     /// then stays with that message in [`Self::memory_overlay`]. In memory
     /// only, like the overlay.
     shake_note_pending: bool,
+    /// The conversation's newest todo list, kept because a trim or a
+    /// `/shake` removes the `TodoWrite` call that holds it. In memory only.
+    todo: Option<crate::agent::todo_carry::TodoList>,
     tool_search: Option<Arc<crate::tools::ToolSearchTool>>,
     /// The principal whose private memory plane `memory` is pinned to, set by
     /// `route_memory_to_principal` at session construction. `None` = the
@@ -1508,6 +1511,7 @@ impl AgentBuilder {
             prefix_tracker: Arc::new(crate::agent::prefix_tracker::PrefixTracker::new()),
             memory_overlay: crate::agent::memory_overlay::MemoryOverlay::default(),
             shake_note_pending: false,
+            todo: None,
             tool_search: None,
             memory_principal: None,
             mcp_pinned: self.mcp_pinned,
@@ -1789,6 +1793,7 @@ impl Agent {
         let estimate = |h: &[zeroclaw_providers::ConversationMessage]| {
             crate::agent::history::estimate_history_tokens(&dispatcher.to_provider_messages(h))
         };
+        self.note_todo_call();
         let untrimmed_len = self.history.len();
         let taken = std::mem::take(&mut self.history);
         let mut result = crate::agent::history_trim::trim_conversation_to_fit_with_crumb(
@@ -1947,6 +1952,7 @@ impl Agent {
             history: self.history.clone(),
             memory_overlay: self.memory_overlay.clone(),
             shake_note_pending: self.shake_note_pending,
+            todo: self.todo.clone(),
             breadcrumb: self.history_has_trim_breadcrumb,
             context_anchor: self.context_anchor.clone(),
             loaded_tools: self
@@ -2057,6 +2063,7 @@ impl Agent {
         });
         self.memory_overlay = overlay;
         self.shake_note_pending = snapshot.shake_note_pending;
+        self.todo.clone_from(&snapshot.todo);
         // Describes a prefix of the snapshot's request; checked against the
         // route, the catalog and that prefix before it is used.
         self.context_anchor = snapshot.context_anchor.clone();
@@ -2587,8 +2594,18 @@ impl Agent {
         {
             self.shake_note_pending = true;
         }
+        // A list written in the part that is cut goes with it: the list is
+        // again the one the rest shows. One only carried there stays owed.
+        let todo_cut = crate::agent::todo_carry::latest(
+            &self.history[keep..],
+            &crate::agent::memory_overlay::MemoryOverlay::default(),
+        )
+        .is_some();
         self.history.truncate(keep);
         self.memory_overlay.truncate(keep);
+        if todo_cut {
+            self.todo = crate::agent::todo_carry::latest(&self.history, &self.memory_overlay);
+        }
         let appended = &transcript[from.min(transcript.len())..];
         self.history.extend(
             appended
@@ -2613,6 +2630,7 @@ impl Agent {
         self.history.clear();
         self.memory_overlay.clear();
         self.shake_note_pending = false;
+        self.todo = None;
         self.history_has_trim_breadcrumb = false;
     }
 
@@ -2628,12 +2646,78 @@ impl Agent {
         self.shake_note_pending = true;
     }
 
-    /// Hand the loop the note it owes this turn's user message, if any.
-    fn offer_shake_note(&self, memory: &mut Option<super::turn::MemoryPreamble>) {
+    /// Hand the loop what it owes this turn's user message, if anything: the
+    /// todo list when the context no longer shows it, then the `/shake` note.
+    fn offer_notes(&mut self, memory: &mut Option<super::turn::MemoryPreamble>) {
+        self.note_todo_call();
+        let visible = crate::agent::todo_carry::latest(&self.history, &self.memory_overlay);
+        let mut note = crate::agent::todo_carry::owed(self.todo.as_ref(), visible.as_ref())
+            .unwrap_or_default()
+            .to_string();
         if self.shake_note_pending {
+            note.push_str(&crate::agent::history_trim::shake_note_text());
+        }
+        if !note.is_empty() {
             memory
                 .get_or_insert_with(super::turn::MemoryPreamble::default)
-                .pending_note = Some(crate::agent::history_trim::shake_note_text());
+                .pending_note = Some(note);
+        }
+    }
+
+    /// Take the todo list from the newest `TodoWrite` call the history
+    /// holds. A call is always newer than what is kept: whatever removes one
+    /// removes every older one first.
+    fn note_todo_call(&mut self) {
+        let visible = crate::agent::todo_carry::latest(&self.history, &self.memory_overlay);
+        if visible
+            .as_ref()
+            .is_some_and(|list| list.source == crate::agent::todo_carry::TodoSource::Call)
+        {
+            self.todo = visible;
+        }
+    }
+
+    /// After a loop: what the history shows is the list, a note included.
+    /// The loop was handed the list and carries it through its own trims, so
+    /// a note may hold one written and trimmed inside this very turn. A turn
+    /// whose message was not `recorded` delivered no note: the one the history
+    /// shows is an older one.
+    fn note_todo_after_loop(&mut self, recorded: bool) {
+        self.note_todo_call();
+        if !recorded {
+            return;
+        }
+        let asked = self.history.iter().rposition(|message| {
+            matches!(message, ConversationMessage::Chat(chat) if chat.role == "user"
+                && !zeroclaw_api::tool_carrier::is_prompt_tool_carrier(&chat.content))
+        });
+        let list = crate::agent::todo_carry::latest(&self.history, &self.memory_overlay);
+        if let Some(list) = list
+            && asked
+                .and_then(|at| self.memory_overlay.preamble_at(at))
+                .is_some_and(|preamble| preamble.contains(&list.note))
+        {
+            self.todo = Some(list);
+        }
+    }
+
+    /// Give this agent the todo list a store kept for the conversation, for
+    /// a surface that restored the history from rows that may not hold it.
+    /// A `TodoWrite` call in the history still wins.
+    pub fn restore_todo(&mut self, entries: &[zeroclaw_api::plan::PlanEntry]) {
+        if !entries.is_empty() {
+            self.reset_todo(Some(entries));
+        }
+    }
+
+    /// Make the todo list the one the store holds, `None` when it holds no
+    /// call: for a surface whose transcript changed under the history (a
+    /// turn was deleted), where the list kept here may be a deleted turn's.
+    pub fn reset_todo(&mut self, entries: Option<&[zeroclaw_api::plan::PlanEntry]>) {
+        let stored = entries.map(crate::agent::todo_carry::TodoList::from_entries);
+        // The same list keeps what is known of its delivery.
+        if stored.as_ref().map(|list| &list.note) != self.todo.as_ref().map(|list| &list.note) {
+            self.todo = stored;
         }
     }
 
@@ -2663,6 +2747,7 @@ impl Agent {
     /// never held the tool rounds as context. When anything was dropped, the
     /// next turn's user message is sent with a note that says so.
     pub fn shake_history(&mut self) -> ShakeReport {
+        self.note_todo_call();
         let estimate = crate::agent::history_trim::estimate_conversation_tokens;
         let tokens_before = estimate(&self.history);
         let len = self.history.len();
@@ -5498,7 +5583,7 @@ impl Agent {
         // owner-tracked state (the conversion preserves the crumb position).
         let mut loop_history_crumb_present = self.history_has_trim_breadcrumb;
         let mut loop_injected_memory_preamble: Option<super::turn::MemoryPreamble> = carried_memory;
-        self.offer_shake_note(&mut loop_injected_memory_preamble);
+        self.offer_notes(&mut loop_injected_memory_preamble);
         let mut loop_new_messages: Vec<ChatMessage> = provider_messages[split_idx..].to_vec();
         let knobs = crate::agent::loop_::LoopKnobs {
             dedup_enabled: false,
@@ -5731,6 +5816,7 @@ impl Agent {
             );
         }
         self.settle_shake_note();
+        self.note_todo_after_loop(loop_new_messages.iter().any(|row| row.role == "user"));
         // The loop trims its provider-shaped view; if it dropped turns, the
         // durable history the session store and the UI read is re-trimmed so a
         // restart cannot resurrect them. The flag is the gate: the action is
@@ -6182,7 +6268,7 @@ impl Agent {
         // owner-tracked state (the conversion preserves the crumb position).
         let mut loop_history_crumb_present = self.history_has_trim_breadcrumb;
         let mut loop_injected_memory_preamble: Option<super::turn::MemoryPreamble> = carried_memory;
-        self.offer_shake_note(&mut loop_injected_memory_preamble);
+        self.offer_notes(&mut loop_injected_memory_preamble);
         let user_msg_for_loop: Vec<ChatMessage> = provider_messages[split_idx..].to_vec();
         // Track total canonical ChatMessage length so prefix detection is not
         // confused by `sync_pending` which always grows `loop_history` via the
@@ -6523,6 +6609,7 @@ impl Agent {
                 );
             }
             self.settle_shake_note();
+            self.note_todo_after_loop(round_added.iter().any(|row| row.role == "user"));
 
             match loop_result {
                 Ok(response) => {

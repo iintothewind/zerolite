@@ -79,7 +79,7 @@ fn is_conversation_system(msg: &ConversationMessage) -> bool {
     matches!(msg, ConversationMessage::Chat(chat) if chat.role == "system")
 }
 
-fn is_turn_boundary(msg: &ChatMessage) -> bool {
+pub(crate) fn is_turn_boundary(msg: &ChatMessage) -> bool {
     msg.role == "user"
         && !msg
             .content

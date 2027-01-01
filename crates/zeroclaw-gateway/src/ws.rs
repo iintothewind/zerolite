@@ -1748,7 +1748,25 @@ fn restore_agent_history(
     } else {
         agent.seed_history(context);
     }
+    // The context rows hold no tool rounds, so the todo list comes from the
+    // tool rows kept beside them.
+    if let Some(todo) = stored_todo(backend, session_key) {
+        agent.restore_todo(&todo);
+    }
     Ok(())
+}
+
+/// The session's todo list as its stored tool rows have it: the newest
+/// `TodoWrite` call that was a valid one.
+fn stored_todo(
+    backend: &dyn SessionBackend,
+    session_key: &str,
+) -> Option<Vec<zeroclaw_api::plan::PlanEntry>> {
+    backend
+        .recent_tool_calls(session_key, "TodoWrite", 5)
+        .iter()
+        .filter_map(|arguments| serde_json::from_str(arguments).ok())
+        .find_map(|arguments| zeroclaw_runtime::tools::todo_write::parse_entries(&arguments).ok())
 }
 
 /// Give `agent` the conversation's history at the transcript state
@@ -1835,6 +1853,12 @@ fn restore_conversation(
                     })),
                 "conversation context kept as far as the stored transcript still agrees"
             );
+            // The list the agent keeps may be one a deleted turn wrote, its
+            // call already shaken or trimmed. Only a backend that stores
+            // tool rows can say what the list is now.
+            if (report.dropped > 0 || report.appended > 0) && backend.supports_anchored_history() {
+                agent.reset_todo(stored_todo(backend, session_key).as_deref());
+            }
             if !borrowed {
                 // This connection's own history, brought in line: the
                 // connection that opens next starts from it too.
@@ -7302,6 +7326,92 @@ data: {\"type\":\"message_stop\"}\n\n",
             assert!(carries_tool_round(&with_round), "{with_round}");
             let later = run_plain_turn(&mut fixture, &mut early, "one more").await;
             assert_request_extends(&with_round, &later);
+            fixture.shutdown();
+        });
+    }
+
+    async fn todo_fixture() -> ParkedTurnFixture {
+        ParkedTurnFixture::spawn_with(None, |config| {
+            config
+                .risk_profiles
+                .get_mut("fixture")
+                .expect("fixture profile")
+                .auto_approve
+                .push("TodoWrite".into());
+        })
+        .await
+    }
+
+    /// Seen live: shaken, then the newest turn deleted. The list its call
+    /// wrote goes with it, and the one the turns that stay wrote is carried.
+    #[test]
+    fn a_deleted_turn_takes_its_shaken_todo_list_with_it() {
+        run_ws_regression("ws-todo-delete", || async {
+            let mut fixture = todo_fixture().await;
+            let session_id = "todo-delete";
+            let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+            let (mut client, _) = fixture.connect(session_id).await;
+            for (request, turn, status) in [(1, "plan", "pending"), (3, "work", "in_progress")] {
+                fixture.script_tool_call(
+                    request,
+                    "TodoWrite",
+                    serde_json::json!({"todos": [{"content": "answer", "status": status}]}),
+                );
+                fixture.start_parked_turn(&mut client, turn).await;
+                fixture.release_next();
+                fixture.next_provider_request().await;
+                fixture.release_next();
+                next_frame_of(&mut client, "done").await;
+            }
+            send_raw(&mut client, serde_json::json!({"type": "shake"})).await;
+            next_frame_of(&mut client, "shaken").await;
+            delete_newest_turn(&fixture, &session_key, 2);
+
+            let next = run_plain_turn(&mut fixture, &mut client, "go on").await;
+            let (_, asked) = provider_messages(&next).pop().expect("a message");
+            assert!(asked.contains("- [pending] answer\n"), "{asked}");
+            assert!(!asked.contains("[in_progress]"), "{asked}");
+            fixture.shutdown();
+        });
+    }
+
+    /// A restart loses the in-memory context, and the stored context rows
+    /// hold no tool rounds: the todo list comes back from the tool rows.
+    #[test]
+    fn a_todo_list_comes_back_from_the_store_after_a_restart() {
+        run_ws_regression("ws-todo-restart", || async {
+            let mut fixture = todo_fixture().await;
+            fixture.script_tool_call(
+                1,
+                "TodoWrite",
+                serde_json::json!({"todos": [
+                    {"content": "read the note", "status": "completed"},
+                    {"content": "answer it", "status": "in_progress"}
+                ]}),
+            );
+            let session_id = "todo-restart";
+            let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+            let (mut client, _) = fixture.connect(session_id).await;
+            fixture.start_parked_turn(&mut client, "plan it").await;
+            fixture.release_next();
+            fixture.next_provider_request().await;
+            fixture.release_next();
+            next_frame_of(&mut client, "done").await;
+            disconnect_viewer(client).await;
+            fixture.wait_for_turn_to_settle(&session_key).await;
+            fixture
+                .state
+                .conversation_contexts
+                .drop_snapshot(&session_key);
+
+            let (mut client, _) = fixture.connect(session_id).await;
+            let restored = run_plain_turn(&mut fixture, &mut client, "go on").await;
+            let (_, asked) = provider_messages(&restored).pop().expect("a message");
+            assert!(
+                asked.contains("- [completed] read the note\n- [in_progress] answer it\n")
+                    && asked.ends_with("go on"),
+                "{restored}"
+            );
             fixture.shutdown();
         });
     }
