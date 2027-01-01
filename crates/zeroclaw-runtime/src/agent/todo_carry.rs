@@ -147,25 +147,88 @@ pub(crate) fn latest_in_loop(
     history: &[ChatMessage],
     injected: &Option<MemoryPreamble>,
 ) -> Option<TodoList> {
+    newest_in_loop(history, injected).map(|(_, list)| list)
+}
+
+/// [`latest_in_loop`], with the row the list is on.
+fn newest_in_loop(
+    history: &[ChatMessage],
+    injected: &Option<MemoryPreamble>,
+) -> Option<(usize, TodoList)> {
     history
         .iter()
         .enumerate()
         .rev()
-        .find_map(|(index, message)| match message.role.as_str() {
-            "assistant" if message.content.contains(TODO_TOOL) => {
-                from_native_round(message, &history[index + 1..]).or_else(|| {
-                    history
-                        .get(index + 1)
-                        .and_then(|next| from_prompt_round(message, next))
-                })
-            }
-            "user" => injected
-                .iter()
-                .flat_map(|memory| &memory.rows)
-                .find(|row| row.index == index)
-                .and_then(|row| TodoList::from_preamble(&row.preamble)),
-            _ => None,
+        .find_map(|(index, message)| {
+            let list = match message.role.as_str() {
+                "assistant" if message.content.contains(TODO_TOOL) => {
+                    from_native_round(message, &history[index + 1..]).or_else(|| {
+                        history
+                            .get(index + 1)
+                            .and_then(|next| from_prompt_round(message, next))
+                    })
+                }
+                "user" => injected
+                    .iter()
+                    .flat_map(|memory| &memory.rows)
+                    .find(|row| row.index == index)
+                    .and_then(|row| TodoList::from_preamble(&row.preamble)),
+                _ => None,
+            };
+            list.map(|list| (index, list))
         })
+}
+
+/// The note that asks the model to update its list: the list, and how many
+/// tool calls `history` holds since it was last written or shown. `None`
+/// while there are fewer than `after`, when every item is done, and always
+/// when `after` is 0.
+///
+/// Counted, not kept: the note shows the list, so the count starts over
+/// from it, and so it does from a list a trim put back.
+pub fn reminder(
+    history: &[ChatMessage],
+    injected: &Option<MemoryPreamble>,
+    after: u32,
+) -> Option<String> {
+    let (at, list) = newest_in_loop(history, injected)?;
+    if after == 0 || !list.open {
+        return None;
+    }
+    let rows = &history[at + 1..];
+    let calls: usize = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.role == "assistant")
+        .map(|(index, row)| calls_in_round(row, rows.get(index + 1)))
+        .sum();
+    (calls >= after as usize).then(|| {
+        let text = crate::i18n::get_required_cli_string_with_args(
+            "todo-remind-note",
+            &[("calls", &calls.to_string())],
+        );
+        format!("{}{text}\n\n", list.note)
+    })
+}
+
+/// How many tool calls an assistant row made, native or prompt-mode.
+fn calls_in_round(assistant: &ChatMessage, next: Option<&ChatMessage>) -> usize {
+    let native = serde_json::from_str::<serde_json::Value>(&assistant.content)
+        .ok()
+        .and_then(|row| row["tool_calls"].as_array().map(Vec::len));
+    if let Some(calls) = native {
+        return calls;
+    }
+    let answered = next.is_some_and(|next| {
+        next.role == "user" && zeroclaw_api::tool_carrier::is_prompt_tool_carrier(&next.content)
+    });
+    if answered {
+        zeroclaw_tool_call_parser::parse_tool_calls(&assistant.content)
+            .1
+            .len()
+    } else {
+        0
+    }
 }
 
 fn from_arguments(arguments: &str) -> Option<TodoList> {
@@ -402,6 +465,60 @@ mod tests {
         let list = latest(&history, &MemoryOverlay::default()).unwrap();
         assert_eq!(list.source, TodoSource::Call);
         assert!(list.note.contains("- [pending] a"));
+    }
+
+    #[test]
+    fn a_reminder_counts_the_calls_since_the_list_was_written_or_shown() {
+        let probe = |calls: usize| {
+            let calls: Vec<_> = (0..calls)
+                .map(|id| serde_json::json!({"id": id.to_string(), "name": "x", "arguments": "{}"}))
+                .collect();
+            ChatMessage::assistant(
+                serde_json::json!({"content": "", "tool_calls": calls}).to_string(),
+            )
+        };
+        let mut history = vec![ChatMessage::user("one"), probe(5)];
+        assert_eq!(reminder(&history, &None, 1), None, "no list");
+        history.extend(native_round(
+            &[("pending", "a")],
+            "1 todos tracked (0 done)",
+        ));
+        history.extend([probe(2), ChatMessage::assistant("answer")]);
+        assert_eq!(reminder(&history, &None, 3), None);
+        // One round of two calls and one prompt-mode call: calls, not rounds.
+        history.push(ChatMessage::assistant(format!(
+            "<tool_call>\n{}\n</tool_call>",
+            serde_json::json!({"name": "x", "arguments": {}})
+        )));
+        history.push(ChatMessage::user("[Tool results]\nok"));
+        let note = reminder(&history, &None, 3).unwrap();
+        let list = TodoList::from_entries(&entries(&[("pending", "a")]));
+        assert!(note.starts_with(&list.note), "{note}");
+        assert!(note[list.note.len()..].contains('3'), "{note}");
+        assert_eq!(reminder(&history, &None, 0), None, "switched off");
+
+        // Once shown, the count starts over.
+        history.push(ChatMessage::user("two"));
+        let at = history.len() - 1;
+        let mut injected = None;
+        crate::agent::turn::put_in_front_of_user_message(
+            &mut history,
+            &mut injected,
+            at,
+            note,
+            Vec::new(),
+        );
+        history.push(probe(2));
+        assert_eq!(reminder(&history, &injected, 3), None);
+        history.push(probe(1));
+        assert!(reminder(&history, &injected, 3).is_some());
+
+        history.extend(native_round(
+            &[("completed", "a")],
+            "1 todos tracked (1 done)",
+        ));
+        history.push(probe(9));
+        assert_eq!(reminder(&history, &injected, 3), None, "all done");
     }
 
     #[test]

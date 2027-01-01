@@ -31,9 +31,9 @@
   newest one the context shows, as a call or as a note. They differ: the list
   is put back. Where a list was read is part of the comparison: a removed
   call is not stood in for by an older note with the same items, which the
-  model does not take for the current state. So a note is sent once, a later `TodoWrite` call ends it, and a
-  deleted turn that carried the note makes it owed again with no state to
-  keep in step.
+  model does not take for the current state. So a note is sent once, a later
+  `TodoWrite` call ends it, and a deleted turn that carried the note makes it
+  owed again with no state to keep in step.
 - **R6 — A finished list is dropped.** A list with no open item is not carried,
   unless an older note still in the context claims open items: then the
   finished (or emptied) list is told once over it.
@@ -52,6 +52,15 @@
   in that request; the note tells the model that statuses may be behind its
   last report.
 
+- **R10 — A list left behind is asked for.** Once `[todo_list] remind_after`
+  tool calls (default 10, `0` never; calls, not turns or rounds) have run
+  since an open list was last written or shown, the next user message carries
+  the list and a request to update it (owner decision 2027-01-01: a live
+  session made 126 calls without an update while the plan panel stood still).
+  No request is added and nothing is said inside a running turn. The count is
+  taken from the rows in the context, not kept: it starts over from a list
+  the reminder, a trim or `/shake` put there.
+
 ## Known gaps
 
 - A channel conversation or a non-ACP RPC chat restored after a daemon restart
@@ -59,6 +68,12 @@
 - Outside the gateway, or with a session backend that keeps no tool rows, a
   rewritten transcript falls back to the newest list the rest of the context
   shows. One that had been removed before is not recovered.
+
+- Tool rounds that left the context are not counted, so after a trim,
+  `/shake` or a restart the reminder comes later than `remind_after` calls
+  after the last `TodoWrite`. The note put back then asks for the same
+  comparison.
+- A reminder is a request to the model. It may still not update the list.
 
 ## Where upstream conflicts
 

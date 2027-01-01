@@ -10096,6 +10096,21 @@ async fn process_channel_message_body(
             .pending_note = Some(note);
     }
 
+    // The transcript list above is the same one; only one of the two is sent.
+    if channel_injected_memory_preamble
+        .as_ref()
+        .is_none_or(|memory| memory.pending_note.is_none())
+        && let Some(note) = zeroclaw_runtime::agent::todo_carry::reminder(
+            &history,
+            &channel_injected_memory_preamble,
+            ctx.prompt_config.todo_list.remind_after,
+        )
+    {
+        channel_injected_memory_preamble
+            .get_or_insert_with(Default::default)
+            .pending_note = Some(note);
+    }
+
     // Kept so a post-loop trim resync can restore the current turn to this
     // clean content before persisting; the durable transcript must never
     // carry the volatile preamble (see the resync call below).

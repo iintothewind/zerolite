@@ -647,6 +647,65 @@ async fn a_turn_on_another_route_keeps_the_todo_list() {
     assert!(!h.transcript().iter().any(|m| m.content.contains("ship it")));
 }
 
+/// Ten tool calls after the list was written, the next message asks for the
+/// update (`todo_list.remind_after`), and the one after it does not.
+#[tokio::test]
+async fn a_todo_list_left_behind_is_asked_for_with_the_next_message() {
+    let h = Harness::plain();
+    h.turn("first").await;
+    let key = h.history_key();
+    let route = super::live_context_stamp(&super::ChannelRouteSelection {
+        model_provider: h.ctx.model_provider_ref.to_string(),
+        model: h.ctx.model.to_string(),
+        automatic: true,
+        api_key: None,
+    });
+    let mut sent = (*h.ctx.live_contexts.snapshot_at(&key, &route).unwrap()).clone();
+    let round = |id: usize, name: &str, arguments: &str, output: &str| {
+        [
+            ChatMessage::assistant(
+                serde_json::json!({"content": "", "tool_calls": [
+                    {"id": id.to_string(), "name": name, "arguments": arguments}
+                ]})
+                .to_string(),
+            ),
+            ChatMessage::tool(
+                serde_json::json!({"tool_call_id": id.to_string(), "content": output}).to_string(),
+            ),
+        ]
+    };
+    let list = r#"{"todos":[{"content":"ship it","status":"in_progress"}]}"#;
+    let mut rows = round(0, "TodoWrite", list, "1 todos tracked (0 done)").to_vec();
+    rows.extend((1..=10).flat_map(|id| round(id, "probe", "{}", "ok")));
+    let reply = sent.rows.len() - 1;
+    sent.rows.splice(
+        reply..reply,
+        rows.into_iter().map(|sent| super::live_context::LiveRow {
+            sent,
+            transcript: Vec::new(),
+        }),
+    );
+    h.ctx.live_contexts.store_snapshot(&key, &route, sent);
+    h.turn("second").await;
+    h.turn("third").await;
+
+    let second = h.request(1);
+    let asked = &second.last().unwrap().content;
+    assert!(
+        asked.contains("10 tool calls have run") && asked.contains("- [in_progress] ship it\n"),
+        "{asked}"
+    );
+    assert_extends(2, &second, &h.request(2));
+    assert!(
+        !h.request(2)
+            .last()
+            .unwrap()
+            .content
+            .contains("tool calls have run")
+    );
+    assert_transcript_is_clean(&h.transcript());
+}
+
 /// A trim inside a turn drops the oldest turns. The request after it repeats
 /// the trimmed one, and the transcript the trim wrote back is clean.
 #[tokio::test]
