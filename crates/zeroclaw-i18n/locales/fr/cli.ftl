@@ -1170,7 +1170,8 @@ history-shake-note = [the operator removed the tool calls and tool results above
 history-shake-note-recoverable = [the operator removed the tool calls and tool results above from this conversation's context to save space. No turn was removed. Your answers in them came from real tool runs and stand; the tool output is gone. When a request needs a tool, run it: do not answer from the pattern of your earlier answers. What was removed is archived, not lost: find it with session_search, then read around a hit with sessions_history (around_message_id, include_tools)]
 # Model-facing: opens the todo list put back in front of a user message after
 # the TodoWrite call that held it was removed from the context.
-todo-carry-note = Your current todo list. The TodoWrite call that set it was removed from the context to save space; the list itself still stands. Its statuses may be behind your last report: compare them first, and if they are, send the complete corrected list with TodoWrite before you go on.
+todo-carry-note = Your current todo list. The TodoWrite call that set it may no longer be in the context; the list itself still stands. Its statuses may be behind your last report: compare them first, and if they are, send the complete corrected list with TodoWrite before you go on.
+todo-remind-note = { $calls } tool calls have run since this todo list was last set or shown to you, and it was not updated. If its statuses are behind, send the complete corrected list with TodoWrite first, then go on with the message below.
 history-trim-reason-budget = context token budget exceeded
 history-trim-reason-recovery = récupération après dépassement de la fenêtre de contexte
 history-trim-floor-exceeds-budget = system prompt and tool definitions ({$floor} tokens) alone meet or exceed the context budget ({$budget} tokens); raise [runtime_profiles.<name>] max_context_tokens or reduce the tool surface by disabling unused integrations

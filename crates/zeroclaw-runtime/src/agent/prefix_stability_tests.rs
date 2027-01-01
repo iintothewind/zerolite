@@ -1885,3 +1885,61 @@ async fn an_older_note_with_the_same_list_does_not_stand_in_for_a_shaken_call() 
     fx.agent.turn("and now").await.unwrap();
     assert_eq!(last_user_message(&fx.requests), "and now");
 }
+
+/// Seen live: 126 tool calls after the last `TodoWrite`. The next message
+/// asks for the update, once per `remind_after` calls, and a list the model
+/// updates is not asked for.
+#[tokio::test]
+async fn a_todo_list_left_behind_is_asked_for_with_the_next_message() {
+    for streamed in [false, true] {
+        let mut fx = todo_fixture(
+            vec![
+                todo_call("t1", OPEN_ITEMS),
+                tool_call("c1"),
+                text("one"),
+                tool_call("c2"),
+                text("two"),
+                text("three"),
+                text("four"),
+                tool_call("c3"),
+                tool_call("c4"),
+                todo_call("t2", OPEN_ITEMS),
+                text("five"),
+                text("six"),
+            ],
+            Default::default(),
+        );
+        fx.agent.todo_remind_after = 2;
+        let ask = async |fx: &mut Fixture, message: &str| {
+            if streamed {
+                let (events, mut sink) = tokio::sync::mpsc::channel(256);
+                let drain =
+                    zeroclaw_spawn::spawn!(async move { while sink.recv().await.is_some() {} });
+                fx.agent
+                    .turn_streamed(message, events, None)
+                    .await
+                    .map_err(|error| format!("{error:?}"))
+                    .unwrap();
+                drain.await.unwrap();
+            } else {
+                fx.agent.turn(message).await.unwrap();
+            }
+            last_user_message(&fx.requests)
+        };
+        ask(&mut fx, "start").await;
+        assert_eq!(ask(&mut fx, "one call so far").await, "one call so far");
+        let asked = ask(&mut fx, "two calls").await;
+        assert!(asked.starts_with(&todo_note(OPEN_ITEMS)), "{asked}");
+        assert!(asked.contains("2 tool calls have run"), "{asked}");
+        assert!(asked.ends_with("two calls"), "{asked}");
+        let told = fx.requests.lock().last().unwrap().clone();
+        assert_eq!(ask(&mut fx, "asked once").await, "asked once");
+        assert_extends(&told, fx.requests.lock().last().unwrap());
+        ask(&mut fx, "work and update").await;
+        assert_eq!(ask(&mut fx, "up to date").await, "up to date");
+        assert!(!fx.agent.history.iter().any(|message| matches!(
+            message,
+            ConversationMessage::Chat(chat) if chat.content.contains("<todo_list>")
+        )));
+    }
+}

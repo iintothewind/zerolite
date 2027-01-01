@@ -3050,6 +3050,15 @@ pub async fn run_with_capability_source(
                     format!("{context}{effective_input}")
                 };
 
+                if let Some(note) = super::todo_carry::reminder(
+                    &history,
+                    &interactive_memory,
+                    config.todo_list.remind_after,
+                ) {
+                    interactive_memory
+                        .get_or_insert_with(MemoryPreamble::default)
+                        .pending_note = Some(note);
+                }
                 history.push(ChatMessage::user(&enriched));
                 let execution_tree_budget = ExecutionTreeBudget::current()
                     .map(|budget| budget.child())

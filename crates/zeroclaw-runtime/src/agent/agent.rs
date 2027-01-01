@@ -706,6 +706,8 @@ pub struct Agent {
     /// The conversation's newest todo list, kept because a trim or a
     /// `/shake` removes the `TodoWrite` call that holds it. In memory only.
     todo: Option<crate::agent::todo_carry::TodoList>,
+    /// `todo_list.remind_after`.
+    todo_remind_after: u32,
     tool_search: Option<Arc<crate::tools::ToolSearchTool>>,
     /// The principal whose private memory plane `memory` is pinned to, set by
     /// `route_memory_to_principal` at session construction. `None` = the
@@ -936,6 +938,7 @@ pub struct AgentBuilder {
     memory_inject_cfg: Option<crate::agent::memory_inject::MemoryInjectConfig>,
     config: Option<zeroclaw_config::schema::AliasedAgentConfig>,
     context_limits_resolver: Option<ContextLimitsResolver>,
+    todo_remind_after: u32,
     multimodal_config: Option<zeroclaw_config::schema::MultimodalConfig>,
     model_name: Option<String>,
     model_provider_name: Option<String>,
@@ -998,6 +1001,7 @@ impl AgentBuilder {
             memory_inject_cfg: None,
             config: None,
             context_limits_resolver: None,
+            todo_remind_after: zeroclaw_config::schema::TodoListConfig::default().remind_after,
             multimodal_config: None,
             model_name: None,
             model_provider_name: None,
@@ -1096,6 +1100,11 @@ impl AgentBuilder {
 
     pub fn config(mut self, config: zeroclaw_config::schema::AliasedAgentConfig) -> Self {
         self.config = Some(config);
+        self
+    }
+
+    fn todo_remind_after(mut self, calls: u32) -> Self {
+        self.todo_remind_after = calls;
         self
     }
 
@@ -1512,6 +1521,7 @@ impl AgentBuilder {
             memory_overlay: crate::agent::memory_overlay::MemoryOverlay::default(),
             shake_note_pending: false,
             todo: None,
+            todo_remind_after: self.todo_remind_after,
             tool_search: None,
             memory_principal: None,
             mcp_pinned: self.mcp_pinned,
@@ -2647,13 +2657,22 @@ impl Agent {
     }
 
     /// Hand the loop what it owes this turn's user message, if anything: the
-    /// todo list when the context no longer shows it, then the `/shake` note.
-    fn offer_notes(&mut self, memory: &mut Option<super::turn::MemoryPreamble>) {
+    /// todo list when the context no longer shows it, or a reminder to update
+    /// it, then the `/shake` note. `loop_history` is the turn's request up to
+    /// its own message.
+    fn offer_notes(
+        &mut self,
+        loop_history: &[ChatMessage],
+        memory: &mut Option<super::turn::MemoryPreamble>,
+    ) {
         self.note_todo_call();
         let visible = crate::agent::todo_carry::latest(&self.history, &self.memory_overlay);
         let mut note = crate::agent::todo_carry::owed(self.todo.as_ref(), visible.as_ref())
-            .unwrap_or_default()
-            .to_string();
+            .map(str::to_string)
+            .or_else(|| {
+                crate::agent::todo_carry::reminder(loop_history, memory, self.todo_remind_after)
+            })
+            .unwrap_or_default();
         if self.shake_note_pending {
             note.push_str(&crate::agent::history_trim::shake_note_text());
         }
@@ -4598,6 +4617,7 @@ impl Agent {
                     .unwrap_or_else(|| agent_cfg.clone()),
             )
             .context_limits_resolver(context_limits_resolver)
+            .todo_remind_after(config.todo_list.remind_after)
             .multimodal_config(config.multimodal.clone())
             .agent_alias(agent_alias.to_string())
             .model_name(model_name)
@@ -5583,7 +5603,7 @@ impl Agent {
         // owner-tracked state (the conversion preserves the crumb position).
         let mut loop_history_crumb_present = self.history_has_trim_breadcrumb;
         let mut loop_injected_memory_preamble: Option<super::turn::MemoryPreamble> = carried_memory;
-        self.offer_notes(&mut loop_injected_memory_preamble);
+        self.offer_notes(&loop_history, &mut loop_injected_memory_preamble);
         let mut loop_new_messages: Vec<ChatMessage> = provider_messages[split_idx..].to_vec();
         let knobs = crate::agent::loop_::LoopKnobs {
             dedup_enabled: false,
@@ -6268,7 +6288,7 @@ impl Agent {
         // owner-tracked state (the conversion preserves the crumb position).
         let mut loop_history_crumb_present = self.history_has_trim_breadcrumb;
         let mut loop_injected_memory_preamble: Option<super::turn::MemoryPreamble> = carried_memory;
-        self.offer_notes(&mut loop_injected_memory_preamble);
+        self.offer_notes(&loop_history, &mut loop_injected_memory_preamble);
         let user_msg_for_loop: Vec<ChatMessage> = provider_messages[split_idx..].to_vec();
         // Track total canonical ChatMessage length so prefix detection is not
         // confused by `sync_pending` which always grows `loop_history` via the

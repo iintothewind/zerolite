@@ -342,6 +342,12 @@ pub struct Config {
     #[group = "Agent"]
     pub conversation_context: ConversationContextConfig,
 
+    /// The agent's `TodoWrite` list (`[todo_list]`).
+    #[serde(default)]
+    #[nested]
+    #[group = "Agent"]
+    pub todo_list: TodoListConfig,
+
     /// Skills loading and community repository behavior (`[skills]`).
     #[serde(default)]
     #[nested]
@@ -7412,6 +7418,34 @@ impl Default for ConversationContextConfig {
         Self {
             idle_hours: default_conversation_context_idle_hours(),
             max_mb: default_conversation_context_max_mb(),
+        }
+    }
+}
+
+/// The agent's `TodoWrite` list (`[todo_list]` section).
+///
+/// The list itself always stays in the model's context. This section says
+/// when the model is reminded to bring its statuses up to date.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "todo_list"]
+pub struct TodoListConfig {
+    /// Remind the model to update a list with open items once this many tool
+    /// calls (not turns) have run since the list was last written or shown
+    /// to it. The reminder goes with the next user message and makes no
+    /// request of its own. `0` never reminds. Default: 10.
+    #[serde(default = "default_todo_list_remind_after")]
+    pub remind_after: u32,
+}
+
+fn default_todo_list_remind_after() -> u32 {
+    10
+}
+
+impl Default for TodoListConfig {
+    fn default() -> Self {
+        Self {
+            remind_after: default_todo_list_remind_after(),
         }
     }
 }
@@ -22859,6 +22893,7 @@ impl Default for Config {
             eval: crate::scattered_types::EvalHarnessConfig::default(),
             pacing: PacingConfig::default(),
             conversation_context: ConversationContextConfig::default(),
+            todo_list: TodoListConfig::default(),
             skills: SkillsConfig::default(),
             pipeline: PipelineConfig::default(),
             heartbeat: HeartbeatConfig::default(),
@@ -37076,6 +37111,7 @@ auto_save = true
             proxy: ProxyConfig::default(),
             pacing: PacingConfig::default(),
             conversation_context: ConversationContextConfig::default(),
+            todo_list: TodoListConfig::default(),
             cost: CostConfig::default(),
             peripherals: PeripheralsConfig::default(),
             delegate: DelegateToolConfig::default(),
@@ -38531,6 +38567,7 @@ default_temperature = 0.7
             proxy: ProxyConfig::default(),
             pacing: PacingConfig::default(),
             conversation_context: ConversationContextConfig::default(),
+            todo_list: TodoListConfig::default(),
             cost: CostConfig::default(),
             peripherals: PeripheralsConfig::default(),
             delegate: DelegateToolConfig::default(),
