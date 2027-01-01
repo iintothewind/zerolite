@@ -1655,6 +1655,9 @@ impl AcpServer {
         // synthetic marker counts as a real turn.
         agent.set_history_has_trim_breadcrumb(data.trim_breadcrumb);
         let restore_trim_event = agent.seed_conversation_history_with_event(seed_messages);
+        if let Some(store) = self.store.as_ref() {
+            agent.restore_todo(&store.get_plan(&session_id).unwrap_or_default());
+        }
         if restore_trim_event.is_some() {
             // Seed-time trim only fires when the restored history exceeded
             // the structured cap, so it dropped rows, not just relabeled
@@ -1979,6 +1982,9 @@ impl AcpServer {
         // seeding: seed-time trim reads the flag.
         agent.set_history_has_trim_breadcrumb(data.trim_breadcrumb);
         let restore_trim_event = agent.seed_conversation_history_with_event(seed_messages);
+        if let Some(store) = self.store.as_ref() {
+            agent.restore_todo(&store.get_plan(&session_id).unwrap_or_default());
+        }
         if restore_trim_event.is_some() {
             // See the matching `session/load` comment above: seed-time trim
             // must be persisted back the same way the terminal path does, or

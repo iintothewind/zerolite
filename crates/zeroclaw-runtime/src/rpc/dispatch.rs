@@ -5801,6 +5801,7 @@ impl RpcDispatcher {
                                 })
                                 .await
                                 .unwrap_or_default();
+                                agent.restore_todo(&plan);
                             }
                         }
                         Ok(Ok(AcpSessionNewLoad::Created)) => {}
@@ -6867,6 +6868,7 @@ impl RpcDispatcher {
         let durable_owner = data.principal_id.clone();
         self.ctx.sessions.wait_test_rehydrate_seed_pause().await;
         let seed_event = agent.seed_conversation_history_with_event(provider_history);
+        agent.restore_todo(&plan);
         self.ctx.sessions.resume_context(sid, &mut agent);
         if let Err(error) = self
             .persist_seed_trim_before_notice(
@@ -40289,9 +40291,11 @@ mod tests {
             ]
         );
         assert_eq!(conversation[2].0, "user");
+        let todo = crate::agent::todo_carry::TodoList::from_entries(&plan).note;
         assert_eq!(
-            conversation[2].1, "what color?",
-            "the runtime must not wrap a user turn in a wall-clock envelope"
+            conversation[2].1,
+            format!("{todo}what color?"),
+            "the restored todo list, and no wall-clock envelope"
         );
     }
 

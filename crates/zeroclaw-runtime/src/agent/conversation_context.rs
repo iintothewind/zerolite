@@ -64,6 +64,8 @@ pub struct ConversationSnapshot {
     pub(crate) loaded_tools: Vec<String>,
     /// Whether a `/shake` note is still owed to the next user message.
     pub(crate) shake_note_pending: bool,
+    /// The conversation's todo list, which `history` may no longer show.
+    pub(crate) todo: Option<crate::agent::todo_carry::TodoList>,
 }
 
 /// What a surface keeps for a conversation: its size is what the registry
@@ -114,7 +116,8 @@ impl ConversationSnapshot {
             .map(|message| message.content.len())
             .sum();
         let tools: usize = self.loaded_tools.iter().map(String::len).sum();
-        history + memory + tools
+        let todo = self.todo.as_ref().map_or(0, |list| list.note.len());
+        history + memory + tools + todo
     }
 
     /// Number of messages in the snapshot's history.
@@ -318,6 +321,7 @@ mod tests {
             context_anchor: None,
             loaded_tools: Vec::new(),
             shake_note_pending: false,
+            todo: None,
         }
     }
 

@@ -1597,3 +1597,291 @@ async fn requests_after_a_trim_inside_a_turn_extend_it() {
 async fn requests_after_a_trim_inside_a_streamed_turn_extend_it() {
     requests_after_a_trim_inside_a_turn(Tools::Wire, true).await;
 }
+
+// ── The todo list stays in the context (`docs/design/todo-carry.md`) ─────
+
+fn todo_list(items: &[(&str, &str)]) -> Vec<zeroclaw_api::plan::PlanEntry> {
+    crate::tools::todo_write::parse_entries(&todo_arguments(items)).unwrap()
+}
+
+fn todo_arguments(items: &[(&str, &str)]) -> serde_json::Value {
+    serde_json::json!({
+        "todos": items
+            .iter()
+            .map(|(status, content)| serde_json::json!({"status": status, "content": content}))
+            .collect::<Vec<_>>()
+    })
+}
+
+fn todo_note(items: &[(&str, &str)]) -> String {
+    crate::agent::todo_carry::TodoList::from_entries(&todo_list(items)).note
+}
+
+fn todo_call(id: &str, items: &[(&str, &str)]) -> zeroclaw_providers::ChatResponse {
+    let mut response = tool_call(id);
+    response.tool_calls[0].name = "TodoWrite".into();
+    response.tool_calls[0].arguments = todo_arguments(items).to_string();
+    response
+}
+
+/// [`fixture_with`], without memory, whose agent also has `TodoWrite`.
+fn todo_fixture(
+    responses: Vec<zeroclaw_providers::ChatResponse>,
+    resolved: zeroclaw_config::schema::ResolvedRuntime,
+) -> Fixture {
+    let mut fx = fixture_with(
+        Arc::new(KeywordMemory::default()),
+        responses,
+        Tools::Native,
+        resolved,
+    );
+    fx.agent.tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
+        Box::new(ProbeTool),
+        Box::new(crate::tools::TodoWriteTool::new()),
+    ]);
+    fx
+}
+
+fn last_user_message(requests: &Requests) -> String {
+    let requests = requests.lock();
+    let request = requests.last().unwrap();
+    let asked = request.iter().rev().find(|m| m.role == "user").unwrap();
+    asked.content.clone()
+}
+
+const OPEN_ITEMS: &[(&str, &str)] = &[("completed", "read"), ("in_progress", "fix")];
+const DONE_ITEMS: &[(&str, &str)] = &[("completed", "read"), ("completed", "fix")];
+
+/// A `/shake` takes the `TodoWrite` call; the next message brings the list
+/// back, once, and every request after that repeats it where it is.
+#[tokio::test]
+async fn a_shaken_todo_list_comes_back_with_the_next_message_and_stays() {
+    let shake = crate::agent::history_trim::shake_note_text();
+    let note = todo_note(OPEN_ITEMS);
+    let mut fx = todo_fixture(
+        vec![todo_call("t1", OPEN_ITEMS), text("one")],
+        Default::default(),
+    );
+    fx.agent.turn("start").await.unwrap();
+    fx.agent.turn("still there").await.unwrap();
+    assert_eq!(last_user_message(&fx.requests), "still there");
+
+    fx.agent.shake_history();
+    fx.agent.turn("go on").await.unwrap();
+    assert_eq!(
+        last_user_message(&fx.requests),
+        format!("{note}{shake}go on")
+    );
+    assert!(!fx.agent.shake_note_pending());
+
+    fx.agent.turn("and on").await.unwrap();
+    assert_eq!(last_user_message(&fx.requests), "and on");
+    let requests = fx.requests.lock();
+    let [.., told, next] = requests.as_slice() else {
+        panic!("two requests expected");
+    };
+    assert_extends(told, next);
+    drop(requests);
+    assert!(!fx.agent.history.iter().any(|message| matches!(
+        message,
+        ConversationMessage::Chat(chat) if chat.content.contains(note.trim_end())
+    )));
+}
+
+/// A finished list is not brought back, except over a note that still says
+/// items are open.
+#[tokio::test]
+async fn a_finished_todo_list_is_told_only_over_an_older_note() {
+    let mut fx = todo_fixture(
+        vec![todo_call("t1", DONE_ITEMS), text("one")],
+        Default::default(),
+    );
+    fx.agent.turn("start").await.unwrap();
+    fx.agent.shake_history();
+    fx.agent.turn("go on").await.unwrap();
+    assert!(!last_user_message(&fx.requests).contains("<todo_list>"));
+
+    let mut fx = todo_fixture(
+        vec![
+            todo_call("t1", OPEN_ITEMS),
+            text("one"),
+            todo_call("t2", DONE_ITEMS),
+            text("two"),
+        ],
+        Default::default(),
+    );
+    fx.agent.turn("start").await.unwrap();
+    fx.agent.shake_history();
+    fx.agent.turn("finish it").await.unwrap();
+    fx.agent.shake_history();
+    // A second shake finds only the older note: it must not take its place.
+    fx.agent.shake_history();
+    fx.agent.turn("what is left").await.unwrap();
+    assert!(last_user_message(&fx.requests).starts_with(&todo_note(DONE_ITEMS)));
+    fx.agent.turn("thanks").await.unwrap();
+    assert_eq!(last_user_message(&fx.requests), "thanks");
+}
+
+/// The loop's own trim takes the call in the middle of a turn: the request
+/// that follows already has the list, in front of that turn's message.
+#[tokio::test]
+async fn a_trim_inside_the_loop_keeps_the_todo_list_in_the_very_next_request() {
+    const WINDOW: usize = 40_000;
+    let mut resolved = zeroclaw_config::schema::ResolvedRuntime {
+        model_context_window: WINDOW,
+        ..Default::default()
+    };
+    resolved.context.trim_threshold_percent = 100;
+    let padding = "x".repeat(20_000);
+    let mut fx = todo_fixture(
+        vec![
+            todo_call("t1", OPEN_ITEMS),
+            text(&format!("one {padding}")),
+            text(&format!("two {padding}")),
+            text(&format!("three {padding}")),
+        ],
+        resolved,
+    );
+    for message in ["first", "second", "third"] {
+        fx.agent.turn(message).await.unwrap();
+    }
+    assert!(!fx.agent.history_has_trim_breadcrumb);
+    let before = crate::agent::history::estimate_history_tokens(
+        &fx.agent
+            .tool_dispatcher
+            .to_provider_messages(&fx.agent.history),
+    );
+    let reply = "y".repeat(4 * (WINDOW + 3_000 - before));
+    fx.agent.model_provider = Box::new(RecordingProvider {
+        responses: PlMutex::new(vec![
+            zeroclaw_providers::ChatResponse {
+                text: Some(reply),
+                ..tool_call("overflow")
+            },
+            text("four"),
+        ]),
+        requests: fx.requests.clone(),
+        request_tools: Arc::default(),
+        wire: false,
+    });
+    fx.agent.turn("overflows").await.unwrap();
+    assert!(fx.agent.history_has_trim_breadcrumb, "the loop trimmed");
+
+    let expected = format!("{}overflows", todo_note(OPEN_ITEMS));
+    let trimmed = fx.requests.lock().last().unwrap().clone();
+    assert!(
+        !trimmed.iter().any(|m| m.content.contains("\"t1\"")),
+        "the TodoWrite call is gone"
+    );
+    assert_eq!(
+        trimmed.iter().filter(|m| m.content == expected).count(),
+        1,
+        "the list is in front of the running turn's message"
+    );
+
+    fx.agent.turn("and now").await.unwrap();
+    assert_eq!(last_user_message(&fx.requests), "and now");
+    assert_extends(&trimmed, fx.requests.lock().last().unwrap());
+}
+
+/// The list is the conversation's: the next agent has it, and so does one
+/// whose history came from a store that kept the list beside it.
+#[tokio::test]
+async fn a_todo_list_outlives_the_agent_and_a_restart() {
+    let note = todo_note(OPEN_ITEMS);
+    let mut fx = todo_fixture(
+        vec![todo_call("t1", OPEN_ITEMS), text("one")],
+        Default::default(),
+    );
+    fx.agent.turn("start").await.unwrap();
+    fx.agent.shake_history();
+
+    let mut next = todo_fixture(vec![], Default::default());
+    next.agent
+        .resume_conversation(&fx.agent.conversation_snapshot());
+    next.agent.turn("go on").await.unwrap();
+    assert!(last_user_message(&next.requests).starts_with(&note));
+
+    let mut restarted = todo_fixture(vec![], Default::default());
+    restarted.agent.seed_history(&stored_rows(&fx.agent));
+    restarted.agent.restore_todo(&todo_list(OPEN_ITEMS));
+    restarted.agent.turn("go on").await.unwrap();
+    assert_eq!(
+        last_user_message(&restarted.requests),
+        format!("{note}go on")
+    );
+}
+
+/// A deleted turn takes the note it carried along: the list is owed again.
+/// A list that turn itself wrote goes with it.
+#[tokio::test]
+async fn a_deleted_turn_gives_back_the_todo_list_it_carried() {
+    let note = todo_note(OPEN_ITEMS);
+    let mut fx = todo_fixture(
+        vec![
+            todo_call("t1", OPEN_ITEMS),
+            text("one"),
+            text("two"),
+            text("three"),
+            todo_call("t2", &[("pending", "other")]),
+            text("four"),
+        ],
+        Default::default(),
+    );
+    fx.agent.turn("start").await.unwrap();
+    fx.agent.shake_history();
+    fx.agent.turn("carried").await.unwrap();
+
+    let mut transcript = stored_rows(&fx.agent);
+    transcript.truncate(transcript.len() - 2);
+    fx.agent
+        .keep_history_shared_with(&transcript, false)
+        .unwrap();
+    fx.agent.turn("again").await.unwrap();
+    assert!(last_user_message(&fx.requests).starts_with(&note));
+
+    fx.agent.turn("change the list").await.unwrap();
+    let mut transcript = stored_rows(&fx.agent);
+    transcript.truncate(transcript.len() - 2);
+    fx.agent
+        .keep_history_shared_with(&transcript, false)
+        .unwrap();
+    fx.agent.turn("and now").await.unwrap();
+    assert_eq!(
+        last_user_message(&fx.requests),
+        "and now",
+        "the note in front of \"again\" shows the list"
+    );
+}
+
+/// Seen live: a turn that carried the list stays, the next ones are deleted
+/// and asked again, and the call they make writes the very same list. Once
+/// that call is shaken the old note does not stand in for it.
+#[tokio::test]
+async fn an_older_note_with_the_same_list_does_not_stand_in_for_a_shaken_call() {
+    let note = todo_note(OPEN_ITEMS);
+    let mut fx = todo_fixture(
+        vec![
+            todo_call("t1", OPEN_ITEMS),
+            text("one"),
+            text("two"),
+            todo_call("t2", OPEN_ITEMS),
+            text("three"),
+        ],
+        Default::default(),
+    );
+    fx.agent.turn("start").await.unwrap();
+    fx.agent.shake_history();
+    fx.agent.turn("carried").await.unwrap();
+    assert!(last_user_message(&fx.requests).starts_with(&note));
+    fx.agent.turn("write it again").await.unwrap();
+    fx.agent.shake_history();
+    fx.agent.turn("list it").await.unwrap();
+    assert!(
+        last_user_message(&fx.requests).starts_with(&note),
+        "{}",
+        last_user_message(&fx.requests)
+    );
+    fx.agent.turn("and now").await.unwrap();
+    assert_eq!(last_user_message(&fx.requests), "and now");
+}

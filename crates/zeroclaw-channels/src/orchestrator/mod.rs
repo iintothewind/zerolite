@@ -10085,6 +10085,16 @@ async fn process_channel_message_body(
     // ZeroLite: seeded with the preambles the conversation's earlier turns
     // were sent with, so the loop follows them and recalls nothing twice.
     let mut channel_injected_memory_preamble = turn_rows.memory.clone();
+    // On another route the request starts from the transcript, which never
+    // held a carried todo list and may not hold the call that wrote it.
+    if kept_context.is_none()
+        && let Some(last_sent) = ctx.live_contexts.latest_snapshot(&history_key)
+        && let Some(note) = live_context::todo_note_lost(&last_sent, &known_prefix, &turn_rows)
+    {
+        channel_injected_memory_preamble
+            .get_or_insert_with(Default::default)
+            .pending_note = Some(note);
+    }
 
     // Kept so a post-loop trim resync can restore the current turn to this
     // clean content before persisting; the durable transcript must never

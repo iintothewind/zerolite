@@ -105,6 +105,7 @@ pub(crate) async fn try_recover_context_overflow(
                 zeroclaw_api::agent::TokenCountSource::Estimated,
             )
         };
+        let todo = crate::agent::todo_carry::latest_in_loop(history, injected_memory_preamble);
         let owned = std::mem::take(history);
         // The synthetic crumb is not a turn: it must not consume a keep-N
         // slot nor be dropped by the cascade.
@@ -154,6 +155,11 @@ pub(crate) async fn try_recover_context_overflow(
         *history = recovered_history;
         super::realign_memory_rows(injected_memory_preamble, history);
         if trimmed && !exceeds_budget {
+            crate::agent::todo_carry::keep_in_loop(
+                todo.as_ref(),
+                injected_memory_preamble,
+                history,
+            );
             // Priced after the breadcrumb lands: the retry carries it, and the
             // tool definitions, through the same conservative margin.
             let tokens_after =

@@ -284,6 +284,23 @@ fn resume(live: &LiveContext, transcript: &[ChatMessage]) -> Option<TurnRows> {
     })
 }
 
+/// The todo list the conversation was `last_sent` and a turn built from the
+/// transcript alone no longer shows, as the note its message owes. `None`
+/// when what was sent is not this transcript's conversation.
+pub(super) fn todo_note_lost(
+    last_sent: &LiveContext,
+    transcript: &[ChatMessage],
+    turn: &TurnRows,
+) -> Option<String> {
+    resume(last_sent, transcript)?;
+    let sent = |rows: &[LiveRow]| rows.iter().map(|row| row.sent.clone()).collect::<Vec<_>>();
+    zeroclaw_runtime::agent::todo_carry::note_lost_between(
+        &sent(&last_sent.rows),
+        last_sent.memory.clone(),
+        &sent(&turn.rows),
+    )
+}
+
 /// A turn's request rows matched against the history its tool loop left.
 pub(super) struct Settled {
     /// One per row of the history after its system rows, as far as the

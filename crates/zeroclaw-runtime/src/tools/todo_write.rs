@@ -21,6 +21,11 @@ impl Default for TodoWriteTool {
     }
 }
 
+/// Whether a tool result is the one a successful call gets.
+pub(crate) fn is_tracked_output(output: &str) -> bool {
+    output.contains(" todos tracked (")
+}
+
 pub fn parse_entries(args: &Value) -> anyhow::Result<Vec<PlanEntry>> {
     let todos = args
         .get("todos")

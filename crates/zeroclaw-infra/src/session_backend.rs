@@ -423,6 +423,18 @@ pub trait SessionBackend: Send + Sync {
         None
     }
 
+    /// The arguments of the session's newest `limit` calls of `tool_name`,
+    /// newest first. The default, for a backend that keeps no tool rows, is
+    /// none.
+    fn recent_tool_calls(
+        &self,
+        _session_key: &str,
+        _tool_name: &str,
+        _limit: usize,
+    ) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The rows of the newest `turns` turns with `turn < before_turn` (every
     /// turn when `before_turn` is `None`), in id order. `tool_result` content
     /// is replaced by "" unless `include_tool_output`. The default returns

@@ -95,6 +95,8 @@ case.
   removed: dropping one would break that mapping, so prompt-mode tool
   rounds (`native_tools = false`, carried as `[Tool results]` chat
   messages) are left in place.
+  An open `TodoWrite` list among the removed rounds is put back in front of
+  a user message, after a shake and after a trim alike (`todo-carry.md`).
 - **R11 — A turn that fills the budget by itself is paused, not sent.**
   When the in-turn guard finds a request over the trim budget and the trim
   has nothing left to remove (only the newest turn remains), the runtime
