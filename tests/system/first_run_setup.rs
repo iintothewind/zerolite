@@ -635,6 +635,23 @@ async fn first_run_without_channels_validates_and_binds_nothing() {
     );
 }
 
+/// Whether the binary under test has Telegram compiled in. Asks the channels
+/// crate, not this package's `channel-telegram` feature: a workspace-wide build
+/// turns the channel on through that crate's own defaults.
+fn telegram_compiled() -> bool {
+    zeroclaw_channels::listing::is_channel_type_compiled("telegram")
+}
+
+/// How `channel list` shows a configured Telegram channel. The default build
+/// compiles no chat channel in and lists it as configured but not compiled.
+fn configured_telegram() -> &'static str {
+    if telegram_compiled() {
+        "✅ Telegram"
+    } else {
+        "🚫 Telegram"
+    }
+}
+
 /// **The real loader.** Everything above reloads in-process through
 /// `migrate_to_current`, which is the parse but not the whole of
 /// `Config::load_or_init()`. Here the actual `zeroclaw` binary is spawned
@@ -659,10 +676,10 @@ async fn first_run_config_loads_through_the_real_binary() {
     let root = run.install_root();
 
     // `channel list` is the surface that disagreed in the motivating failure:
-    // it must mark Telegram configured, not just count something.
+    // it must show Telegram as configured, not just count something.
     let listing = stdout_of(&run_zeroclaw(root, &["channel", "list"]), "channel list");
     assert!(
-        listing.contains("✅ Telegram"),
+        listing.contains(configured_telegram()),
         "the real loader must see the channel the first run configured; got:\n{listing}"
     );
 
@@ -881,8 +898,8 @@ async fn guard_alias_resolution_rejects_a_missing_channel_block() {
 
 /// Guard for [`first_run_config_loads_through_the_real_binary`]: the strings it
 /// matches on must actually discriminate. Remove the channel from the persisted
-/// config and the real binary has to say so — otherwise `✅ Telegram` is just a
-/// substring that happens to be present whatever the config holds.
+/// config and the real binary has to say so — otherwise [`configured_telegram`]
+/// is just a substring that happens to be present whatever the config holds.
 #[tokio::test]
 async fn guard_real_binary_reports_a_channel_that_is_no_longer_configured() {
     let run = FirstRun::quickstart(submission(
@@ -907,12 +924,13 @@ async fn guard_real_binary_reports_a_channel_that_is_no_longer_configured() {
         &run_zeroclaw(run.install_root(), &["channel", "list"]),
         "channel list",
     );
+    // An uncompiled channel has no line of its own once it is unconfigured.
     assert!(
-        listing.contains("❌ Telegram"),
+        !telegram_compiled() || listing.contains("❌ Telegram"),
         "the real binary must report Telegram unconfigured once the block is gone; got:\n{listing}"
     );
     assert!(
-        !listing.contains("✅ Telegram"),
+        !listing.contains(configured_telegram()),
         "the marker the positive test matches on must not survive the block's removal; got:\n{listing}"
     );
 }
