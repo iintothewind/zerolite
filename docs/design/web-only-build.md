@@ -44,9 +44,15 @@
   zerocode and signed-in dashboard chat store their sessions there. The
   gateway's own `/webhook` and SOP webhook routes are not channels and are
   unaffected.
-- **R7 — ACP tests need the feature.** A plain `cargo test --workspace` leaves
-  out the gateway's `acp` tests and the ACP CLI tests. A change to ACP code is
-  tested with `--features channel-acp-server`.
+- **R7 — The release gate tests what ships.** `zeroclaw-channels` turns its
+  chat channels on by its own default features, so the gate runs it apart
+  from the workspace with `--no-default-features`; the commands are in
+  `AGENTS.md`. Code that is not compiled in is therefore not tested for a
+  release and can break unnoticed, for example in an upstream merge. Before a
+  channel or ACP is turned back on, or when its code changes, run its tests
+  with its feature: `-p zeroclaw-channels --features channel-telegram`, or for
+  ACP `-p zeroclaw-gateway --features channel-acp-server` and
+  `-p zeroclaw --features channel-acp-server`.
 
 ## Where upstream conflicts
 

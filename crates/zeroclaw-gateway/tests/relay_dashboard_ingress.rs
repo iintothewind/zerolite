@@ -459,8 +459,9 @@ fn a_relay_browser_cannot_present_a_paired_token() {
         assert_eq!(direct.status, 200, "{}", direct.text);
 
         // A WebSocket upgrade with the token in the subprotocol or the query
-        // is refused before it upgrades. `/acp` upgrades as soon as the token
-        // checks out, so directly the same request gets 101.
+        // is refused before it upgrades. Directly the same token is accepted,
+        // so the refusal is about the relay: `/acp`, where it is compiled in,
+        // upgrades as soon as the token checks out.
         for (target, protocols) in [
             (
                 "/acp".to_string(),
@@ -482,11 +483,14 @@ fn a_relay_browser_cannot_present_a_paired_token() {
             gateway.ingress.deliver(conn).unwrap();
             let relayed = upgrade_status(ours, &upgrade(&target, DASHBOARD_HOST, &protocols)).await;
             assert_eq!(relayed, 401, "{target} {protocols}");
+            let socket = tokio::net::TcpStream::connect(gateway.addr).await.unwrap();
+            let direct = upgrade_status(socket, &upgrade(&target, "127.0.0.1", &protocols)).await;
             if target.starts_with("/acp") {
-                let socket = tokio::net::TcpStream::connect(gateway.addr).await.unwrap();
-                let direct =
-                    upgrade_status(socket, &upgrade(&target, "127.0.0.1", &protocols)).await;
-                assert_eq!(direct, 101, "{target} {protocols}");
+                if cfg!(feature = "channel-acp-server") {
+                    assert_eq!(direct, 101, "{target} {protocols}");
+                }
+            } else {
+                assert_ne!(direct, 401, "{target} {protocols}");
             }
         }
         gateway.stop().await;
