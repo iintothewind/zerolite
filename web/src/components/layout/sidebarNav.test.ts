@@ -18,7 +18,6 @@ const navPaths = [
   "/pairing",
   "/doctor",
   "/canvas",
-  "/acp-console",
 ];
 
 test("specific config destinations win over their parent", () => {
@@ -49,5 +48,5 @@ test("nested route families keep their owning sidebar destination active", () =>
   assert.equal(findActiveNavPath("/sops/new", navPaths), "/sops");
   assert.equal(findActiveNavPath("/sops/example/edit", navPaths), "/sops");
   assert.equal(findActiveNavPath("/runs/example/123", navPaths), "/runs");
-  assert.equal(findActiveNavPath("/ACp-Console", navPaths), "/acp-console");
+  assert.equal(findActiveNavPath("/CanVas", navPaths), "/canvas");
 });

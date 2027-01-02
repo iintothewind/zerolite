@@ -6,7 +6,6 @@ import { ErrorBoundary } from '../App';
 import { useAuth } from '../hooks/useAuth';
 import { navAccessFor, pathAccess } from '../lib/navAccess';
 import {
-  AcpConsole,
   AgentChat,
   AgentWorkspaceExplorer,
   AgentsList,
@@ -83,7 +82,6 @@ export const Router = () => (
         <Route path="/logs" element={<Logs />} />
         <Route path="/doctor" element={<Doctor />} />
         <Route path="/pairing" element={<Pairing />} />
-        <Route path="/acp-console" element={<AcpConsole />} />
         <Route path="/quickstart" element={<Quickstart />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>

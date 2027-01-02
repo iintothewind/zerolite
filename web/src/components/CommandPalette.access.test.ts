@@ -65,7 +65,8 @@ test("config results loaded for a config reader drop out once the session loses 
 
 test("a paired browser keeps every page and every config result", () => {
   const items = targets(paletteItemsFor(navAccessFor(null), loaded));
-  for (const to of ["/", "/config", "/acp-console", "/config/providers", "/config/agents/main"]) {
+  for (const to of ["/", "/config", "/config/providers", "/config/agents/main"]) {
     assert.ok(items.includes(to), to);
   }
+  assert.ok(!items.includes("/acp-console"), "the default build has no ACP server");
 });

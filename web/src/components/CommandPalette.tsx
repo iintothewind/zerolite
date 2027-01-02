@@ -15,7 +15,6 @@ import {
   SlidersHorizontal,
   Sparkles,
   Stethoscope,
-  Terminal,
   Wrench,
 } from 'lucide-react';
 import { t } from '@/lib/i18n';
@@ -47,7 +46,6 @@ const DESTINATIONS: Destination[] = [
   { to: '/logs', icon: Activity, labelKey: 'nav.logs', groupKey: 'nav.group.operations' },
   { to: '/doctor', icon: Stethoscope, labelKey: 'nav.doctor', groupKey: 'nav.group.operations' },
   { to: '/canvas', icon: Monitor, labelKey: 'nav.canvas', groupKey: 'nav.group.operations' },
-  { to: '/acp-console', icon: Terminal, labelKey: 'nav.acp', groupKey: 'nav.group.operations' },
 ];
 
 // The three result buckets, rendered in this order with their own headers.

@@ -22,7 +22,6 @@ import {
   Smartphone,
   Sparkles,
   Stethoscope,
-  Terminal,
   Workflow,
   Wrench,
 } from 'lucide-react';
@@ -81,7 +80,6 @@ const navGroups: NavGroup[] = [
       { to: '/pairing', icon: Smartphone, labelKey: 'nav.pairing' },
       { to: '/doctor', icon: Stethoscope, labelKey: 'nav.doctor' },
       { to: '/canvas', icon: Monitor, labelKey: 'nav.canvas' },
-      { to: '/acp-console', icon: Terminal, labelKey: 'nav.acp' },
     ],
   },
 ];
