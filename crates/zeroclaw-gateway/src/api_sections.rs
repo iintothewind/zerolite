@@ -331,6 +331,17 @@ pub async fn handle_agent_options(State(state): State<AppState>) -> Response {
     axum::Json(build_agent_options(&cfg)).into_response()
 }
 
+/// Whether the section list offers Channels. A build with no built-in channel
+/// has nothing to set up there, but channels already in the config stay
+/// reachable so they can be reviewed and removed.
+fn channels_section_visible(cfg: &zeroclaw_config::schema::Config, channel_compiled: bool) -> bool {
+    channel_compiled
+        || zeroclaw_config::sections::section_has_signal(
+            cfg,
+            zeroclaw_config::sections::Section::Channels,
+        )
+}
+
 pub async fn handle_sections(State(state): State<AppState>) -> Response {
     let cfg = state.config.read().clone();
     let completed: std::collections::HashSet<String> = cfg
@@ -395,6 +406,13 @@ pub async fn handle_sections(State(state): State<AppState>) -> Response {
     roots.retain(|k| k.contains('.') || !prefixes_with_children.contains(k));
 
     roots.retain(|k| !k.starts_with("cost.rates"));
+
+    if !channels_section_visible(
+        &cfg,
+        zeroclaw_channels::listing::any_builtin_channel_compiled(),
+    ) {
+        roots.remove(zeroclaw_config::sections::Section::Channels.as_str());
+    }
 
     let mut ordered: Vec<String> = roots.into_iter().collect();
     ordered.sort_by(|a, b| {
@@ -1745,6 +1763,20 @@ mod tests {
                 "onboarding bookkeeping root `{hidden}` must not appear",
             );
         }
+    }
+
+    #[test]
+    fn channels_section_hides_only_without_channels_and_config() {
+        let mut cfg = empty_cfg();
+        assert!(!channels_section_visible(&cfg, false));
+        assert!(channels_section_visible(&cfg, true));
+
+        cfg.create_map_key("channels.telegram", "main")
+            .expect("telegram alias");
+        assert!(
+            channels_section_visible(&cfg, false),
+            "a configured channel must stay reachable for cleanup"
+        );
     }
 
     #[tokio::test]
