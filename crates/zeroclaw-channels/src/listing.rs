@@ -239,6 +239,15 @@ pub fn is_channel_type_compiled(channel_type: &str) -> bool {
     false
 }
 
+/// Whether any built-in channel an operator sets up under `[channels]` is
+/// compiled in. The ACP server is configured under `[acp]`, and the plugin row
+/// says only that the WASM host is present, so neither counts.
+pub fn any_builtin_channel_compiled() -> bool {
+    CHANNEL_COMPILE_SPECS
+        .iter()
+        .any(|spec| spec.compiled && spec.schema_name.is_some_and(|name| name != "Plugin"))
+}
+
 /// Typed key over the QR-pairing channels that own persisted login/session
 /// state on disk.
 ///
@@ -293,6 +302,7 @@ mod tests {
     #[cfg(feature = "default-channels")]
     #[test]
     fn channel_type_compilation_tracks_enabled_features() {
+        assert!(super::any_builtin_channel_compiled());
         assert!(is_channel_type_compiled("telegram"));
         assert!(is_channel_type_compiled("email"));
         assert!(is_channel_type_compiled("webhook"));

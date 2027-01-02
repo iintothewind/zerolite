@@ -131,7 +131,7 @@ pub fn humanize_section_key(key: &str) -> String {
     match key {
         "providers.models" => return "Model providers".to_string(),
         "providers.tts" => return "TTS providers".to_string(),
-        "providers.transcription" => return "Transcription providers".to_string(),
+        "providers.transcription" => return "ASR providers".to_string(),
         "oidc" => return "OIDC".to_string(),
         _ => {}
     }
@@ -392,9 +392,9 @@ sections! {
         key:   "providers.transcription",
         shape: TypedFamilyMap,
         group: Foundation,
-        help:  "Speech-to-text providers (OpenAI Whisper, Groq, Deepgram, AssemblyAI, \
-                Google, local Whisper). Configure one per pipeline; agents reference \
-                them by alias.",
+        help:  "Speech recognition (ASR) providers (OpenAI Whisper, Groq, Deepgram, \
+                AssemblyAI, Google, local Whisper). Configure one per pipeline; \
+                agents reference them by alias.",
     },
 
     // Tier 6 — Channels. How agents listen. agents.<alias>.channels
@@ -557,6 +557,11 @@ mod tests {
     #[test]
     fn humanize_strips_dots_underscores_and_hyphens() {
         assert_eq!(humanize_section_key("mcp.servers"), "Mcp servers");
+        assert_eq!(humanize_section_key("providers.tts"), "TTS providers");
+        assert_eq!(
+            humanize_section_key("providers.transcription"),
+            "ASR providers"
+        );
         assert_eq!(humanize_section_key("mcp_bundles"), "Mcp bundles");
         assert_eq!(
             humanize_section_key("knowledge-bundles"),

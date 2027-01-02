@@ -22436,7 +22436,7 @@ mod tests {
     /// the SOP's own agent. Guards the conditional sink construction and the
     /// adapter wiring, which a dispatch-helper regression cannot see.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[cfg(feature = "agent-runtime")]
+    #[cfg(all(feature = "agent-runtime", feature = "channel-filesystem"))]
     async fn filesystem_adapter_drives_a_run_with_maintenance_disabled() {
         use zeroclaw_runtime::sop::{
             Sop, SopExecutionMode, SopPriority, SopStep, SopStepKind, SopTrigger,
