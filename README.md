@@ -120,7 +120,7 @@ Plugins stay disabled until you enable them. Operator guide:
 - **Hardware-capable** — GPIO / I2C / SPI / USB on Raspberry Pi, STM32, Arduino, and ESP32 via the `Peripheral` trait.
 - **Gateway + dashboard** — HTTP / WebSocket gateway for clients, with a web dashboard for chat, memory browsing, config editing, cron management, and tool inspection.
 - **SOP engine** — event-triggered Standard Operating Procedures (MQTT / webhook / cron / peripheral) with approval gates and resumable runs.
-- **ACP** — IDE / editor integration via Agent Client Protocol (JSON-RPC 2.0 over stdio).
+- **ACP** — IDE / editor integration via Agent Client Protocol (JSON-RPC 2.0 over stdio). Not in the default build; compile with `--features channel-acp-server`.
 
 ## Configuration
 

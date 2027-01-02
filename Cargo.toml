@@ -336,11 +336,8 @@ armv7-unknown-linux-gnueabihf = ["observability-prometheus", "plugins-wasm-crane
 [features]
 default = [
     "agent-runtime",
-    # ZeroLite is used from the dashboard: no chat channel is compiled in by
-    # default (docs/design/web-only-build.md). The ACP server is an editor
-    # transport, not a chat channel, and stays.
-    "channel-acp-server",
-    "acp-bridge",
+    # ZeroLite is used from the dashboard: no chat channel and no ACP server is
+    # compiled in by default (docs/design/web-only-build.md).
     "gateway",
     "observability-prometheus",
     "schema-export",

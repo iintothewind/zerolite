@@ -23,7 +23,7 @@ zeroclaw-tunnel.workspace = true
 zeroclaw-log.workspace = true
 zeroclaw-memory.workspace = true
 zeroclaw-providers.workspace = true
-zeroclaw-channels = { workspace = true, default-features = false, features = ["channel-acp-server"] }
+zeroclaw-channels = { workspace = true, default-features = false }
 zeroclaw-runtime.workspace = true
 zeroclaw-tools.workspace = true
 zeroclaw-plugins = { workspace = true, optional = true }

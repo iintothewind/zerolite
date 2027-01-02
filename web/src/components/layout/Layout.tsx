@@ -27,7 +27,6 @@ const TITLE_KEYS: Record<string, string> = {
   doctor: 'nav.doctor',
   pairing: 'nav.pairing',
   canvas: 'nav.canvas',
-  'acp-console': 'nav.acp',
   quickstart: 'nav.quickstart',
   memory: 'nav.memory',
 };

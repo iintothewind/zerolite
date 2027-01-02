@@ -1,5 +1,6 @@
 #[cfg(feature = "a2a")]
 pub mod a2a;
+#[cfg(feature = "channel-acp-server")]
 pub mod acp;
 pub mod agent_owned_state;
 pub mod api;
@@ -3019,12 +3020,14 @@ pub async fn run_gateway_with_plugin_webhooks(
     // build; WASM-specific sources degrade explicitly when support is absent.
     let inner = inner.route("/api/plugins", get(api_plugins::list_plugins));
 
+    // ── ACP client bridge ──
+    #[cfg(feature = "channel-acp-server")]
+    let inner = inner.route("/acp", get(acp::handle_ws_acp));
+
     let inner = inner
         // ── SSE event stream ──
         .route("/api/events", get(sse::handle_sse_events))
         .route("/api/events/history", get(sse::handle_events_history))
-        // ── ACP client bridge ──
-        .route("/acp", get(acp::handle_ws_acp))
         // ── WebSocket agent chat ──
         .route("/ws/chat", get(ws::handle_ws_chat))
         // ── WebSocket SOP runs feed ──
